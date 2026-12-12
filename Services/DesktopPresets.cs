@@ -40,7 +40,7 @@ namespace DesktopBar.Services
             "BorderOpacity", "BorderThickness", "Scale", "AutoTheme", "FollowCapsuleBackground", "HoverCloseDelayMs",
             "AnimationDurationMs", "GlassOpacity", "GlassBlurRadius", "GlassTint", "GlassTintOpacity", "GlassGapFill",
             "WallpaperFadeDurationMs", "GlassFrost", "GlassRefraction", "GlassRim", "GlassChroma", "SettingsThemeMode",
-            "TimeOnRight", "ShowSeconds", "ShowDate", "ShowWeekday", "SecondTimeZoneId", "DesktopSpaceHeight",
+            "TimeOnRight", "ShowSeconds", "ShowDate", "ShowWeekday", "SecondTimeZoneId", "FocusMinutes", "BreakMinutes", "DesktopSpaceHeight",
             "RevealHotkeyKey", "RevealHotkeyModifiers",
             "EdgeExcludedApps", "AppScenes"
         };

@@ -20,9 +20,10 @@ namespace DesktopBar
         public static AppSettings Settings;
         internal static volatile AppSettings SceneSettings;
         internal static AppSettings ActiveSettings => SceneSettings ?? Settings;
-        internal static bool IsSettingsOpen => _settingsWin?.IsVisible == true;
+        internal static bool IsSettingsOpen => _settingsWin?.IsVisible == true || _setupWizard?.IsVisible == true;
         public static MainWindow Bar;
         private static SettingsWindow _settingsWin;
+        private static SetupWizardWindow _setupWizard;
         private static (string Page, double Offset) _lastSettingsLocation;
         private static readonly object LogGate = new object();
         // 主进程与温度从属进程并发写同一 log.txt,用命名互斥体把"轮转+追加"包成跨进程原子操作。
@@ -384,6 +385,15 @@ namespace DesktopBar
                 Log("[glassperf] 进入性能自检模式");
                 Services.GlassDiagnostics.StartPerf(e.Args);
             }
+            bool openSetupWizard = Array.IndexOf(e.Args, "--setup-wizard") >= 0;
+            if (Array.IndexOf(e.Args, "--settings") < 0 && Array.IndexOf(e.Args, "--glassshot") < 0
+                && Array.IndexOf(e.Args, "--glassperf") < 0 && (openSetupWizard || !SettingsService.HasSeenSetupWizard))
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+                {
+                    if (openSetupWizard || !SettingsService.HasSeenSetupWizard) ShowSetupWizard();
+                }));
+            }
             // 登录温度任务存在但从属不在运行(例如本会话手动重启过应用)时主动拉起一次;
             // 只在任务路径与当前 exe 一致时执行,查询较重,放后台线程。
             // --settings 自检时跳过:设置窗口自己的 _tempStatusTimer 也在周期跑同一个
@@ -472,7 +482,10 @@ namespace DesktopBar
             if (Bar.ActiveSceneName is string scene)
                 items.Add(new UI.FlyoutItem("当前临时预设 · " + scene, enabled: false));
             foreach (var preset in Settings.DesktopPresets)
-                items.Add(new UI.FlyoutItem(preset.Name, () => DesktopPresets.Apply(preset)));
+                items.Add(new UI.FlyoutItem(preset.Name, () =>
+                {
+                    if (DesktopPresets.Apply(preset)) RefreshOpenSettings();
+                }));
             items.Add(new UI.FlyoutItem("管理预设…", () => ShowSettingsPage("Modules")));
             ShowTrayFlyout(items, "顶栏预设");
         }
@@ -655,12 +668,35 @@ namespace DesktopBar
 
         internal static void ShowSettingsPage(string page) => ShowSettings(page);
 
+        internal static void RefreshOpenSettings() => _settingsWin?.RefreshSettingsPages();
+
+        internal static void ShowSetupWizard()
+        {
+            if (_setupWizard != null)
+            {
+                _setupWizard.Activate();
+                return;
+            }
+
+            Bar?.EndAppSceneForSettings();
+            Bar?.ClosePanels();
+            var wizard = new SetupWizardWindow();
+            wizard.Closed += (_, _) => _setupWizard = null;
+            wizard.Topmost = true;
+            wizard.Show();
+            _setupWizard = wizard;
+            wizard.Activate();
+            wizard.Topmost = false;
+            SettingsService.MarkSetupWizardSeen();
+        }
+
         internal static void NotifyTimerDone() => (Current as App)?._tray?.ShowBalloonTip(
             4500, "YukiDesk 倒计时", "设定时间已到。", Forms.ToolTipIcon.Info);
 
         /// <summary>设置窗口打开动画:整窗淡入 + 上浮归位 + 内容轻微缩放。</summary>
         private static void PlayOpenAnimation(SettingsWindow w)
         {
+            if (!SystemParameters.ClientAreaAnimation) { w.Opacity = 1; return; }
             try
             {
                 var ease = new CubicEase { EasingMode = EasingMode.EaseOut };

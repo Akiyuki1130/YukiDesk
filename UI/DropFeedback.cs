@@ -73,8 +73,8 @@ namespace DesktopBar.UI
             drawingContext.DrawRoundedRectangle(null, new Pen(Accent, 2), new Rect(.8, .8, RenderSize.Width - 1.6,
                 RenderSize.Height - 1.6), radius, radius);
             var label = new FormattedText(_message, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
-                new Typeface(Ui.TextFont, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal),
-                11.5 * Ui.Scale, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip)
+                new Typeface(Ui.TextFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal),
+                12 * Ui.Scale, Brushes.White, null, TextOptions.GetTextFormattingMode(this), VisualTreeHelper.GetDpi(this).PixelsPerDip)
             {
                 MaxTextWidth = Math.Max(1, RenderSize.Width - 12),
                 MaxLineCount = 1,

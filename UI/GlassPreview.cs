@@ -70,7 +70,7 @@ namespace DesktopBar.UI
                 {
                     Text = "12:48",
                     FontSize = 15,
-                    FontWeight = FontWeights.Medium,
+                    FontWeight = FontWeights.Normal,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 };

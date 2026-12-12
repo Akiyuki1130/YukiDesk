@@ -50,10 +50,12 @@
         <SolidColorBrush x:Key="SettingsCloseInk" Color="#FFBDB4"/>
 
         <Style x:Key="SettingsSection" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource SettingsControlBackground}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource SettingsDivider}"/>
-            <Setter Property="BorderThickness" Value="0,1,0,0"/>
-            <Setter Property="Padding" Value="0,15,0,0"/>
-            <Setter Property="Margin" Value="0,0,0,20"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="14"/>
+            <Setter Property="Padding" Value="18,15,18,17"/>
+            <Setter Property="Margin" Value="0,0,0,14"/>
         </Style>
 
         <!-- 统一悬浮提示的圆角，并在设置窗口继承当前主题。 -->
@@ -61,7 +63,7 @@
             <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
             <Setter Property="FontFamily" Value="{x:Static ui:Ui.TextFont}"/>
             <Setter Property="FontSize" Value="13"/>
-            <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+            <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
             <Setter Property="TextOptions.TextRenderingMode" Value="Grayscale"/>
             <Setter Property="Padding" Value="10,6"/>
             <Setter Property="HasDropShadow" Value="False"/>
@@ -206,7 +208,7 @@
             <Setter Property="Foreground" Value="{DynamicResource ThemePanelText}"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="FontSize" Value="13.5"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontWeight" Value="Normal"/>
             <Setter Property="MinHeight" Value="36"/>
             <Setter Property="Padding" Value="14,6"/>
             <Setter Property="HorizontalContentAlignment" Value="Center"/>
@@ -239,7 +241,7 @@
             <Setter Property="Foreground" Value="{DynamicResource ThemePanelText}"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="FontSize" Value="13.5"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontWeight" Value="Normal"/>
             <Setter Property="MinHeight" Value="36"/>
             <Setter Property="HorizontalContentAlignment" Value="Center"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -361,6 +363,8 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
                                 <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SettingsAccent}"/>
+                                <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource SettingsAccentInk}"/>
+                                <Setter TargetName="Thumb" Property="BorderBrush" Value="Transparent"/>
                                 <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
                                 <Setter TargetName="Thumb" Property="Margin" Value="0,0,3,0"/>
                             </Trigger>
@@ -535,12 +539,15 @@
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" IsHitTestVisible="False"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                              ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"
                                               Margin="12,0,28,0" VerticalAlignment="Center"
                                               TextElement.Foreground="{DynamicResource SettingsTextBrush}"/>
                             <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom"
                                    AllowsTransparency="True" Focusable="False">
                                 <Border CornerRadius="10"
-                                        TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="Grayscale"
+                                        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale"
                                         Background="{DynamicResource SettingsPopupBackground}"
                                         BorderBrush="{DynamicResource SettingsControlBorder}"
                                         BorderThickness="1" MinWidth="{TemplateBinding ActualWidth}"

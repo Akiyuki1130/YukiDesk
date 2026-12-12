@@ -4,6 +4,18 @@ YukiDesk 是 Windows 桌面上的一条可自定义顶栏。它把小文件夹�
 
 [下载最新版](../../releases/latest) · [更新公告](release-notes.md)
 
+## 快速上手
+
+首次打开或升级后，如果还没看过设置向导，可以跟着它选择外观、小文件夹和常用模块。右上角可跳过，稍后在设置窗口右上角点「设置向导」即可重开。
+
+打开「设置 → 概览」，点击山景图里的胶囊可直达对应设置。预览按左、中、右分区显示已启用的模块，同类文件夹合并成一个图标。实际顶栏会根据可用目录、播放状态和屏幕宽度调整显示。
+
+| 浅色概览 | 深色概览 |
+| --- | --- |
+| ![浅色概览](docs/overview-light.png) | ![深色概览](docs/overview-dark.png) |
+
+「精简」「日常」「影音」「监测」只更改概览里列出的 12 个模块开关，保留自定义顺序、材质、快捷键和单独固定的项目。开关即时生效，在概览中按 `Ctrl+Z` 撤销或 `Ctrl+Y` 重做，最多保留 30 步。关闭设置窗口或从其他入口更改这些开关后会清空历史。
+
 ## 液态玻璃
 
 ![YukiDesk 液态玻璃顶栏实拍](docs/glass-topbar.png)
@@ -21,13 +33,15 @@ Windows 壁纸幻灯片会触发玻璃底图过渡。「外观 → 高级调节 
 | 模块 | 用法 |
 | --- | --- |
 | 小文件夹 | 启动时在后台预载图标。悬停预览、右键管理文件，也可以直接拖入或拖出文件。双击胶囊可在资源管理器中打开。 |
-| 时钟 | 显示时间，可选秒数、日期和星期。悬停可查农历。 |
+| 时钟 | 可选日期、星期和秒数。悬停查看农历、月历、第二时区，或开始专注、休息和自定义倒计时。 |
 | CPU、GPU、内存与网络 | 胶囊显示当前占用或上下行速率，悬停查看详情。多显卡设备可选择监测对象。 |
 | 音乐、频谱与音量 | 通过 Windows 媒体会话控制播放。切歌时胶囊和展开面板会过渡，展开面板的上下曲按键有按压反馈。支持系统音频频谱和默认输出设备的音量控制。 |
 | 回收站 | 单击胶囊查看回收站。双击项目可还原，右键可复制或永久删除，也可拖放和清空。 |
-| 系统工具 | 可在「模块显示」开关电源、此电脑等入口，也可以从托盘打开设置或管理顶栏显隐。 |
+| 系统工具 | 可在「顶栏布局」开关电源、此电脑等入口，也可以从托盘打开设置或管理顶栏显隐。 |
 
-设置界面有浅色与深色秋叶配色，也可跟随 Windows。按 `Ctrl+F` 搜索设置页，按回车打开首个结果，按 `Esc` 清空查询。
+默认专注 25 分钟、休息 5 分钟。在「设置 → 时间」可调整下一轮的时长。计时中可以暂停、继续、加一分钟或停止。到点后自行选择再来一轮或切换时段。退出 YukiDesk 会清除本轮计时。
+
+设置界面有浅色与深色秋叶配色，也可跟随 Windows。按 `Ctrl+F` 搜索具体设置，支持拼音首字母和常用别名。按上下键选结果，回车跳到对应位置，按 `Esc` 清空查询。界面优先使用系统的微软雅黑 UI，按显示器 DPI 排版。
 
 在「通用 → 顶栏唤出」可分别开启鼠标触顶和全局快捷键。鼠标在主屏顶边停够设定时长后会唤出顶栏，移开后收起。触顶停留可设为 0–1500 毫秒。全局快捷键默认为 `Ctrl+Alt+Y`，可更改组合键，完全显示后的停留时间可设为 1–30 秒。
 
@@ -63,7 +77,7 @@ dotnet build -c Release
 ## 第三方组件
 
 - 小文件夹的拼音首字母索引采用 [Unicode 17.0.0 Unihan](https://www.unicode.org/Public/17.0.0/ucd/) 的普通话读音数据，随安装包提供 [Unicode 许可](Assets/Search/Unihan-LICENSE.txt)。
-- [资源圆体（Resource Han Rounded SC）](https://github.com/CyanoHao/Resource-Han-Rounded) 随应用分发，详见 [SIL Open Font License 1.1](Assets/Fonts/ResourceHanRounded-OFL.txt)。
+- 仓库保留了旧版使用的[资源圆体（Resource Han Rounded SC）](https://github.com/CyanoHao/Resource-Han-Rounded)及其 [SIL Open Font License 1.1](Assets/Fonts/ResourceHanRounded-OFL.txt)。从 2.4.0 起，安装包使用 Windows 系统字体。
 - [PawnIO](https://github.com/namazso/PawnIO) 是可选运行时，用于部分 AMD 平台的原生 CPU 温度。应用按需从官方发行版下载并校验签名。
 - 内置 AMDFamily17 模块来自 [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)，二进制取自 [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) 的资源，适用 LGPL-2.1。
 

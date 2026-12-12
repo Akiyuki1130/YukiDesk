@@ -23,10 +23,19 @@ namespace DesktopBar.UI
             }
         }
 
-        private const string FontDirectory = "Assets/Fonts";
-        private const string FontFamilyName = "Resource Han Rounded SC";
-        public static FontFamily TextFont { get; } = new FontFamily(
-            new Uri(AppContext.BaseDirectory, UriKind.Absolute), $"./{FontDirectory}/#{FontFamilyName}");
+        // 中文、拉丁字母与数字优先使用同一套字形；图标仍显式使用自己的符号字体。
+        public static FontFamily TextFont { get; } = new FontFamily("Microsoft YaHei UI, Microsoft YaHei, Segoe UI");
+
+        // 顶栏、各个面板和弹出菜单都有独立的视觉树，不能依赖设置窗口的继承值。
+        internal static void ApplyTypography(FrameworkElement root)
+        {
+            System.Windows.Documents.TextElement.SetFontFamily(root, TextFont);
+            System.Windows.Documents.TextElement.SetFontWeight(root, FontWeights.Normal);
+            root.UseLayoutRounding = true;
+            root.SnapsToDevicePixels = true;
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(root, TextRenderingMode.Grayscale);
+        }
 
         internal static Viewbox SnowflakeGlyph(double size, string inkKey)
         {

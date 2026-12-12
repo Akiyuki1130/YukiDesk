@@ -1,0 +1,192 @@
+<UserControl x:Class="DesktopBar.UI.OverviewPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="clr-namespace:DesktopBar.UI"
+    FontFamily="{x:Static ui:Ui.TextFont}" FontSize="14"
+    Foreground="{DynamicResource SettingsTextBrush}">
+    <UserControl.Resources>
+        <Style x:Key="Heading" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Link" TargetType="Button" BasedOn="{StaticResource Btn}">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsAccent}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Padding" Value="9,4"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Box" Background="Transparent" CornerRadius="9"
+                                BorderBrush="Transparent" BorderThickness="1" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource SettingsHoverBackground}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource SettingsAccent}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Box" Property="Opacity" Value=".65"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Box" Property="Opacity" Value=".45"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SettingsSubTextBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="PreviewButton" TargetType="Button" BasedOn="{StaticResource Btn}">
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Background" Value="#96251D25"/>
+            <Setter Property="BorderBrush" Value="#80FFFFFF"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Pill" CornerRadius="19" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="#D4423030"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="White"/>
+                                <Setter TargetName="Pill" Property="Background" Value="#D4423030"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Pill" Property="Opacity" Value=".7"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Combination" TargetType="ToggleButton">
+            <Setter Property="Margin" Value="4"/>
+            <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Box" CornerRadius="13" Background="{DynamicResource SettingsControlBackground}"
+                                BorderThickness="1" BorderBrush="{DynamicResource SettingsDivider}" Padding="14,11">
+                            <Grid>
+                                <ContentPresenter VerticalAlignment="Center"/>
+                                <Path x:Name="Check" Data="M0 4 L4 8 11 0" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                      Margin="0,6,0,0" StrokeThickness="1.7" StrokeLineJoin="Round" Visibility="Hidden"
+                                      Stroke="{DynamicResource SettingsAccent}"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource SettingsHoverBackground}"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource SettingsSelectedBorder}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource SettingsSelected}"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource SettingsSelectedBorder}"/>
+                                <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SettingsAccent}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource SettingsAccent}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Box" Property="Opacity" Value=".74"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ModuleToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsSubTextBrush}"/>
+            <Setter Property="MinHeight" Value="48"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Row" BorderThickness="1" BorderBrush="Transparent" CornerRadius="9"
+                                Padding="11,4" Background="Transparent" Margin="2">
+                            <DockPanel>
+                                <Grid DockPanel.Dock="Right" Width="34" Height="20" VerticalAlignment="Center">
+                                    <Border x:Name="Track" CornerRadius="10" Background="{DynamicResource SettingsSwitchTrack}"/>
+                                    <Border x:Name="Dot" HorizontalAlignment="Left" Width="14" Height="14" Margin="3,0,0,0"
+                                            CornerRadius="7" Background="{DynamicResource SettingsSwitchThumb}">
+                                        <Border.RenderTransform><TranslateTransform x:Name="Shift"/></Border.RenderTransform>
+                                    </Border>
+                                </Grid>
+                                <ContentPresenter VerticalAlignment="Center" Margin="0,0,4,0"/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{DynamicResource SettingsHoverBackground}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource SettingsAccent}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Track" Property="Background" Value="{DynamicResource SettingsAccentFill}"/>
+                                <Setter TargetName="Dot" Property="Background" Value="{DynamicResource SettingsAccentInk}"/>
+                                <Setter TargetName="Dot" Property="Margin" Value="17,0,0,0"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel>
+        <Border x:Name="Landscape" CornerRadius="16" Height="158" Padding="17,16">
+            <Grid>
+                <Grid x:Name="Strip" Height="32" VerticalAlignment="Top" SizeChanged="Strip_SizeChanged"/>
+                <DockPanel VerticalAlignment="Bottom" Margin="4,0,2,1">
+                    <Button Style="{StaticResource PreviewButton}" DockPanel.Dock="Right" Padding="14,5" VerticalAlignment="Bottom"
+                            Content="调整外观  ›" Click="Appearance_Click"/>
+                    <StackPanel>
+                        <TextBlock x:Name="Material" Foreground="White" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock x:Name="PreviewHint" Foreground="#F9FFFFFF" FontSize="13" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </DockPanel>
+            </Grid>
+        </Border>
+        <DockPanel Margin="1,17,0,3">
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                <Button x:Name="Undo" Style="{StaticResource Link}" ToolTip="撤销概览中的上一步改动 (Ctrl+Z)" Click="Undo_Click"
+                        AutomationProperties.Name="撤销模块更改"/>
+                <Button x:Name="Redo" Style="{StaticResource Link}" ToolTip="重做 (Ctrl+Y)" Click="Redo_Click"
+                        AutomationProperties.Name="重做模块更改"/>
+            </StackPanel>
+            <TextBlock Style="{StaticResource Heading}" Text="快速组合" DockPanel.Dock="Left"/>
+            <TextBlock x:Name="CombinationHint" Foreground="{DynamicResource SettingsSubTextBrush}" FontSize="12.5"
+                       Margin="12,0,0,0" VerticalAlignment="Center" Text="只调整下方模块的开关" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <UniformGrid x:Name="Combinations" Columns="4" Margin="-4,0"/>
+        <DockPanel Margin="1,16,0,7">
+            <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Click="Layout_Click" Content="排序与布局  ›"/>
+            <TextBlock Style="{StaticResource Heading}" Text="模块开关" DockPanel.Dock="Left"/>
+            <TextBlock x:Name="EnabledCount" VerticalAlignment="Center" FontSize="13"
+                       Foreground="{DynamicResource SettingsSubTextBrush}" Margin="12,0,0,0"/>
+        </DockPanel>
+        <Border Padding="4" Background="{DynamicResource SettingsControlBackground}" CornerRadius="13"
+                BorderBrush="{DynamicResource SettingsDivider}" BorderThickness="1">
+            <UniformGrid x:Name="Toggles" Columns="4" SizeChanged="Toggles_SizeChanged"/>
+        </Border>
+        <WrapPanel x:Name="Links" Margin="-7,14,0,0"/>
+    </StackPanel>
+</UserControl>

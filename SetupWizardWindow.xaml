@@ -1,0 +1,402 @@
+<Window x:Class="DesktopBar.SetupWizardWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        xmlns:ui="clr-namespace:DesktopBar.UI"
+        Title="YukiDesk 设置向导" Width="918" Height="624"
+        FontFamily="{x:Static ui:Ui.TextFont}" FontSize="14" Foreground="{DynamicResource SettingsTextBrush}"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        WindowStartupLocation="CenterScreen" ResizeMode="NoResize" ShowInTaskbar="True"
+        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <Window.Resources>
+        <Style x:Key="WizardCaption" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsSubTextBrush}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="LineHeight" Value="21"/>
+        </Style>
+        <Style x:Key="WizardHeading" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="WizardCard" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource SettingsControlBackground}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SettingsDivider}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="16"/>
+            <Setter Property="Padding" Value="16"/>
+        </Style>
+        <Style x:Key="WizardChoice" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsLabelBrush}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Pill" MinHeight="32" Background="{DynamicResource SettingsButtonBackground}"
+                                BorderThickness="1" BorderBrush="Transparent" CornerRadius="16" Padding="10,4">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource SettingsButtonHover}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource SettingsSelected}"/>
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="{DynamicResource SettingsSelectedBorder}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="{DynamicResource SettingsAccent}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="WizardStep" TargetType="ListBoxItem">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsSubTextBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="StepBackground" Background="Transparent" CornerRadius="12"
+                                Margin="0,0,0,4" Padding="9,7" BorderThickness="1" BorderBrush="Transparent">
+                            <StackPanel Orientation="Horizontal">
+                                <Border x:Name="StepNumber" Width="25" Height="25" CornerRadius="8"
+                                        Background="{DynamicResource SettingsButtonBackground}">
+                                    <TextBlock Text="{TemplateBinding Tag}" FontSize="12"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ContentPresenter Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="StepBackground" Property="Background" Value="{DynamicResource SettingsNavHover}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="StepBackground" Property="Background" Value="{DynamicResource SettingsSelected}"/>
+                                <Setter TargetName="StepNumber" Property="Background" Value="{DynamicResource SettingsAccentFill}"/>
+                                <Setter TargetName="StepNumber" Property="TextElement.Foreground" Value="{DynamicResource SettingsAccentInk}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SettingsTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="StepBackground" Property="BorderBrush" Value="{DynamicResource SettingsSelectedBorder}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="GuideIcon" TargetType="Path">
+            <Setter Property="Width" Value="18"/>
+            <Setter Property="Height" Value="18"/>
+            <Setter Property="Stretch" Value="Uniform"/>
+            <Setter Property="Stroke" Value="{DynamicResource SettingsAccent}"/>
+            <Setter Property="StrokeThickness" Value="1.45"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/>
+            <Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/>
+            <Setter Property="VerticalAlignment" Value="Top"/>
+            <Setter Property="Margin" Value="0,2,10,0"/>
+        </Style>
+    </Window.Resources>
+
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="56" ResizeBorderThickness="0"
+                            GlassFrameThickness="0" CornerRadius="18" UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
+    <Border x:Name="WizardRoot" Background="{DynamicResource SettingsWindowBackground}" CornerRadius="18"
+            BorderBrush="{DynamicResource SettingsWindowBorder}" BorderThickness="1">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="SidebarColumn" Width="202"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border Background="{DynamicResource SettingsSidebarBackground}" CornerRadius="17,0,0,17"
+                    BorderBrush="{DynamicResource SettingsDivider}" BorderThickness="0,0,1,0">
+                <Grid Margin="15,19,15,13">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Orientation="Horizontal" Margin="5,0,0,21">
+                        <Border Background="{DynamicResource SettingsSelected}" Width="38" Height="38" CornerRadius="12">
+                            <ContentControl x:Name="BrandGlyph" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                            <TextBlock Text="YukiDesk" FontWeight="Bold" FontSize="16"/>
+                            <TextBlock Text="设置向导" FontSize="12" Foreground="{DynamicResource SettingsSubTextBrush}"/>
+                        </StackPanel>
+                    </StackPanel>
+                    <ListBox x:Name="Steps" Grid.Row="1" Background="Transparent" BorderThickness="0" Padding="0"
+                             AutomationProperties.Name="向导步骤" ItemContainerStyle="{StaticResource WizardStep}"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" SelectionChanged="Steps_SelectionChanged">
+                        <ListBoxItem Tag="1" Content="快速上手"/>
+                        <ListBoxItem Tag="2" Content="外观与时钟"/>
+                        <ListBoxItem Tag="3" Content="小文件夹"/>
+                        <ListBoxItem Tag="4" Content="模块与监测"/>
+                        <ListBoxItem Tag="5" Content="桌面行为"/>
+                        <ListBoxItem Tag="6" Content="温度组件"/>
+                        <ListBoxItem Tag="7" Content="确认设置"/>
+                    </ListBox>
+                </Grid>
+            </Border>
+            <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="56"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="70"/>
+                </Grid.RowDefinitions>
+                <Grid Margin="34,0,22,0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="StepCounter" Style="{StaticResource WizardCaption}" VerticalAlignment="Center"/>
+                        <Border x:Name="ProgressTrack" Width="76" Height="4" Margin="12,0,0,0" CornerRadius="2"
+                                VerticalAlignment="Center" Background="{DynamicResource SettingsTrack}">
+                            <Border x:Name="ProgressFill" Background="{DynamicResource SettingsAccent}" Width="0"
+                                    HorizontalAlignment="Left" CornerRadius="2"/>
+                        </Border>
+                    </StackPanel>
+                    <Button Content="跳过向导" Style="{StaticResource Btn}" MinHeight="32" Padding="12,3"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True" IsCancel="True"
+                            AutomationProperties.Name="跳过设置向导" Click="Skip_Click"/>
+                </Grid>
+
+                <Grid x:Name="PageDeck" Grid.Row="1" ClipToBounds="True">
+                    <StackPanel x:Name="WelcomePage">
+                        <Border Style="{StaticResource WizardCard}" Padding="18" CornerRadius="19"
+                                Background="{DynamicResource SettingsSelected}" BorderBrush="{DynamicResource SettingsSelectedBorder}">
+                            <StackPanel>
+                                <WrapPanel>
+                                    <RadioButton Content="小文件夹" Tag="0" GroupName="WizardDemo" IsChecked="True"
+                                                 Style="{StaticResource WizardChoice}" Margin="0,0,7,5"
+                                                 Checked="Demo_Checked" MouseEnter="Demo_MouseEnter"/>
+                                    <RadioButton Content="音乐与音量" Tag="1" GroupName="WizardDemo"
+                                                 Style="{StaticResource WizardChoice}" Margin="0,0,7,5"
+                                                 Checked="Demo_Checked" MouseEnter="Demo_MouseEnter"/>
+                                    <RadioButton Content="时间与性能" Tag="2" GroupName="WizardDemo"
+                                                 Style="{StaticResource WizardChoice}" Margin="0,0,0,5"
+                                                 Checked="Demo_Checked" MouseEnter="Demo_MouseEnter"/>
+                                </WrapPanel>
+                                <Border Style="{StaticResource WizardCard}" CornerRadius="13" Margin="0,8,0,0" Padding="12">
+                                    <DockPanel x:Name="DemoPanel" MinHeight="84">
+                                        <Border x:Name="DemoExample" DockPanel.Dock="Right" Width="144" Margin="14,0,0,0"
+                                                Background="{DynamicResource SettingsSidebarBackground}"
+                                                BorderBrush="{DynamicResource SettingsDivider}" BorderThickness="1" CornerRadius="10">
+                                            <Grid Margin="10">
+                                                <StackPanel x:Name="FolderExample" VerticalAlignment="Center">
+                                                    <Border Background="{DynamicResource SettingsButtonBackground}" CornerRadius="6" Padding="6,3">
+                                                        <DockPanel>
+                                                            <Path DockPanel.Dock="Left" Style="{StaticResource GuideIcon}" Width="13" Height="13"
+                                                                  Margin="0,1,7,0" Data="M 1,3 L 6,3 L 8,5 L 15,5 L 15,13 L 1,13 Z"/>
+                                                            <TextBlock Text="常用" FontSize="11" VerticalAlignment="Center"/>
+                                                        </DockPanel>
+                                                    </Border>
+                                                    <Border Background="{DynamicResource SettingsButtonBackground}" CornerRadius="6" Padding="6,3" Margin="0,5,0,0">
+                                                        <DockPanel>
+                                                            <Path DockPanel.Dock="Left" Style="{StaticResource GuideIcon}" Width="13" Height="13"
+                                                                  Margin="0,1,7,0" Data="M 1,3 L 6,3 L 8,5 L 15,5 L 15,13 L 1,13 Z"/>
+                                                            <TextBlock Text="下载" FontSize="11" VerticalAlignment="Center"/>
+                                                        </DockPanel>
+                                                    </Border>
+                                                </StackPanel>
+                                                <StackPanel x:Name="MusicExample" VerticalAlignment="Center" Visibility="Collapsed">
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                                        <Path Data="M 0,0 L 0,12 M 10,1 L 2,6 L 10,11 Z" Width="12" Height="13" Stretch="Uniform"
+                                                              Stroke="{DynamicResource SettingsSubTextBrush}" StrokeThickness="1.3" VerticalAlignment="Center"/>
+                                                        <Border Background="{DynamicResource SettingsSelected}" Width="30" Height="30" CornerRadius="15" Margin="9,0">
+                                                            <Path Data="M 0,0 L 9,6 L 0,12 Z" Fill="{DynamicResource SettingsAccent}" Width="10" Height="12"
+                                                                  Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        </Border>
+                                                        <Path Data="M 11,0 L 11,12 M 1,1 L 9,6 L 1,11 Z" Width="12" Height="13" Stretch="Uniform"
+                                                              Stroke="{DynamicResource SettingsSubTextBrush}" StrokeThickness="1.3" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                    <Border Background="{DynamicResource SettingsTrack}" Height="4" CornerRadius="2" Margin="5,8,5,0">
+                                                        <Border Background="{DynamicResource SettingsAccent}" Width="63" HorizontalAlignment="Left" CornerRadius="2"/>
+                                                    </Border>
+                                                </StackPanel>
+                                                <StackPanel x:Name="PerformanceExample" VerticalAlignment="Center" Visibility="Collapsed">
+                                                    <TextBlock Text="CPU" Foreground="{DynamicResource SettingsSubTextBrush}" FontSize="11" Margin="0,0,0,5"/>
+                                                    <Path Data="M 0,17 L 14,15 L 22,18 L 35,7 L 43,9 L 53,13 L 67,3 L 76,8 L 88,5 L 101,9"
+                                                          Stroke="{DynamicResource SettingsAccent}" StrokeThickness="1.5"
+                                                          StrokeLineJoin="Round" Stretch="Fill" Height="24"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="DemoTitle" Style="{StaticResource WizardHeading}"/>
+                                            <TextBlock x:Name="DemoDescription" Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                        <DockPanel Margin="0,16,0,0">
+                            <Path Style="{StaticResource GuideIcon}" DockPanel.Dock="Left"
+                                  Data="M 1,2 L 17,2 L 17,14 L 1,14 Z M 1,6 L 17,6 M 6,17 L 12,17"/>
+                            <StackPanel>
+                                <TextBlock Text="在桌面看见顶栏，在托盘找到设置" Style="{StaticResource WizardHeading}"/>
+                                <TextBlock Text="桌面顶栏上的雪花与 Windows 托盘里的 YukiDesk 图标都能打开设置。窗口挡住顶栏时，可用后面设置的唤出方式。"
+                                           Style="{StaticResource WizardCaption}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </StackPanel>
+
+                    <StackPanel x:Name="AppearancePage">
+                        <Border Style="{StaticResource WizardCard}" Margin="0,0,0,11">
+                            <StackPanel>
+                                <TextBlock Text="设置窗口配色" Style="{StaticResource WizardHeading}"/>
+                                <WrapPanel x:Name="ThemeChoices" Margin="0,8,0,0"/>
+                                <TextBlock Text="切换配色可以立即预览向导。"
+                                           Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource WizardCard}" Margin="0,0,0,11">
+                            <StackPanel>
+                                <TextBlock Text="顶栏材质" Style="{StaticResource WizardHeading}"/>
+                                <WrapPanel x:Name="MaterialChoices" Margin="0,8,0,0"/>
+                                <TextBlock x:Name="MaterialHint" Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource WizardCard}">
+                            <StackPanel>
+                                <DockPanel>
+                                    <TextBlock x:Name="ClockPreview" DockPanel.Dock="Right" TextAlignment="Right" Margin="8,0,0,0"
+                                               Foreground="{DynamicResource SettingsAccent}"/>
+                                    <TextBlock Text="时钟显示" Style="{StaticResource WizardHeading}"/>
+                                </DockPanel>
+                                <UniformGrid x:Name="ClockSwitches" Columns="3" Margin="0,8,0,0"/>
+                                <TextBlock Text="悬停时钟可开始专注或休息。可在「设置 → 时间」调整时长、添加第二时区。"
+                                           Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel x:Name="FoldersPage">
+                        <Border Style="{StaticResource WizardCard}">
+                            <StackPanel>
+                                <TextBlock Text="小文件夹存储目录" Style="{StaticResource WizardHeading}"/>
+                                <Grid Margin="0,9,0,0">
+                                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <TextBox x:Name="FolderPath" Style="{StaticResource DarkBox}" Height="36" IsReadOnly="True"
+                                             AutomationProperties.Name="小文件夹存储目录" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                    <Button Grid.Column="1" Content="选择目录…" Style="{StaticResource Btn}"
+                                            Margin="8,0,0,0" Click="BrowseFolder_Click"/>
+                                </Grid>
+                                <TextBlock x:Name="FolderStatus" Style="{StaticResource WizardCaption}" Margin="0,7,0,0"
+                                           AutomationProperties.LiveSetting="Polite" Text="顶栏会同步显示此目录下的子文件夹。"/>
+                            </StackPanel>
+                        </Border>
+                        <UniformGrid x:Name="FolderSwitches" Columns="2" Margin="0,12,0,0"/>
+                        <Border Style="{StaticResource WizardCard}" Margin="0,9,0,0">
+                            <StackPanel>
+                                <TextBlock Text="把顶栏用作文件入口" Style="{StaticResource WizardHeading}"/>
+                                <TextBlock Style="{StaticResource WizardCaption}" Margin="0,5,0,0"
+                                           Text="把文件拖到胶囊即可整理。在「小文件夹」设置中可以直接挂载已有目录、指定临时收件箱，也能给文件夹排序。"/>
+                                <TextBlock Style="{StaticResource WizardCaption}" Margin="0,5,0,0"
+                                           Text="打开「常用」后，可在一个胶囊里访问置顶的文件、文件夹和常用项。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel x:Name="ModulesPage">
+                        <Border Style="{StaticResource WizardCard}" Margin="0,0,0,11">
+                            <StackPanel>
+                                <TextBlock Text="常用模块" Style="{StaticResource WizardHeading}"/>
+                                <UniformGrid x:Name="ModuleSwitches" Columns="2" Margin="0,7,0,0"/>
+                                <TextBlock Text="音乐可控制当前播放，音量支持滚轮，回收站可展开查看和还原项目。"
+                                           Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource WizardCard}">
+                            <StackPanel>
+                                <TextBlock Text="性能监测" Style="{StaticResource WizardHeading}"/>
+                                <UniformGrid x:Name="PerformanceSwitches" Columns="2" Margin="0,7,0,0"/>
+                                <TextBlock Text="悬停查看详情。合并后可在一个胶囊里查看已启用的指标。"
+                                           Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel x:Name="DesktopPage">
+                        <Border Style="{StaticResource WizardCard}" Margin="0,0,0,11">
+                            <StackPanel>
+                                <TextBlock Text="唤出顶栏" Style="{StaticResource WizardHeading}"/>
+                                <UniformGrid x:Name="RevealSwitches" Columns="2" Margin="0,7,0,0"/>
+                                <TextBlock x:Name="RevealHint" Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource WizardCard}">
+                            <StackPanel>
+                                <TextBlock Text="启动与桌面" Style="{StaticResource WizardHeading}"/>
+                                <UniformGrid x:Name="DesktopSwitches" Columns="2" Margin="0,7,0,0"/>
+                                <TextBlock Style="{StaticResource WizardCaption}" Margin="0,4,0,0"
+                                           Text="预留空间后，最大化窗口会为顶栏留出位置。可以在「通用」里继续调整高度和唤出屏幕。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel x:Name="TemperaturePage">
+                        <Border Style="{StaticResource WizardCard}">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Path Style="{StaticResource GuideIcon}" DockPanel.Dock="Left"
+                                          Data="M 6,1 L 6,11 A 4,4 0 1 0 12,11 L 12,1 Q 9,-1 6,1 Z M 9,6 L 9,14 M 14,3 L 16,3 M 14,7 L 16,7"/>
+                                    <TextBlock Text="原生 CPU 温度" Style="{StaticResource WizardHeading}"/>
+                                </DockPanel>
+                                <TextBlock x:Name="TemperatureStatus" Margin="0,11,0,0" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite"/>
+                                <TextBlock x:Name="TemperatureHint" Style="{StaticResource WizardCaption}" Margin="0,5,0,0"/>
+                                <ProgressBar x:Name="TemperatureProgress" Height="4" Margin="0,10,0,0" Visibility="Collapsed"
+                                             Foreground="{DynamicResource SettingsAccent}" Background="{DynamicResource SettingsTrack}"/>
+                                <WrapPanel x:Name="TemperatureActions" Margin="0,11,0,0">
+                                    <Button x:Name="InstallTemperature" Style="{StaticResource BtnAccent}" Click="InstallTemperature_Click"
+                                            Margin="0,0,8,0"/>
+                                    <Button x:Name="InstallTemperatureFromFile" Content="从本地安装包安装…" Style="{StaticResource Btn}"
+                                            Click="InstallTemperatureFromFile_Click" Margin="0,0,8,0"/>
+                                    <Button x:Name="CheckTemperature" Content="重新检测" Style="{StaticResource Btn}"
+                                            Click="CheckTemperature_Click"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Style="{StaticResource WizardCaption}" Margin="0,12,0,0"
+                                   Text="此步骤可略过。也可以稍后在「设置 → 顶栏布局 → 性能监测」管理温度组件。"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="ReviewPage">
+                        <Border Style="{StaticResource WizardCard}" Padding="18"
+                                Background="{DynamicResource SettingsSelected}" BorderBrush="{DynamicResource SettingsSelectedBorder}">
+                            <StackPanel>
+                                <TextBlock x:Name="ReviewHeading" Style="{StaticResource WizardHeading}"/>
+                                <TextBlock x:Name="ReviewDescription" Style="{StaticResource WizardCaption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <StackPanel x:Name="ReviewChanges" Margin="0,13,0,0"/>
+                        <TextBlock Style="{StaticResource WizardCaption}" Margin="0,8,0,0"
+                                   Text="之后随时可以在「设置 → 通用 → 设置向导」重新打开。"/>
+                    </StackPanel>
+                </Grid>
+
+                <Border Grid.Row="2" BorderBrush="{DynamicResource SettingsDivider}" BorderThickness="0,1,0,0">
+                    <Grid Margin="34,0,22,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock x:Name="FooterStatus" Style="{StaticResource WizardCaption}" VerticalAlignment="Center"
+                                   Margin="0,0,12,0" AutomationProperties.LiveSetting="Polite"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BackButton" Content="上一步" Style="{StaticResource Btn}" MinWidth="83"
+                                    Margin="0,0,8,0" Click="Back_Click"/>
+                            <Button x:Name="NextButton" Style="{StaticResource BtnAccent}" MinWidth="96"
+                                    IsDefault="True" Click="Next_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

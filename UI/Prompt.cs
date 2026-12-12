@@ -122,8 +122,6 @@ namespace DesktopBar.UI
             PopupPalette.Apply(card, dialog: true);
             var window = new Window
             {
-                FontFamily = Ui.TextFont,
-                FontWeight = FontWeights.SemiBold,
                 Title = title,
                 Width = 420,
                 SizeToContent = SizeToContent.Height,
@@ -136,6 +134,7 @@ namespace DesktopBar.UI
                 ShowInTaskbar = false,
                 Content = card
             };
+            Ui.ApplyTypography(window);
             ok.Click += (_, _) =>
             {
                 string message = validate();

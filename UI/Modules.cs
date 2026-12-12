@@ -140,11 +140,17 @@ namespace DesktopBar.UI
             _pTime = MakeText("", 12); _pWeek = MakeText(""); _pDate = MakeText(""); _pLunar = MakeText(""); _pFest = MakeText("");
             _pTime.FontWeight = FontWeights.Bold;
             foreach (var tb in new[] { _pTime, _pWeek, _pDate, _pLunar, _pFest }) tb.HorizontalAlignment = HorizontalAlignment.Center;
-            _pTime.Margin = new Thickness(4, 2, 4, 6); _pWeek.Margin = new Thickness(4, 2, 4, 2); _pDate.Margin = new Thickness(4, 2, 4, 2); _pLunar.Margin = new Thickness(4, 2, 4, 2);
+            _pTime.Margin = new Thickness(4, 2, 4, 6);
+            _pWeek.Margin = new Thickness(8 * Ui.Scale, 0, 0, 0);
+            _pLunar.Margin = new Thickness(4, 3, 4, 0);
+            _pLunar.Opacity = .78;
             _pFest.Margin = new Thickness(4, 0, 4, 4);
             _pFest.FontSize = Math.Max(9, 13 * Ui.Scale);
-            body.Children.Add(_pTime); body.Children.Add(_pWeek); body.Children.Add(_pDate); body.Children.Add(_pLunar); body.Children.Add(_pFest);
-            _clockTools = new ClockTools();
+            var date = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            date.Children.Add(_pDate);
+            date.Children.Add(_pWeek);
+            body.Children.Add(_pTime); body.Children.Add(date); body.Children.Add(_pLunar); body.Children.Add(_pFest);
+            _clockTools = new ClockTools(() => PanelWindow.ActualHeight - Panel.ActualHeight);
             body.Children.Add(_clockTools);
             Panel.Child = body;
             _timer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
@@ -586,7 +592,6 @@ namespace DesktopBar.UI
             PanelControls.ReleasePointerFocus(_slider);
             System.Windows.Automation.AutomationProperties.SetName(_slider, "音量");
             _value = MakeText("—");
-            _value.FontWeight = FontWeights.Bold;
             body.Children.Add(Ui.SliderWithValue(_slider, _value, 52 * Ui.Scale, panel: true));
             body.Children.Add(PanelControls.GlassButton("Windows 声音设置", () => NativeMethods.ShellExecuteOpen("ms-settings:sound")));
             _mixer = new AnimatedPanelSection();
@@ -1287,7 +1292,7 @@ namespace DesktopBar.UI
                 case PerfMetric.Summary:
                     foreach (var metric in MonitorMetrics) AddRow(body, MetricName(metric));
                     _trendMetric = EnabledMetrics().FirstOrDefault();
-                    _trendChoice = PanelControls.Button(MetricName(_trendMetric) + " · 最近 60 秒", ChooseTrend);
+                    _trendChoice = PanelControls.Button(MetricName(_trendMetric) + " · 最近 60 秒", ChooseTrend, scaleWithBar: true);
                     body.Children.Add(_trendChoice);
                     break;
                 default:

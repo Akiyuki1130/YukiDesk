@@ -8,10 +8,10 @@ namespace DesktopBar.UI
 {
     internal static class PanelControls
     {
-        internal static Button Button(string title, Action click)
+        internal static Button Button(string title, Action click, bool scaleWithBar = false)
         {
             var button = new Button { Content = title, Margin = new Thickness(3, 1, 0, 2),
-                Padding = new Thickness(9, 3, 9, 3), FontSize = 12 * Ui.Scale };
+                Padding = new Thickness(9, 3, 9, 3), FontSize = scaleWithBar ? Math.Max(11, 12 * Ui.Scale) : 13 };
             button.SetResourceReference(FrameworkElement.StyleProperty, "Btn");
             button.Click += (_, _) => click();
             ReleasePointerFocus(button);

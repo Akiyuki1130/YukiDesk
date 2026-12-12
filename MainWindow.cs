@@ -66,7 +66,7 @@ namespace DesktopBar
                 _folderRefresh.Stop();
                 _ = RefreshFolderCatalogAsync();
             };
-            FontFamily = Ui.TextFont;
+            Ui.ApplyTypography(this);
             Bar = this;   // 全局单例:MicaService/GlassService/自检都靠它拿"当前顶栏",
                           // 这里漏赋值过一次,导致液态玻璃几何换算永远拿到 null 而静默不生效。
             AllowsTransparency = true;

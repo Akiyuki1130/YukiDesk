@@ -128,11 +128,7 @@ namespace DesktopBar
         private FrameworkElement BuildFavoritesCard()
         {
             var card = Card("常用项", "从资源管理器拖入文件、快捷方式或文件夹。也可以固定网址。", out var body);
-            body.Children.Add(ToggleRow("显示「常用」胶囊", S.ShowFavorites, value =>
-            {
-                S.ShowFavorites = value;
-                DesktopActions.SaveLinks();
-            }));
+            body.Children.Add(ModuleSwitch("favorites"));
             var list = new ListBox { Height = 130, AllowDrop = true, ItemTemplate = (DataTemplate)FindResource("DesktopTargetRow") };
             list.SetResourceReference(StyleProperty, "DarkList");
             ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
@@ -306,6 +302,7 @@ namespace DesktopBar
             actions.Children.Add(PanelControls.Button("恢复默认", () =>
             {
                 S.BarLayout.Clear();
+                S.TimeOnRight = false;
                 layout = BarLayoutPanel.Placements();
                 selected = null;
                 App.Save();
@@ -313,6 +310,13 @@ namespace DesktopBar
                 Render();
             }));
             body.Children.Add(actions);
+            _syncLayoutPosition = () =>
+            {
+                var selectedId = selected?.Id;
+                layout = BarLayoutPanel.Placements();
+                selected = layout.FirstOrDefault(row => row.Id == selectedId);
+                Render();
+            };
             Render();
             return card;
 
@@ -330,6 +334,7 @@ namespace DesktopBar
                 }
                 refreshing = false;
                 UpdateActions();
+                _syncClockPosition?.Invoke();
             }
             void UpdateActions()
             {
@@ -346,6 +351,7 @@ namespace DesktopBar
             void Commit()
             {
                 S.BarLayout = layout.ToList();
+                S.TimeOnRight = layout.Single(row => row.Id == "clock").Zone == 2;
                 App.Save();
                 App.Bar?.RefreshBarLayout();
                 Render();

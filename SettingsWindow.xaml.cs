@@ -24,11 +24,12 @@ namespace DesktopBar
     public partial class SettingsWindow : Window
     {
         private AppSettings S => App.Settings;
+        private OverviewPanel _overview;
+        private readonly Dictionary<string, ToggleButton> _moduleSwitches = new();
         private ListBox _folderList;
         private bool _updatingTheme;
         private bool _pagesReady;
         private string _currentPage;
-        private bool? _appliedLightTheme;
         private readonly HashSet<string> _builtPages = new(StringComparer.Ordinal);
         private readonly HashSet<Action> _pendingSliderCommits = new();
 
@@ -49,8 +50,8 @@ namespace DesktopBar
             var folderBar = App.Bar;
             if (folderBar != null) folderBar.FolderCatalogChanged += RefreshFolderList;
             _pagesReady = true;
-            NavigateTo(initialPage ?? "Appearance");
-            if (_currentPage == null) ShowPage("Appearance");
+            NavigateTo(initialPage ?? "Overview");
+            if (_currentPage == null) NavigateTo("Overview");
             ThemeService.Changed += OnThemeChanged;
             UpdateService.StatusChanged += OnUpdateStatusChanged;
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemThemeChanged;
@@ -105,7 +106,15 @@ namespace DesktopBar
                     SetRevealShortcut(new BarHotkey(key, modifiers));
             }
             else if (HandleSearchKeys(e)) e.Handled = true;
+            else if (_currentPage == "Overview" && Keyboard.Modifiers == ModifierKeys.Control
+                && e.Key is Key.Z or Key.Y && !SettingsSearchBox.IsKeyboardFocusWithin && !SettingsSearchResults.IsKeyboardFocusWithin)
+            {
+                _overview?.StepHistory(e.Key == Key.Z ? -1 : 1);
+                e.Handled = true;
+            }
         }
+
+        private void WizardLink_Click(object sender, RoutedEventArgs e) => App.ShowSetupWizard();
 
         private void Nav_Checked(object sender, RoutedEventArgs e)
         {
@@ -122,6 +131,7 @@ namespace DesktopBar
 
             EnsurePageBuilt(tag);
             bool animate = _currentPage != null && SystemParameters.ClientAreaAnimation;
+            int direction = animate && PagesGrid.Children.IndexOf(next) < PagesGrid.Children.IndexOf(FindPage(_currentPage)) ? -1 : 1;
             _currentPage = tag;
             PageTitle.Text = PageName(tag);
 
@@ -129,13 +139,20 @@ namespace DesktopBar
             {
                 bool current = ReferenceEquals(page, next);
                 page.BeginAnimation(OpacityProperty, null);
+                page.RenderTransform = Transform.Identity;
                 page.Opacity = 1;
                 page.Visibility = current ? Visibility.Visible : Visibility.Collapsed;
                 page.IsHitTestVisible = current;
             }
             if (animate)
-                next.BeginAnimation(OpacityProperty, new DoubleAnimation(0.64, 1,
-                    TimeSpan.FromMilliseconds(130)) { FillBehavior = FillBehavior.Stop });
+            {
+                var offset = new TranslateTransform();
+                next.RenderTransform = offset;
+                offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12 * direction, 0,
+                    TimeSpan.FromMilliseconds(220)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop });
+                next.BeginAnimation(OpacityProperty, new DoubleAnimation(.35, 1,
+                    TimeSpan.FromMilliseconds(170)) { FillBehavior = FillBehavior.Stop });
+            }
             UpdatePageActivity();
         }
 
@@ -144,6 +161,13 @@ namespace DesktopBar
             if (_builtPages.Contains(page)) return;
             switch (page)
             {
+                case "Overview":
+                    if (_overview == null)
+                    {
+                        _overview = new OverviewPanel(NavigateToSetting, SyncModuleSwitches);
+                        OverviewHost.Children.Add(_overview);
+                    }
+                    break;
                 case "Appearance": BuildAppearancePage(); break;
                 case "Time": BuildTimePage(); break;
                 case "Folders": BuildFoldersPage(); break;
@@ -228,64 +252,14 @@ namespace DesktopBar
                 Dispatcher.BeginInvoke(new Action(ApplyWindowTheme));
         }
 
-        private static bool SystemUsesLightTheme()
-        {
-            try
-            {
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-                return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 0) ?? 0) != 0;
-            }
-            catch { return false; }
-        }
-
-        private static readonly (string Key, string Light, string Dark)[] SettingsPalette =
-        {
-            ("SettingsWindowBackground", "#FAF9F7", "#20201F"),
-            ("SettingsSidebarBackground", "#F0EFEC", "#1B1B1A"),
-            ("SettingsWindowBorder", "#D1CECA", "#40403E"),
-            ("SettingsDivider", "#DFDCD7", "#363634"),
-            ("SettingsTextBrush", "#242321", "#F0EEEA"),
-            ("SettingsSubTextBrush", "#635F5A", "#B2AFAA"),
-            ("SettingsLabelBrush", "#3B3936", "#DEDBD6"),
-            ("SettingsHoverBackground", "#EEECE8", "#2B2B29"),
-            ("SettingsControlBackground", "#FFFFFF", "#262625"),
-            ("SettingsControlBorder", "#CFCCC7", "#51514E"),
-            ("SettingsButtonBackground", "#EFEEEB", "#2B2B29"),
-            ("SettingsButtonHover", "#E6E4DF", "#333332"),
-            ("SettingsButtonPressed", "#DEDBD6", "#272726"),
-            ("SettingsAccent", "#8F462F", "#F2B89B"),
-            ("SettingsAccentFill", "#914A33", "#F2B89B"),
-            ("SettingsAccentHover", "#7D3C27", "#F8C6AD"),
-            ("SettingsAccentPressed", "#6E3220", "#E4A68A"),
-            ("SettingsAccentInk", "#FFFFFF", "#211D1B"),
-            ("SettingsSwitchTrack", "#DBD8D3", "#454542"),
-            ("SettingsSwitchThumb", "#FFFFFF", "#F4F1ED"),
-            ("SettingsSwitchThumbBorder", "#98948F", "#6C6965"),
-            ("SettingsTrack", "#DFDDD9", "#444441"),
-            ("SettingsNavHover", "#E8E6E2", "#282827"),
-            ("SettingsNavSelected", "#E5E3DF", "#30302E"),
-            ("SettingsSelected", "#F2E8E3", "#493B34"),
-            ("SettingsSelectedBorder", "#C49A88", "#A97E6B"),
-            ("SettingsListHover", "#EDEBE7", "#2F2F2D"),
-            ("SettingsPopupBackground", "#FFFFFF", "#292928"),
-            ("SettingsScrollThumb", "#9B9792", "#696762"),
-            ("SettingsCloseHover", "#F4E5E1", "#432E2B"),
-            ("SettingsCloseInk", "#903B31", "#FFBDB4"),
-        };
-
         private void ApplyWindowTheme()
         {
             if (_updatingTheme || WindowRoot == null) return;
-            bool light = S.SettingsThemeMode == 1 || (S.SettingsThemeMode == 0 && SystemUsesLightTheme());
-            if (_appliedLightTheme == light) return;
-
             _updatingTheme = true;
             try
             {
-                var resources = Application.Current.Resources;
-                foreach (var (key, lightColor, darkColor) in SettingsPalette)
-                    resources[key] = Ui.Brush(light ? lightColor : darkColor);
-                _appliedLightTheme = light;
+                SettingsTheme.Apply(S.SettingsThemeMode);
+                _overview?.RefreshLandscape();
                 _dropLine?.InvalidateVisual();
             }
             finally { _updatingTheme = false; }
@@ -304,7 +278,7 @@ namespace DesktopBar
             {
                 Text = title,
                 FontSize = 16,
-                FontWeight = FontWeights.Medium
+                FontWeight = FontWeights.Bold
             };
             titleTb.SetResourceReference(TextElement.ForegroundProperty, "SettingsTextBrush");
             sp.Children.Add(titleTb);
@@ -413,7 +387,7 @@ namespace DesktopBar
             {
                 Text = Math.Round(s.Value) + unit,
                 FontSize = 14,
-                FontWeight = FontWeights.Bold
+                FontWeight = FontWeights.Normal
             };
             t.SetResourceReference(TextElement.ForegroundProperty, "SettingsTextBrush");
 
@@ -778,31 +752,28 @@ namespace DesktopBar
         }
 
         // ---------- 时间 ----------
+        private Action _syncClockPosition, _syncLayoutPosition;
+
         private void BuildTimePage()
         {
             TimeHost.Children.Clear();
 
             var card = Card("时间显示", null, out var body);
 
-            var r1 = new RadioButton
+            // 拖排后的 BarLayout 优先于旧版 TimeOnRight。两处入口以同一份实际位置为准。
+            int ClockZone() => BarLayoutPanel.Placements().Single(row => row.Id == "clock").Zone;
+            var posPanel = (WrapPanel)BuildChoices("timepos", ClockZone(), new[] { ("靠左", 0), ("居中", 1), ("靠右", 2) }, zone =>
             {
-                Content = "靠右",
-                GroupName = "timepos",
-                IsChecked = S.TimeOnRight,
-                Style = (Style)FindResource("SettingsChoice")
-            };
-            var r2 = new RadioButton
-            {
-                Content = "居中",
-                GroupName = "timepos",
-                IsChecked = !S.TimeOnRight,
-                Style = (Style)FindResource("SettingsChoice")
-            };
-            r1.Checked += (s, e) => { S.TimeOnRight = true; App.Save(); App.Bar?.RefreshBarLayout(); };
-            r2.Checked += (s, e) => { S.TimeOnRight = false; App.Save(); App.Bar?.RefreshBarLayout(); };
-            var posPanel = new StackPanel { Orientation = Orientation.Horizontal };
-            posPanel.Children.Add(r1);
-            posPanel.Children.Add(r2);
+                if (zone == ClockZone()) return;
+                var layout = BarLayoutPanel.Placements();
+                layout.Single(item => item.Id == "clock").Zone = zone;
+                S.BarLayout = layout;
+                S.TimeOnRight = zone == 2;
+                App.Save();
+                App.Bar?.RefreshBarLayout();
+                _syncLayoutPosition?.Invoke();
+            });
+            _syncClockPosition = () => ((RadioButton)posPanel.Children[ClockZone()]).IsChecked = true;
             body.Children.Add(Row("显示位置", posPanel));
 
             body.Children.Add(ToggleRow("显示秒数", S.ShowSeconds, v => { S.ShowSeconds = v; SaveClockDisplay(); }));
@@ -819,8 +790,21 @@ namespace DesktopBar
                 SaveClockDisplay();
             };
             body.Children.Add(Row("展开页第二时区", zonePicker));
-            body.Children.Add(MakeHint("鼠标悬停在时间选项卡上时,会展开显示星期、日期和农历日期。", 14));
+            body.Children.Add(MakeHint("悬停在时钟上查看农历、日历和第二时区。", 14));
             TimeHost.Children.Add(card);
+
+            var focus = Card("专注与倒计时", "悬停在时钟上即可开始专注、休息或自定义倒计时。调整时长从下一轮生效。", out var timers);
+            timers.Children.Add(Row("专注时长", NumberSlider(1, 120, S.FocusMinutes, " 分钟", value =>
+            {
+                S.FocusMinutes = (int)value;
+                SaveClockDisplay();
+            }), "番茄钟 计时器"));
+            timers.Children.Add(Row("休息时长", NumberSlider(1, 60, S.BreakMinutes, " 分钟", value =>
+            {
+                S.BreakMinutes = (int)value;
+                SaveClockDisplay();
+            })));
+            TimeHost.Children.Add(focus);
 
             void SaveClockDisplay()
             {
@@ -1133,10 +1117,37 @@ namespace DesktopBar
             }
         }
 
-        // ---------- 音乐 ----------
+        // 概览和布局页共用模块定义。只更新已加载的开关，保留拖动顺序、GPU 选择和滚动位置。
+        private FrameworkElement ModuleSwitch(string id)
+        {
+            var module = OverviewPanel.Modules.Single(option => option.Id == id);
+            return ToggleRow(module.SettingLabel, module.Read(S), enabled =>
+            {
+                module.Write(S, enabled);
+                if (id == "favorites") DesktopActions.SaveLinks();
+                else
+                {
+                    App.Save();
+                    App.Bar?.ApplyModuleVisibility();
+                }
+                if (id == "gpu") SyncModuleSwitches();
+            }, toggle => _moduleSwitches[id] = toggle);
+        }
+
+        private void SyncModuleSwitches()
+        {
+            foreach (var module in OverviewPanel.Modules)
+                if (_moduleSwitches.TryGetValue(module.Id, out var toggle))
+                    toggle.IsChecked = module.Read(S);
+            if (_gpuCombo == null) return;
+            _gpuCombo.IsEnabled = S.ShowMonitorGpu && (!_gpuOptionsLoaded || _gpuCombo.Items.Count > 0);
+            if (S.ShowMonitorGpu && IsPagePresented("Modules") && !_gpuOptionsLoaded) LoadGpuOptions();
+        }
+
         private void BuildModulesPage()
         {
             ModulesHost.Children.Clear();
+            _moduleSwitches.Clear();
             _gpuLoadVersion++;
             _gpuOptionsPending = _gpuOptionsLoaded = false;
             void SaveVisibility()
@@ -1147,38 +1158,28 @@ namespace DesktopBar
 
             var modules = Card("模块显示", null, out var moduleBody);
             var switches = new UniformGrid { Columns = 2 };
-            void AddSwitch(string label, bool current, Action<bool> changed)
+            switches.SizeChanged += (_, e) =>
             {
-                var row = ToggleRow(label, current, enabled => { changed(enabled); SaveVisibility(); });
-                row.Margin = new Thickness(switches.Children.Count % 2 == 0 ? 0 : 20, 8,
-                    switches.Children.Count % 2 == 0 ? 20 : 0, 0);
+                if (e.WidthChanged) switches.Columns = e.NewSize.Width < 435 ? 1 : 2;
+            };
+            void AddSwitch(FrameworkElement row)
+            {
+                row.Margin = new Thickness(switches.Children.Count % 2 == 0 ? 0 : 10, 8,
+                    switches.Children.Count % 2 == 0 ? 10 : 0, 0);
                 switches.Children.Add(row);
             }
-            AddSwitch("电源按钮", S.ShowPower, v => S.ShowPower = v);
-            AddSwitch("此电脑", S.ShowThisPc, v => S.ShowThisPc = v);
-            AddSwitch("小文件夹", S.ShowFolders, v => S.ShowFolders = v);
-            AddSwitch("回收站", S.ShowRecycleBin, v => S.ShowRecycleBin = v);
-            AddSwitch("音乐播放器", S.ShowMusic, v => S.ShowMusic = v);
-            AddSwitch("音量按钮", S.ShowVolume, v => S.ShowVolume = v);
-            AddSwitch("音频频谱", S.ShowSpectrum, v => S.ShowSpectrum = v);
+            foreach (string id in new[] { "power", "thispc", "folders", "recycle", "music", "volume", "spectrum" })
+                AddSwitch(ModuleSwitch(id));
             if (BatteryModule.Available)
-                AddSwitch("电池与供电", S.ShowBattery, v => S.ShowBattery = v);
+                AddSwitch(ToggleRow("电池与供电", S.ShowBattery, v => { S.ShowBattery = v; SaveVisibility(); }));
             moduleBody.Children.Add(switches);
             ModulesHost.Children.Add(modules);
             ModulesHost.Children.Add(BuildLayoutCard());
             ModulesHost.Children.Add(BuildFavoritesCard());
 
             var card = Card("性能监测", null, out var body);
-            body.Children.Add(ToggleRow("CPU 占用率", S.ShowMonitorCpu,
-                v => { S.ShowMonitorCpu = v; SaveVisibility(); }));
-            body.Children.Add(ToggleRow("GPU 占用率", S.ShowMonitorGpu,
-                v =>
-                {
-                    S.ShowMonitorGpu = v;
-                    SaveVisibility();
-                    if (_gpuCombo != null) _gpuCombo.IsEnabled = v;
-                    if (v && (_gpuCombo == null || _gpuCombo.Items.Count == 0)) LoadGpuOptions();
-                }));
+            body.Children.Add(ModuleSwitch("cpu"));
+            body.Children.Add(ModuleSwitch("gpu"));
             _gpuCombo = new ComboBox
             {
                 Width = 230,
@@ -1194,10 +1195,8 @@ namespace DesktopBar
                 App.Save();
             };
             body.Children.Add(Row("监测的 GPU", _gpuCombo));
-            body.Children.Add(ToggleRow("内存占用", S.ShowMonitorMemory,
-                v => { S.ShowMonitorMemory = v; SaveVisibility(); }));
-            body.Children.Add(ToggleRow("网络上下行", S.ShowMonitorNetwork,
-                v => { S.ShowMonitorNetwork = v; SaveVisibility(); }));
+            body.Children.Add(ModuleSwitch("memory"));
+            body.Children.Add(ModuleSwitch("network"));
             body.Children.Add(ToggleRow("合并性能胶囊", S.CombinePerfModules, v => { S.CombinePerfModules = v; SaveVisibility(); }));
 
             // 原生 CPU 温度(AMD 平台):经 PawnIO 读取真 Tctl;未装时回落 SoC/热区传感器。
@@ -1207,6 +1206,8 @@ namespace DesktopBar
                 {
                     Text = "未启用",
                     FontSize = 13,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 360,
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 _nativeTempStatus.SetResourceReference(TextElement.ForegroundProperty, "SettingsLabelBrush");
@@ -1214,31 +1215,44 @@ namespace DesktopBar
                 {
                     Content = "安装 PawnIO…",
                     Style = (Style)FindResource("Btn"),
-                    Margin = new Thickness(10, 0, 0, 0)
+                    Margin = new Thickness(0, 0, 8, 4)
                 };
-                _nativeTempButton.Click += (s, e) => InstallPawnIO();
+                _nativeTempButton.Click += async (s, e) => await InstallPawnIOAsync();
+                _nativeTempFileButton = new Button
+                {
+                    Content = "从本地安装包安装…",
+                    Style = (Style)FindResource("Btn"),
+                    Margin = new Thickness(0, 0, 8, 4)
+                };
+                _nativeTempFileButton.Click += async (s, e) =>
+                {
+                    var picker = new OpenFileDialog { Title = "选择官方 PawnIO 安装包", Filter = "安装包 (*.exe)|*.exe" };
+                    if (picker.ShowDialog(this) == true) await InstallPawnIOAsync(picker.FileName);
+                };
                 _nativeTempDisableButton = new Button
                 {
                     Content = "停用",
                     Style = (Style)FindResource("Btn"),
-                    Margin = new Thickness(10, 0, 0, 0),
+                    Margin = new Thickness(0, 0, 8, 4),
                     ToolTip = "删除登录温度任务并停用原生温度;PawnIO 本身可在系统\"应用\"里单独卸载"
                 };
                 _nativeTempDisableButton.Click += (s, e) => DisableNativeTemp();
-                var nativeHost = new StackPanel { Orientation = Orientation.Horizontal };
+                var nativeHost = new StackPanel();
                 nativeHost.Children.Add(_nativeTempStatus);
-                nativeHost.Children.Add(_nativeTempButton);
-                nativeHost.Children.Add(_nativeTempDisableButton);
+                nativeHost.Children.Add(new WrapPanel
+                {
+                    Margin = new Thickness(0, 7, 0, 0),
+                    Children = { _nativeTempButton, _nativeTempFileButton, _nativeTempDisableButton }
+                });
                 body.Children.Add(Row("原生 CPU 温度", nativeHost));
                 body.Children.Add(MakeHint("开启后 CPU 胶囊温度显示处理器原生 Tctl 核心温度(与 AIDA64/HWiNFO 同源)。"
                     + "PawnIO 设备仅管理员可访问,因此启用时会创建一个登录时以最高权限静默启动的温度从属任务"
-                    + "(隐藏进程,读取后经共享内存交给主程序,主程序退出时自动结束);首次启用只需一次管理员授权。"
+                    + "(隐藏进程,读取后经共享内存交给主程序,主程序退出时自动结束);首次启用时，Windows 可能会请求管理员授权。"
                     + "未启用时显示 CPU 封装内 SoC 温度(满载时比 Tctl 略低)。"));
                 RefreshNativeTempStatus();
             }
 
-            body.Children.Add(MakeHint("CPU、GPU、内存、网络胶囊位于音频频谱左侧;采样只在任一胶囊可见时进行。"
-                + "GPU 占用率来自系统 GPU 引擎计数器,多显卡时可在上方选择要监测的 GPU。"));
+            body.Children.Add(MakeHint("可以单独显示各项指标，也可以合并为一个性能胶囊。多显卡设备可在上方选择要监测的 GPU。"));
             ModulesHost.Children.Add(card);
             ModulesHost.Children.Add(BuildPresetsCard());
             ModulesHost.Children.Add(BuildAppSceneCard());
@@ -1250,7 +1264,9 @@ namespace DesktopBar
         private int _gpuLoadVersion;
         private TextBlock _nativeTempStatus;
         private Button _nativeTempButton;
+        private Button _nativeTempFileButton;
         private Button _nativeTempDisableButton;
+        private string _nativeTempResult;
         private DispatcherTimer _tempStatusTimer;
         private long _lastTaskProbeTick = -60000;
         private bool _lastTaskExists;
@@ -1260,10 +1276,10 @@ namespace DesktopBar
         private void RefreshNativeTempStatus(string note = null)
         {
             if (_nativeTempStatus == null) return;
-            bool avail = DesktopBar.Services.PawnIoTctl.IsAvailable || DesktopBar.Services.TemperatureSlave.IsFresh;
+            bool avail = NativeTemperatureSetup.HasReading;
             string text;
             if (avail) text = "已启用(Tctl)";
-            else if (note != null) text = note;
+            else if ((note ?? _nativeTempResult) is string result) text = result;
             else if (_lastTaskExists && !_lastTaskPathOk)
                 text = "登录任务指向旧路径,点击\"启用原生温度…\"重建";
             else if (_lastTaskExists && !TemperatureSlaveFresh())
@@ -1274,8 +1290,11 @@ namespace DesktopBar
                 _nativeTempDisableButton.Visibility = _lastTaskExists ? Visibility.Visible : Visibility.Collapsed;
             if (_nativeTempButton != null && !_pawnInstalling)
             {
+                bool installed = NativeTemperatureSetup.IsInstalled;
                 _nativeTempButton.Visibility = avail ? Visibility.Collapsed : Visibility.Visible;
-                _nativeTempButton.Content = PawnIoInstalled() ? "启用原生温度…" : "安装 PawnIO…";
+                _nativeTempButton.Content = installed ? "启用原生温度…"
+                    : NativeTemperatureSetup.HasCachedInstaller ? "安装已下载的 PawnIO…" : "安装 PawnIO…";
+                _nativeTempFileButton.Visibility = avail || installed ? Visibility.Collapsed : Visibility.Visible;
             }
         }
 
@@ -1287,6 +1306,7 @@ namespace DesktopBar
         private void UpdatePageActivity()
         {
             OnUpdateStatusChanged();
+            _overview?.SetPresented(IsPagePresented("Overview"));
             if (!IsPagePresented("Modules"))
             {
                 _tempStatusTimer?.Stop();
@@ -1373,7 +1393,8 @@ namespace DesktopBar
         /// <summary>停用原生温度:删除登录计划任务(用户自建任务可直接删,失败才请求提权重试)。</summary>
         private async void DisableNativeTemp()
         {
-            if (_pawnInstalling) return;
+            if (_pawnInstalling || NativeTemperatureSetup.IsInstalling) return;
+            _nativeTempResult = null;
             _pawnInstalling = true;
             var btn = _nativeTempDisableButton;
             try
@@ -1410,102 +1431,27 @@ namespace DesktopBar
             }
         }
 
-        private static bool PawnIoInstalled()
+        private async System.Threading.Tasks.Task InstallPawnIOAsync(string localInstaller = null)
         {
-            try
-            {
-                return File.Exists(System.IO.Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIOLib.dll"));
-            }
-            catch { return false; }
-        }
-
-        private async void InstallPawnIO()
-        {
-            if (_pawnInstalling) return;
+            if (_pawnInstalling || NativeTemperatureSetup.IsInstalling) return;
             _pawnInstalling = true;
-            var btn = _nativeTempButton;
+            _nativeTempResult = null;
+            _nativeTempButton.IsEnabled = _nativeTempFileButton.IsEnabled = false;
             try
             {
-                if (btn != null) btn.IsEnabled = false;
-                string exe = Environment.ProcessPath;
-                if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) throw new FileNotFoundException("无法定位 YukiDesk.exe");
-
-                // 一次性提升的批处理:未装则先跑 PawnIO 安装器(同一管理员令牌,不再弹 UAC),
-                // 随后创建"登录时以最高权限启动温度从属进程"的计划任务并立即运行一次。
-                bool needDownload = !PawnIoInstalled();
-                string setup = System.IO.Path.Combine(Path.GetTempPath(), "PawnIO_setup.exe");
-                if (needDownload)
+                string note = await NativeTemperatureSetup.EnableAsync(new Progress<string>(status =>
                 {
-                    RefreshNativeTempStatus("正在下载 PawnIO…");
-                    const string url = "https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe";
-                    byte[] data;
-                    using (var http = new System.Net.Http.HttpClient())
-                        data = await http.GetByteArrayAsync(url);
-                    if (data == null || data.Length < 100 * 1024) throw new IOException("下载内容异常");
-                    File.WriteAllBytes(setup, data);
-                    // 提权执行前验证 Authenticode 签名可信:防止被替换/篡改的二进制借 UAC 执行。
-                    if (!Interop.NativeMethods.VerifyAuthenticodeSignature(setup))
-                    {
-                        try { File.Delete(setup); } catch { }
-                        throw new IOException("下载的 PawnIO 安装器没有有效的数字签名,已中止安装。");
-                    }
-                }
-
-                RefreshNativeTempStatus(needDownload ? "请在弹出的窗口中完成安装…" : "请在授权窗口点击“是”…");
-                // 随机文件名 + 执行后删除:固定名脚本在写入与提权执行之间存在被替换的窗口。
-                string script = System.IO.Path.Combine(Path.GetTempPath(),
-                    "yukidesk-" + System.IO.Path.GetRandomFileName() + ".cmd");
-                // cmd 按系统 OEM 代码页解析批处理:默认 UTF-8 无 BOM 在中文用户名路径下会乱码。
-                var oem = System.Text.Encoding.GetEncoding(
-                    System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
-                string content = "@echo off\r\n";
-                if (needDownload) content += "\"" + setup + "\"\r\n";
-                content += "schtasks /Create /F /TN \"YukiDeskTctlSlave\" /TR \"\\\"" + exe + "\\\" --tempslave\" /SC ONLOGON /RL HIGHEST\r\n";
-                content += "schtasks /Run /TN \"YukiDeskTctlSlave\"\r\n";
-                File.WriteAllText(script, content, oem);
-
-                int exitCode = -1;
-                var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/D /c \"" + script + "\"")
-                {
-                    UseShellExecute = true,
-                    Verb = "runas" // 一次 UAC
-                };
-                var proc = System.Diagnostics.Process.Start(psi);
-                if (proc != null)
-                {
-                    await System.Threading.Tasks.Task.Run(() => { try { proc.WaitForExit(); exitCode = proc.ExitCode; } catch { } });
-                }
-                try { File.Delete(script); } catch { }
-
-                // 从属任务启动后约 2 秒发布共享内存,主循环 1 秒采样一次;留足刷新余量。
-                for (int i = 0; i < 6; i++)
-                {
-                    await System.Threading.Tasks.Task.Delay(800);
-                    if (DesktopBar.Services.TemperatureSlave.IsFresh) break;
-                }
-                // 安装完成立刻重新探测 PawnIO 通道,不必等 30 秒退避期。
-                DesktopBar.Services.PawnIoTctl.InvalidateProbe();
-                ProbeSlaveTask();
-                RefreshNativeTempStatus();
-                if (!DesktopBar.Services.TemperatureSlave.IsFresh && !DesktopBar.Services.PawnIoTctl.IsAvailable)
-                    RefreshNativeTempStatus(exitCode != 0
-                        ? "未完成(授权窗口被取消或被策略拦截),可再次点击重试"
-                        : "已取消或尚未生效,可再次点击重试");
-            }
-            catch (Exception ex)
-            {
-                RefreshNativeTempStatus("未完成: " + ex.Message);
+                    if (_pawnInstalling && IsVisible) RefreshNativeTempStatus(status);
+                }), localInstaller: localInstaller);
+                _nativeTempResult = note;
+                await System.Threading.Tasks.Task.Run(ProbeSlaveTask);
+                _pawnInstalling = false;
+                RefreshNativeTempStatus(note);
             }
             finally
             {
                 _pawnInstalling = false;
-                if (btn != null)
-                {
-                    btn.IsEnabled = true;
-                    if (!DesktopBar.Services.PawnIoTctl.IsAvailable && !DesktopBar.Services.TemperatureSlave.IsFresh)
-                        btn.Visibility = Visibility.Visible;
-                }
+                _nativeTempButton.IsEnabled = _nativeTempFileButton.IsEnabled = true;
             }
         }
 
@@ -1561,6 +1507,7 @@ namespace DesktopBar
                 }
             }, onCreated: t => autostartToggle = t));
             b1.Children.Add(MakeHint("登录 Windows 后为当前用户启动 YukiDesk。"));
+            b1.Children.Add(Row("设置向导", PanelControls.Button("打开向导", App.ShowSetupWizard), "首次使用 新手教学"));
             GeneralHost.Children.Add(card1);
 
             GeneralHost.Children.Add(BuildRevealCard());
@@ -1815,7 +1762,7 @@ namespace DesktopBar
             roleText.SetResourceReference(TextElement.ForegroundProperty, "SettingsSubTextBrush");
             var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             labels.Children.Add(roleText);
-            labels.Children.Add(new TextBlock { Text = login, FontSize = 14, FontWeight = FontWeights.Medium });
+            labels.Children.Add(new TextBlock { Text = login, FontSize = 14 });
 
             var arrow = new System.Windows.Shapes.Path
             {

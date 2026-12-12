@@ -18,6 +18,7 @@ namespace DesktopBar.Services
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "YukiDesk");
         private static readonly string FilePath = Path.Combine(Dir, "settings.json");
         private static readonly string BackupFilePath = Path.Combine(Dir, "settings.backup.json");
+        private static readonly string SetupWizardSeenPath = Path.Combine(Dir, "setup-wizard-seen");
         private static readonly string LegacyDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DesktopBar");
         private static readonly string LegacyFilePath = Path.Combine(LegacyDir, "settings.json");
@@ -146,6 +147,8 @@ namespace DesktopBar.Services
             s.Scale = Clamp(s.Scale, 0.75, 1.5, 1);
             s.DesktopSpaceHeight = Math.Clamp(s.DesktopSpaceHeight, 38, 160);
             s.HoverCloseDelayMs = Math.Clamp(s.HoverCloseDelayMs, 80, 2000);
+            s.FocusMinutes = Math.Clamp(s.FocusMinutes, 1, 120);
+            s.BreakMinutes = Math.Clamp(s.BreakMinutes, 1, 60);
             s.AnimationDurationMs = Math.Clamp(s.AnimationDurationMs, 60, 1200);
             s.RevealEdgeDwellMs = Math.Clamp(s.RevealEdgeDwellMs, 0, AppSettings.MaxRevealEdgeDwellMs);
             s.RevealDurationSeconds = Math.Clamp(s.RevealDurationSeconds,
@@ -233,15 +236,34 @@ namespace DesktopBar.Services
             return Math.Max(minimum, Math.Min(maximum, value));
         }
 
-        public static void Save(AppSettings s)
+        internal static bool HasSeenSetupWizard => File.Exists(SetupWizardSeenPath);
+
+        internal static void MarkSetupWizardSeen()
         {
-            if (s == null) return;
+            if (HasSeenSetupWizard) return;
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                WriteAtomicText(SetupWizardSeenPath, "1");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                App.Log("记录设置向导已显示失败: " + ex.Message);
+            }
+        }
+
+        public static void Save(AppSettings s) => TrySave(s);
+
+        internal static bool TrySave(AppSettings s)
+        {
+            if (s == null) return false;
             try
             {
                 s = Normalize(s);
                 Directory.CreateDirectory(Dir);
                 WriteAtomicText(FilePath, JsonSerializer.Serialize(s, JsonOptions), _primaryNeedsRecovery ? null : BackupFilePath);
                 _primaryNeedsRecovery = false;
+                return true;
             }
             catch (Exception ex)
             {
@@ -252,6 +274,7 @@ namespace DesktopBar.Services
                     DesktopBar.App.ShowConfigSaveFailure(ex);
                 }
                 catch { }
+                return false;
             }
         }
 

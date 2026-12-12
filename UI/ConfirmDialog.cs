@@ -34,8 +34,6 @@ namespace DesktopBar.UI
             var workArea = SystemParameters.WorkArea;
             var win = new Window
             {
-                FontFamily = Ui.TextFont,
-                FontWeight = FontWeights.SemiBold,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
                 Background = Brushes.Transparent,
@@ -49,6 +47,7 @@ namespace DesktopBar.UI
                 MaxWidth = Math.Min(620, workArea.Width)
             };
 
+            Ui.ApplyTypography(win);
             var titleTb = new TextBlock
             {
                 Text = title,

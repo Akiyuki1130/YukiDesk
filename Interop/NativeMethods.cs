@@ -26,6 +26,9 @@ namespace DesktopBar.Interop
         internal static void PositionBar(IntPtr hwnd, int x, int y, int width, int height)
             => SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
 
+        internal static void MoveHiddenPanel(IntPtr hwnd, int x, int y)
+            => SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+
         [DllImport("user32.dll")]
         internal static extern IntPtr GetForegroundWindow();
 
@@ -1081,24 +1084,43 @@ namespace DesktopBar.Interop
         /// 经由 PowerShell Get-AuthenticodeSignature(底层同为 WinVerifyTrust):
         /// 实测直接 P/Invoke WinVerifyTrust 在部分宿主进程内会被干扰返回 TRUST_E_NOSIGNATURE,
         /// 而该查询在相同环境下结果正确。
-        /// 路径由本应用生成(随机名/固定安装器名),不含用户可控引号。</summary>
+        /// 显式加载系统自带的 Security 模块，避免宿主的 PowerShell 模块路径干扰。</summary>
         public static string GetAuthenticodeStatus(string filePath)
         {
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
             try
             {
-                string escaped = filePath.Replace("'", "''");
-                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
-                    "-NoProfile -NonInteractive -Command \"(Get-AuthenticodeSignature -LiteralPath '" + escaped + "').Status\"")
+                const string command = """
+                    $ErrorActionPreference = 'Stop'
+                    $ProgressPreference = 'SilentlyContinue'
+                    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
+                    (Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:YUKIDESK_AUTHENTICODE_FILE).Status
+                    """;
+                var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+                    @"WindowsPowerShell\v1.0\powershell.exe"))
                 {
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                psi.ArgumentList.Add("-NoProfile");
+                psi.ArgumentList.Add("-NonInteractive");
+                psi.ArgumentList.Add("-EncodedCommand");
+                psi.ArgumentList.Add(Convert.ToBase64String(Encoding.Unicode.GetBytes(command)));
+                psi.Environment.Remove("PSModulePath");
+                psi.Environment["YUKIDESK_AUTHENTICODE_FILE"] = Path.GetFullPath(filePath);
+
                 using var p = System.Diagnostics.Process.Start(psi);
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(20000);
+                if (p == null) return null;
+                var stdout = p.StandardOutput.ReadToEndAsync();
+                _ = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(20000))
+                {
+                    p.Kill();
+                    return null;
+                }
+                string output = stdout.GetAwaiter().GetResult();
                 if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(output)) return null;
                 return output.Trim();
             }

@@ -66,14 +66,14 @@ namespace DesktopBar.UI
 
             var sp = new StackPanel();
             var choices = keyboard ? new List<Button>() : null;
-            TextElement.SetFontFamily(sp, Ui.TextFont);
+            Ui.ApplyTypography(sp);
             void AddCaption(string value)
             {
                 var captionText = new TextBlock
                 {
                     Text = value,
                     FontSize = 12 * s,
-                    FontWeight = FontWeights.SemiBold,
+                    FontWeight = FontWeights.Normal,
                     Opacity = 0.78,
                     MaxWidth = 250 * s,
                     TextTrimming = TextTrimming.CharacterEllipsis,

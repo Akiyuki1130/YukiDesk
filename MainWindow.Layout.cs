@@ -34,12 +34,16 @@ namespace DesktopBar
                 if (_barGlassHost != null) _barGlassHost.Visibility = secondary ? Visibility.Hidden : Visibility.Visible;
                 UpdatePresentationTimers();
             }
-            var scale = VisualTreeHelper.GetDpi(this);
-            Width = bounds.Width / scale.DpiScaleX;
+            var handle = new WindowInteropHelper(this).Handle;
+            // 先物理移屏，让 WPF 收到 WM_DPICHANGED，再用目标屏比例计算逻辑宽高。
+            var previous = VisualTreeHelper.GetDpi(this);
             Height = 46 * Ui.Scale;
-            NativeMethods.PositionBar(new WindowInteropHelper(this).Handle, bounds.Left, bounds.Top,
-                bounds.Width, (int)Math.Round(Height * scale.DpiScaleY));
-            if (!secondary) DesktopSpaceService.Apply(App.ActiveSettings, new WindowInteropHelper(this).Handle);
+            NativeMethods.PositionBar(handle, bounds.Left, bounds.Top, bounds.Width, (int)Math.Round(Height * previous.DpiScaleY));
+            var current = VisualTreeHelper.GetDpi(this);
+            Width = bounds.Width / current.DpiScaleX;
+            if (!previous.Equals(current))
+                NativeMethods.PositionBar(handle, bounds.Left, bounds.Top, bounds.Width, (int)Math.Round(Height * current.DpiScaleY));
+            if (!secondary) DesktopSpaceService.Apply(App.ActiveSettings, handle);
         }
 
         private void BuildBarModules(Grid root)

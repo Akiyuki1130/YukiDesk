@@ -109,7 +109,7 @@ namespace DesktopBar.UI
             browser.Children.Add(_gridScroll);
             browser.Children.Add(BuildVirtualList());
             SetFolderViewMode();
-            _showMore = PanelControls.Button("显示更多", () => { _visibleLimit += 144; RefreshView(); });
+            _showMore = PanelControls.Button("显示更多", () => { _visibleLimit += 144; RefreshView(); }, scaleWithBar: true);
             _showMore.Visibility = Visibility.Collapsed;
             browser.Children.Add(_showMore);
             _previewLabel = PanelControls.Text("");

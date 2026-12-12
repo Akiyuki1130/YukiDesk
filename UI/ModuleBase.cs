@@ -214,7 +214,7 @@ namespace DesktopBar.UI
             w.LocationChanged += (s, e) => UpdatePanelFrame();
             Panel.MouseEnter += (s, e) => _closeTimer.Stop();
             Panel.MouseLeave += (s, e) => { if (Open) StartCloseTimer(); };
-            w.FontFamily = Ui.TextFont;
+            Ui.ApplyTypography(w);
             PanelWindow = w;
         }
 
@@ -621,19 +621,18 @@ namespace DesktopBar.UI
             // 否则高缩放下展开页错位约 (scale-1)*100%,贴边 clamp 与上下翻转判断也全部失真。
             var dpi = VisualTreeHelper.GetDpi(Pill);
             var screenPt = Pill.PointToScreen(new Point(0, 0));
+            var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)screenPt.X, (int)screenPt.Y)).WorkingArea;
+            // 独立面板可能还留在上次的屏幕；先让隐藏窗口取得目标 DPI 再测量文本。
+            if (!PanelWindow.IsVisible && !VisualTreeHelper.GetDpi(PanelWindow).Equals(dpi))
+                NativeMethods.MoveHiddenPanel(hwnd, screen.Left, screen.Top);
             var p = new Point(screenPt.X / dpi.DpiScaleX, screenPt.Y / dpi.DpiScaleY);
             var pillBounds = new Rect(p, new Size(Pill.ActualWidth, Pill.ActualHeight));
             Panel.Visibility = Visibility.Visible;
             MeasurePanel();
             double width = Math.Max(1, Panel.DesiredSize.Width);
             double height = Math.Max(1, Panel.DesiredSize.Height);
-            var work = SystemParameters.WorkArea;
-            if (App.Bar?.IsOnSecondaryScreen == true)
-            {
-                var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)screenPt.X, (int)screenPt.Y)).WorkingArea;
-                work = new Rect(screen.Left / dpi.DpiScaleX, screen.Top / dpi.DpiScaleY,
-                    screen.Width / dpi.DpiScaleX, screen.Height / dpi.DpiScaleY);
-            }
+            var work = new Rect(screen.Left / dpi.DpiScaleX, screen.Top / dpi.DpiScaleY,
+                screen.Width / dpi.DpiScaleX, screen.Height / dpi.DpiScaleY);
             _panelEnvelope = GetPanelEnvelope(new Size(width, height));
             bool reserve = !_panelEnvelope.IsEmpty;
             if (reserve)
@@ -1032,7 +1031,7 @@ namespace DesktopBar.UI
         {
             var t = new TextBlock
             {
-                Text = text, VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.SemiBold
+                Text = text, VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.Normal
             };
             _texts.Add((t, delta));
             ApplyFont(t, delta);
@@ -1040,11 +1039,7 @@ namespace DesktopBar.UI
         }
 
         protected TextBlock MakePillText(string text, double delta = 0)
-        {
-            var label = MakeText(text, delta);
-            label.FontWeight = FontWeights.Medium;
-            return label;
-        }
+            => MakeText(text, delta);
 
         private void ApplyFont(TextBlock t, double delta)
         {
@@ -1329,6 +1324,7 @@ namespace DesktopBar.UI
             var scroller = new Canvas { RenderTransform = _translate };
             scroller.Children.Add(_tb);
             Children.Add(scroller);
+            Loaded += (_, _) => Refresh();
         }
 
         public void SetText(string text)
@@ -1369,11 +1365,17 @@ namespace DesktopBar.UI
             }
         }
 
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            if (IsLoaded) Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(Refresh));
+        }
+
         private FormattedText Measure(string s)
         {
             return new FormattedText(s, CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
                 new Typeface(_tb.FontFamily, _tb.FontStyle, _tb.FontWeight, _tb.FontStretch),
-                _tb.FontSize, Brushes.Black, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+                _tb.FontSize, Brushes.Black, null, TextOptions.GetTextFormattingMode(_tb), VisualTreeHelper.GetDpi(_tb).PixelsPerDip);
         }
     }
 }

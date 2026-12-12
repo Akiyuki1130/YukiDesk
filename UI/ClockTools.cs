@@ -3,7 +3,11 @@ using System.Globalization;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using DesktopBar.Interop;
 
@@ -14,16 +18,29 @@ namespace DesktopBar.UI
         private const string CopyDateTimeLabel = "复制日期时间";
         private readonly TextBlock _zone;
         private readonly TextBlock _monthTitle;
-        private readonly TextBlock _remaining;
-        private readonly Button _pauseTimer, _extendTimer, _stopTimer, _copyDate, _calendarToggle;
+        private readonly TextBlock _timerTitle, _remaining;
+        private readonly Button _startFocus, _startBreak;
+        private readonly Button _pauseTimer, _extendTimer, _nextTimer, _customTimer, _copyDate, _calendarToggle;
         private readonly AnimatedPanelSection _calendar;
-        private readonly StackPanel _timerActions;
+        private readonly ScrollViewer _calendarViewport;
+        private readonly Func<double> _extraHeight;
+        private readonly UniformGrid _timerPresets, _timerActions, _timerDone;
+        private readonly Ellipse _progress;
+        private readonly Path _statusIcon;
         private readonly Grid _days;
         private TimeZoneInfo _secondZone;
         private string _zoneId;
         private DateTime _month;
         private DateTime _renderedDate;
         private bool _copyingDate;
+        private enum TimerKind { Custom, Focus, Break }
+        private const long MaxRemainingMs = 720 * 60000;
+        private static int FocusMinutes => Math.Clamp(App.Settings.FocusMinutes, 1, 120);
+        private static int BreakMinutes => Math.Clamp(App.Settings.BreakMinutes, 1, 60);
+        private (TimerKind Kind, bool Active, bool Paused, bool Done, int Focus, int Break) _timerView;
+        // 计时归应用持有。重建模块、隐藏顶栏或切换预设时不丢失本轮进度。
+        private static TimerKind _kind;
+        private static long _initialMs, _totalMs;
         private static long _timerDeadline;
         private static long _pausedRemaining;
         private static bool _finished;
@@ -32,7 +49,10 @@ namespace DesktopBar.UI
 
         private static long RemainingMs => _pausedRemaining > 0 ? _pausedRemaining : Math.Max(0, _timerDeadline - Environment.TickCount64);
         private static bool HasCountdown => _timerDeadline != 0 || _pausedRemaining > 0;
-        internal static string CapsuleCountdown => HasCountdown ? FormatRemaining(RemainingMs) : _finished ? "计时到点" : null;
+        private static string TimerName => _kind switch { TimerKind.Focus => "专注", TimerKind.Break => "休息", _ => "倒计时" };
+        internal static string CapsuleCountdown => HasCountdown
+            ? (_pausedRemaining > 0 ? "暂停 " : _kind == TimerKind.Custom ? "" : TimerName + " ") + FormatRemaining(RemainingMs)
+            : _finished ? TimerName + "结束" : null;
         internal static int UntilCountdownUpdate
         {
             get
@@ -42,15 +62,17 @@ namespace DesktopBar.UI
             }
         }
 
-        internal ClockTools()
+        internal ClockTools(Func<double> extraHeight)
         {
-            Width = 218 * Ui.Scale;
+            _extraHeight = extraHeight;
+            Width = Math.Max(201, 228 * Ui.Scale);
             Margin = new Thickness(1, 7, 1, 2);
-            _zone = PanelControls.Text("");
+            _zone = Label("");
             _zone.TextWrapping = TextWrapping.Wrap;
+            _zone.TextAlignment = TextAlignment.Center;
             Children.Add(_zone);
             UpdateTimeZone();
-            _monthTitle = PanelControls.Text("");
+            _monthTitle = Label("");
             _monthTitle.HorizontalAlignment = HorizontalAlignment.Center;
             _monthTitle.VerticalAlignment = VerticalAlignment.Center;
             var nav = new DockPanel { Margin = new Thickness(0, 5, 0, 3) };
@@ -70,46 +92,103 @@ namespace DesktopBar.UI
             _days = new Grid();
             for (int column = 0; column < 7; column++) _days.ColumnDefinitions.Add(new ColumnDefinition());
             for (int row = 0; row < 7; row++) _days.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var actions = ActionRow();
             _calendar = new AnimatedPanelSection();
             _calendarToggle = ActionButton("日历", ToggleCalendar);
             _copyDate = ActionButton(CopyDateTimeLabel, () => _ = CopyDateAsync());
-            _copyDate.MinWidth = 90 * Ui.Scale;
-            actions.Children.Add(_calendarToggle);
-            actions.Children.Add(_copyDate);
-            actions.Children.Add(ActionButton("倒计时", StartTimer));
-            Children.Add(actions);
-            _timerActions = ActionRow();
-            _pauseTimer = ActionButton("暂停", TogglePause);
-            _extendTimer = ActionButton("+1 分钟", ExtendTimer);
-            _stopTimer = ActionButton("停止", StopTimer);
-            _timerActions.Children.Add(_pauseTimer);
-            _timerActions.Children.Add(_extendTimer);
-            _timerActions.Children.Add(_stopTimer);
-            Children.Add(_timerActions);
-            _remaining = PanelControls.Text("");
-            _remaining.Margin = new Thickness(6, 2, 6, 3);
-            _remaining.HorizontalAlignment = HorizontalAlignment.Center;
-            Children.Add(_remaining);
+            Children.Add(ActionRow(_calendarToggle, _copyDate));
             var calendar = new StackPanel { Margin = new Thickness(3 * Ui.Scale, 6 * Ui.Scale, 3 * Ui.Scale, 0) };
             calendar.Children.Add(nav);
             calendar.Children.Add(_days);
-            _calendar.Content = calendar;
+            _calendarViewport = new ScrollViewer { Content = calendar, Focusable = false,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            _calendar.Content = _calendarViewport;
             Children.Add(_calendar);
+            double scale = Ui.Scale;
+            var divider = new Border { Height = 1, Margin = new Thickness(2, 12 * scale, 2, 9 * scale) };
+            divider.SetResourceReference(Border.BackgroundProperty, "ThemePanelHover");
+            Children.Add(divider);
+            var header = new DockPanel { Margin = new Thickness(5 * scale, 0, 2 * scale, 0), Height = 26 * scale };
+            _customTimer = ActionButton("自定义…", StartCustomTimer);
+            _customTimer.Margin = new Thickness(0);
+            _customTimer.ToolTip = "输入分钟和秒数";
+            DockPanel.SetDock(_customTimer, Dock.Right);
+            header.Children.Add(_customTimer);
+            _remaining = PanelControls.Text("");
+            _remaining.FontWeight = FontWeights.Normal;
+            _remaining.FontSize = 17 * scale;
+            _remaining.Margin = new Thickness(0, 0, 4 * scale, 0);
+            _remaining.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(_remaining, Dock.Right);
+            header.Children.Add(_remaining);
+            header.Children.Add(BuildDial(out _progress, out _statusIcon));
+            _timerTitle = PanelControls.Text("");
+            _timerTitle.FontWeight = FontWeights.Bold;
+            _timerTitle.FontSize = Math.Max(12, 13 * scale);
+            _timerTitle.VerticalAlignment = VerticalAlignment.Center;
+            header.Children.Add(_timerTitle);
+            Children.Add(header);
+            _startFocus = ActionButton("", StartFocus);
+            _startBreak = ActionButton("", StartBreak);
+            _timerPresets = ActionRow(_startFocus, _startBreak);
+            _pauseTimer = ActionButton("暂停", TogglePause);
+            _extendTimer = ActionButton("+1 分钟", ExtendTimer);
+            _timerActions = ActionRow(_pauseTimer, _extendTimer, ActionButton("停止", StopTimer));
+            _nextTimer = ActionButton("", () => { if (_kind == TimerKind.Break) StartFocus(); else StartBreak(); });
+            _nextTimer.Padding = new Thickness(2 * scale, 0, 2 * scale, 0);
+            _timerDone = ActionRow(ActionButton("再来一轮", () => StartTimer(_kind, _initialMs)), _nextTimer, ActionButton("完成", StopTimer));
+            Children.Add(_timerPresets);
+            Children.Add(_timerActions);
+            Children.Add(_timerDone);
             _month = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
             Refresh(DateTime.Now);
         }
 
-        private static StackPanel ActionRow() => new()
+        // 固定 22 × 22 设计网格，环的中心线直径为线宽的 10 倍。
+        private const double Circumference = Math.PI * 10;
+        private static readonly Geometry ClockHands = Geometry.Parse("M11,5.8 V11 L14.5,13.3");
+        private static readonly Geometry PauseMark = Geometry.Parse("M9,8 V14 M13,8 V14");
+        private static readonly Geometry CheckMark = Geometry.Parse("M6.8,11 L9.8,14 L15.5,8");
+
+        private static Viewbox BuildDial(out Ellipse progress, out Path icon)
         {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 7 * Ui.Scale, 0, 0)
-        };
+            var dial = new Grid { Width = 22, Height = 22 };
+            var track = new Ellipse { StrokeThickness = 2 };
+            track.SetResourceReference(Shape.StrokeProperty, "ThemePanelSelected");
+            progress = new Ellipse
+            {
+                StrokeThickness = 2, StrokeDashArray = new DoubleCollection { Circumference, Circumference },
+                RenderTransform = new RotateTransform(-90, 11, 11)
+            };
+            progress.SetResourceReference(Shape.StrokeProperty, "ThemePanelText");
+            icon = new Path { StrokeThickness = 1.8, StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            icon.SetResourceReference(Shape.StrokeProperty, "ThemePanelText");
+            dial.Children.Add(track);
+            dial.Children.Add(progress);
+            dial.Children.Add(icon);
+            return new Viewbox { Width = 20 * Ui.Scale, Height = 20 * Ui.Scale, Child = dial,
+                Margin = new Thickness(0, 0, 7 * Ui.Scale, 0) };
+        }
+
+        private static UniformGrid ActionRow(params Button[] actions)
+        {
+            var row = new UniformGrid { Rows = 1, Margin = new Thickness(0, 7 * Ui.Scale, 0, 0) };
+            foreach (var button in actions) row.Children.Add(button);
+            return row;
+        }
+
+        private static TextBlock Label(string value)
+        {
+            var label = PanelControls.Text(value);
+            label.FontSize = Math.Max(11, label.FontSize);
+            return label;
+        }
 
         private static Button ActionButton(string title, Action click)
         {
             var button = PanelControls.GlassButton(title, click, compact: true);
+            button.FontSize = Math.Max(11, button.FontSize);
             button.Margin = new Thickness(2 * Ui.Scale, 0, 2 * Ui.Scale, 0);
             button.Padding = new Thickness(7 * Ui.Scale, 2 * Ui.Scale, 7 * Ui.Scale, 2 * Ui.Scale);
             return button;
@@ -130,7 +209,14 @@ namespace DesktopBar.UI
         private void ToggleCalendar()
         {
             bool expanded = !_calendar.Expanded;
-            if (expanded && _renderedDate != DateTime.Today) RenderCalendar(DateTime.Today);
+            if (expanded)
+            {
+                if (_renderedDate != DateTime.Today) RenderCalendar(DateTime.Today);
+                // 小屏或大缩放时只滚动日历，保持日期和倒计时操作可见。
+                double room = _extraHeight() + (_calendar.Visibility == Visibility.Visible ? _calendar.ActualHeight : 0);
+                _calendarViewport.MaxHeight = Math.Max(32, room - 8 * Ui.Scale);
+                _calendarViewport.ScrollToTop();
+            }
             _calendar.SetExpanded(expanded);
             _calendarToggle.Content = expanded ? "收起日历" : "日历";
         }
@@ -173,15 +259,38 @@ namespace DesktopBar.UI
                 if (_zone.Text != text) _zone.Text = text;
             }
             if (_calendar.Expanded && _renderedDate != now.Date) RenderCalendar(now.Date);
-            string value = HasCountdown ? (_pausedRemaining > 0 ? "已暂停 " : "剩余 ") + FormatRemaining(RemainingMs)
-                : _finished ? "倒计时已结束" : "";
+            RefreshTimer();
+        }
+
+        private void RefreshTimer()
+        {
+            bool paused = _pausedRemaining > 0;
+            long remaining = RemainingMs;
+            var state = (_kind, HasCountdown, paused, _finished, FocusMinutes, BreakMinutes);
+            if (_timerView != state)
+            {
+                _timerView = state;
+                _startFocus.Content = $"专注 {FocusMinutes} 分钟";
+                _startBreak.Content = $"休息 {BreakMinutes} 分钟";
+                _nextTimer.Content = _kind == TimerKind.Break ? $"专注 {FocusMinutes} 分" : $"休息 {BreakMinutes} 分";
+                _timerTitle.Text = _finished ? TimerName + "结束" : paused ? TimerName + "已暂停"
+                    : HasCountdown ? TimerName + "中" : "倒计时";
+                _customTimer.Visibility = HasCountdown || _finished ? Visibility.Collapsed : Visibility.Visible;
+                _remaining.Visibility = HasCountdown || _finished ? Visibility.Visible : Visibility.Collapsed;
+                _pauseTimer.Content = paused ? "继续" : "暂停";
+                _statusIcon.Data = _finished ? CheckMark : paused ? PauseMark : ClockHands;
+                var next = HasCountdown ? _timerActions : _finished ? _timerDone : _timerPresets;
+                _timerPresets.Visibility = _timerActions.Visibility = _timerDone.Visibility = Visibility.Collapsed;
+                next.Visibility = Visibility.Visible;
+                if (IsVisible && SystemParameters.ClientAreaAnimation)
+                    next.BeginAnimation(OpacityProperty, new DoubleAnimation(.35, 1, TimeSpan.FromMilliseconds(165))
+                        { FillBehavior = FillBehavior.Stop });
+            }
+            _extendTimer.IsEnabled = remaining < MaxRemainingMs;
+            string value = HasCountdown ? FormatRemaining(remaining) : _finished ? FormatRemaining(_totalMs) : "";
             if (_remaining.Text != value) _remaining.Text = value;
-            _remaining.Visibility = value.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            _pauseTimer.Visibility = _extendTimer.Visibility = HasCountdown ? Visibility.Visible : Visibility.Collapsed;
-            _timerActions.Visibility = HasCountdown || _finished ? Visibility.Visible : Visibility.Collapsed;
-            _pauseTimer.Content = _pausedRemaining > 0 ? "继续" : "暂停";
-            _stopTimer.Visibility = HasCountdown || _finished ? Visibility.Visible : Visibility.Collapsed;
-            _stopTimer.Content = _finished ? "清除提醒" : "停止";
+            // 仅在可见面板随读数更新，暂停和隐藏时无需动画时钟。
+            _progress.StrokeDashOffset = HasCountdown ? Circumference * (1 - remaining / (double)_totalMs) : 0;
         }
 
         private static string FormatRemaining(long milliseconds)
@@ -213,7 +322,7 @@ namespace DesktopBar.UI
 
             void Add(int row, int column, string text, bool isToday)
             {
-                var label = PanelControls.Text(text);
+                var label = Label(text);
                 label.TextAlignment = TextAlignment.Center;
                 label.VerticalAlignment = VerticalAlignment.Center;
                 label.FontWeight = isToday ? FontWeights.Bold : FontWeights.Normal;
@@ -245,11 +354,21 @@ namespace DesktopBar.UI
             _copyingDate = false;
         }
 
-        private void StartTimer()
+        private void StartCustomTimer()
         {
-            if (Prompt.ShowCountdown() is not TimeSpan duration) return;
+            if (Prompt.ShowCountdown() is TimeSpan duration)
+                StartTimer(TimerKind.Custom, (long)duration.TotalMilliseconds);
+        }
+
+        private void StartFocus() => StartTimer(TimerKind.Focus, FocusMinutes * 60000L);
+        private void StartBreak() => StartTimer(TimerKind.Break, BreakMinutes * 60000L);
+
+        private void StartTimer(TimerKind kind, long durationMs)
+        {
             StopCountdown();
-            _timerDeadline = Environment.TickCount64 + (long)duration.TotalMilliseconds;
+            _kind = kind;
+            _initialMs = _totalMs = durationMs;
+            _timerDeadline = Environment.TickCount64 + durationMs;
             ArmCountdown();
             RefreshCountdown();
         }
@@ -285,15 +404,16 @@ namespace DesktopBar.UI
 
         private void TogglePause()
         {
+            long remaining = RemainingMs;
             if (_pausedRemaining > 0)
             {
                 _timerDeadline = Environment.TickCount64 + _pausedRemaining;
                 _pausedRemaining = 0;
                 ArmCountdown();
             }
-            else if (_timerDeadline != 0 && RemainingMs > 0)
+            else if (_timerDeadline != 0 && remaining > 0)
             {
-                _pausedRemaining = RemainingMs;
+                _pausedRemaining = remaining;
                 _timerDeadline = 0;
                 _countdown?.Stop();
             }
@@ -302,10 +422,14 @@ namespace DesktopBar.UI
 
         private void ExtendTimer()
         {
-            if (_pausedRemaining > 0) _pausedRemaining = Math.Min(720 * 60000L, _pausedRemaining + 60000);
-            else if (_timerDeadline != 0)
+            long remaining = RemainingMs;
+            if (remaining <= 0) return;
+            long increase = Math.Min(60000, MaxRemainingMs - remaining);
+            _totalMs += increase;
+            if (_pausedRemaining > 0) _pausedRemaining += increase;
+            else
             {
-                _timerDeadline = Environment.TickCount64 + Math.Min(720 * 60000L, RemainingMs + 60000);
+                _timerDeadline += increase;
                 ArmCountdown();
             }
             RefreshCountdown();

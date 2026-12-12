@@ -122,6 +122,8 @@ namespace DesktopBar.Models
         public bool ShowSeconds { get; set; } = true;
         public bool ShowDate { get; set; } = false;
         public bool ShowWeekday { get; set; } = false;
+        public int FocusMinutes { get; set; } = 25;
+        public int BreakMinutes { get; set; } = 5;
 
         // 小文件夹
         public string StorageRoot { get; set; } = Path.Combine(

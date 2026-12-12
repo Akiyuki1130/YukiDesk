@@ -252,12 +252,13 @@ namespace DesktopBar
         private static string HotkeyStatus(bool enabled, bool? registered)
             => !enabled ? "关闭" : registered == true ? "已注册" : "未注册";
 
-        private void RefreshSettingsPages()
+        internal void RefreshSettingsPages()
         {
             var view = FindPage(_currentPage);
             double offset = view?.VerticalOffset ?? 0;
             EndRevealShortcutCapture();
             RemoveDesktopObservers();
+            _syncClockPosition = _syncLayoutPosition = null;
             ApplyWindowTheme();
             SettingsThemeHost.Content = BuildThemeModePicker();
             var visited = _builtPages.ToArray();

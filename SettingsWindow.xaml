@@ -5,7 +5,7 @@
         xmlns:ui="clr-namespace:DesktopBar.UI"
         Title="YukiDesk 设置" Width="1000" Height="700"
         FontFamily="{x:Static ui:Ui.TextFont}" FontSize="14"
-        TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="Grayscale"
+        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         WindowStartupLocation="CenterScreen" Topmost="False" ShowInTaskbar="True"
@@ -14,7 +14,7 @@
     <Window.Resources>
         <DataTemplate x:Key="DesktopTargetRow">
             <StackPanel ToolTip="{Binding Detail}">
-                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" FontWeight="Medium"/>
+                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/>
                 <TextBlock Text="{Binding Detail}" TextTrimming="CharacterEllipsis" FontSize="11"
                            Foreground="{DynamicResource SettingsSubTextBrush}" Margin="0,2,0,0"/>
             </StackPanel>
@@ -139,7 +139,7 @@
                     <Border Height="1" VerticalAlignment="Bottom" Background="{DynamicResource SettingsDivider}"/>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0,0,0">
                         <ContentControl x:Name="TitleIconHost" VerticalAlignment="Center" IsHitTestVisible="False"/>
-                        <TextBlock Text="YukiDesk 设置" FontSize="15" FontWeight="Medium" Foreground="{DynamicResource SettingsTextBrush}"
+                        <TextBlock Text="YukiDesk 设置" FontSize="15" Foreground="{DynamicResource SettingsTextBrush}"
                                    Margin="9,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0">
@@ -187,7 +187,14 @@
                             <ScrollViewer x:Name="NavigationScroll" VerticalScrollBarVisibility="Auto"
                                           HorizontalScrollBarVisibility="Disabled" Focusable="False">
                             <StackPanel x:Name="NavigationItems" VerticalAlignment="Top">
-                                <RadioButton Style="{StaticResource NavRadio}" GroupName="SettingsPages" IsChecked="True"
+                                <RadioButton Style="{StaticResource NavRadio}" GroupName="SettingsPages"
+                                             AutomationProperties.Name="概览" Checked="Nav_Checked" Tag="Overview">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Style="{StaticResource NavIcon}" Data="M 1.5,7 L 8,1.6 14.5,7 V 13 Q 14.5,14.4 13,14.4 H 10 V 9.4 H 6 V 14.4 H 3 Q 1.5,14.4 1.5,13 Z"/>
+                                        <TextBlock Text="概览" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton Style="{StaticResource NavRadio}" GroupName="SettingsPages"
                                              AutomationProperties.Name="外观" Checked="Nav_Checked" Tag="Appearance">
                                     <StackPanel Orientation="Horizontal">
                                         <Path Style="{StaticResource NavIcon}" Data="M 8,1.5 C 4.4,1.5 1.5,4 1.5,7.7 C 1.5,11.6 4,14.4 7.3,14.4 C 8.6,14.4 8.6,13.4 8.1,12.5 C 7.5,11.4 8.1,10.5 9.4,10.5 L 11.4,10.5 C 13.5,10.5 14.6,9.1 14.6,7.4 C 14.6,4.2 11.9,1.5 8,1.5 Z M 4.4,7 L 4.5,7 M 6.6,4.9 L 6.7,4.9 M 9.6,4.9 L 9.7,4.9 M 11.7,7 L 11.8,7"/>
@@ -240,7 +247,7 @@
                                         <StackPanel>
                                             <StackPanel.ToolTip>
                                                 <StackPanel MaxWidth="280">
-                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" FontWeight="Bold" TextWrapping="Wrap"/>
                                                     <TextBlock Text="{Binding Context, Mode=OneTime}" Margin="0,3,0,0" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                             </StackPanel.ToolTip>
@@ -269,10 +276,24 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock x:Name="PageTitle" Text="外观" FontSize="24" FontWeight="Medium"
-                               Margin="27,20,27,16" Foreground="{DynamicResource SettingsTextBrush}"/>
+                    <Grid Margin="27,16,27,15">
+                        <TextBlock x:Name="PageTitle" FontSize="23" FontWeight="Bold" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource SettingsTextBrush}"/>
+                        <Button x:Name="WizardLink" Style="{StaticResource Btn}" Click="WizardLink_Click" HorizontalAlignment="Right"
+                                AutomationProperties.Name="打开设置向导" ToolTip="重新查看基础教学，或分步配置顶栏">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="M7,0 L8.8,5.2 14,7 8.8,8.8 7,14 5.2,8.8 0,7 5.2,5.2 Z M13,0 V4 M11,2 H15"
+                                      Stroke="{DynamicResource SettingsAccent}" StrokeThickness="1.2" StrokeLineJoin="Round"
+                                      Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="设置向导"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
                     <Grid x:Name="PagesGrid" Grid.Row="1" ClipToBounds="True">
-                        <ScrollViewer Tag="Appearance" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <ScrollViewer Tag="Overview" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed">
+                            <StackPanel x:Name="OverviewHost" Margin="27,0,27,21"/>
+                        </ScrollViewer>
+                        <ScrollViewer Tag="Appearance" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed">
                             <StackPanel x:Name="AppearanceHost" Margin="27,0,27,24"/>
                         </ScrollViewer>
                         <ScrollViewer Tag="Time" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed">
