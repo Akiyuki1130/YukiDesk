@@ -818,6 +818,15 @@ namespace DesktopBar
         private void BuildFoldersPage()
         {
             FoldersHost.Children.Clear();
+            var dropCard = Card("拖入文件", "拖入小文件夹或直连文件夹时，按住 Ctrl 可临时复制，按住 Shift 可临时移动。仅支持复制的来源仍会复制。", out var dropBody);
+            dropBody.Children.Add(Row("默认拖入操作", BuildChoices("folderDrop", S.CopyOnFolderDrop ? 1 : 0,
+                new[] { ("移动", 0), ("复制", 1) }, mode =>
+                {
+                    S.CopyOnFolderDrop = mode == 1;
+                    App.Save();
+                }), "拖放 拖动 文件移动 文件复制 剪切 Ctrl Shift"));
+            FoldersHost.Children.Add(dropCard);
+
             var pathCard = Card("存储路径", "顶栏会同步显示这个目录下的子文件夹。", out var pathBody);
             var pathBox = new TextBox
             {

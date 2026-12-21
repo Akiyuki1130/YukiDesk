@@ -298,7 +298,7 @@
                             <StackPanel>
                                 <TextBlock Text="把顶栏用作文件入口" Style="{StaticResource WizardHeading}"/>
                                 <TextBlock Style="{StaticResource WizardCaption}" Margin="0,5,0,0"
-                                           Text="把文件拖到胶囊即可整理。在「小文件夹」设置中可以直接挂载已有目录、指定临时收件箱，也能给文件夹排序。"/>
+                                           Text="拖到胶囊时，按住 Ctrl 可复制，按住 Shift 可移动。在「小文件夹」设置中可选择默认操作、挂载已有目录或调整排序。"/>
                                 <TextBlock Style="{StaticResource WizardCaption}" Margin="0,5,0,0"
                                            Text="打开「常用」后，可在一个胶囊里访问置顶的文件、文件夹和常用项。"/>
                             </StackPanel>

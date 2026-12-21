@@ -130,6 +130,7 @@ namespace DesktopBar.Models
             System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
             "YukiDesk", "MiniFolders");
         public List<string> Folders { get; set; } = new List<string>();
+        public bool CopyOnFolderDrop { get; set; }
 
         // 桌面与通用
         public bool AutoStart { get; set; } = false;

@@ -42,7 +42,7 @@ namespace DesktopBar.Services
             "WallpaperFadeDurationMs", "GlassFrost", "GlassRefraction", "GlassRim", "GlassChroma", "SettingsThemeMode",
             "TimeOnRight", "ShowSeconds", "ShowDate", "ShowWeekday", "SecondTimeZoneId", "FocusMinutes", "BreakMinutes", "DesktopSpaceHeight",
             "RevealHotkeyKey", "RevealHotkeyModifiers",
-            "EdgeExcludedApps", "AppScenes"
+            "EdgeExcludedApps", "AppScenes", "CopyOnFolderDrop"
         };
         private static readonly HashSet<string> AppSceneFields = new(
             PresetFields.Where(field => field != "RevealWithHotkey"), StringComparer.Ordinal);

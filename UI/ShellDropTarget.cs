@@ -26,6 +26,7 @@ namespace DesktopBar.UI
         private ShellFiles.DropSession _session;
         private bool _registered;
         private bool _dropping;
+        private bool _rightDrag;
 
         private ShellDropTarget(HwndSource source)
         {
@@ -89,9 +90,24 @@ namespace DesktopBar.UI
             return null;
         }
 
+        // 只向 Shell 表达默认意图。保留数据源允许的操作、右键菜单和用户显式按下的修饰键。
+        internal static uint FolderKeys(uint keys, uint effects, bool copy, bool rightDrag, string path)
+        {
+            const uint right = 2, shift = 4, control = 8, alt = 32;
+            const uint canCopy = 1, canMove = 2;
+            if (path == null || path == ShellFiles.RecycleBin || rightDrag || (keys & (right | shift | control | alt)) != 0)
+                return keys;
+            if ((effects & (copy ? canCopy : canMove)) == 0) return keys;
+            return keys | (copy ? control : shift);
+        }
+
+        private uint EffectiveKeys(uint keys, uint effects, Zone zone)
+            => FolderKeys(keys, effects, App.Settings.CopyOnFolderDrop, _rightDrag, zone?.Path);
+
         private uint UpdateTarget(uint keys, ShellFiles.ScreenPoint point, uint effects)
         {
             var zone = _data != null ? HitTest(point) : null;
+            keys = EffectiveKeys(keys, effects, zone);
             if (ReferenceEquals(zone, _zone))
                 return _session?.Over(keys, point, effects) ?? 0;
 
@@ -124,6 +140,7 @@ namespace DesktopBar.UI
             }
             DragLeave();
             _data = data;
+            _rightDrag = (keys & 2) != 0;
             return DragOver(keys, point, ref effects);
         }
 
@@ -178,6 +195,7 @@ namespace DesktopBar.UI
                 _zone = null;
                 if (session == null) return 0;
 
+                keys = EffectiveKeys(keys, allowed, zone);
                 ShellFiles.DropResult performed = default;
                 _dropping = true;
                 try { zone.RunDrop(() => performed = CompleteDrop(session, _window, zone.Path, keys, point, allowed)); }
