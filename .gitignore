@@ -21,3 +21,6 @@ publish/
 
 # Ops tooling lock droppings (never part of the source tree)
 .dsh-ops-update-*.lock
+
+# Rust native build
+/native/target/

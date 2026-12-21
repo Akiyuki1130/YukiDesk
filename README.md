@@ -1,5 +1,7 @@
 # YukiDesk
 
+**3.0.0 Rust 原生预览版** 已提供 [x64 安装包](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0) 和 [使用与构建说明](native/README.md)。原生版安装在独立目录。请先从托盘退出 2.x，再启动原生版。下文介绍 2.x 稳定版。
+
 YukiDesk 是 Windows 桌面上的一条可自定义顶栏。它把小文件夹、时钟、音乐控制和性能监测放进一排胶囊里。普通窗口会盖过顶栏，回到桌面就能继续使用。
 
 [下载最新版](../../releases/latest) · [更新公告](release-notes.md)

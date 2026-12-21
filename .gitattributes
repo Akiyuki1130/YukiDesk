@@ -2,3 +2,7 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 *.iss text eol=crlf
+
+native/*.toml text eol=lf
+native/*.lock text eol=lf
+native/**/*.rs text eol=lf

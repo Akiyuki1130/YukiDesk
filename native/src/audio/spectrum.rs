@@ -1,0 +1,460 @@
+//! WASAPI 播放环回，只分析当前输出，不使用麦克风，不保存音频。
+//! 2048 点汉宁窗 + 对数频段。预分配 FFT 表，静音时跳过变换。
+use super::{Notify, Shared, enumerator, output};
+use std::{
+    f32::consts::TAU,
+    ptr::null_mut,
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT},
+        Media::Audio::*,
+        System::{
+            Com::{CLSCTX_ALL, CoTaskMemFree},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    },
+    core::{GUID, Result},
+};
+
+const N: usize = 2048;
+const BANDS: usize = 16;
+const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+#[derive(Clone, Copy)]
+enum Sample {
+    F32,
+    S16,
+    S24,
+    S32,
+}
+
+struct Format {
+    channels: usize,
+    stride: usize,
+    rate: usize,
+    kind: Sample,
+}
+
+impl Format {
+    unsafe fn read(ptr: *const WAVEFORMATEX) -> Result<Self> {
+        if ptr.is_null() {
+            return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into());
+        }
+        let f = unsafe { ptr.read_unaligned() };
+        let channels = f.nChannels as usize;
+        let stride = f.nBlockAlign as usize;
+        let rate = f.nSamplesPerSec as usize;
+        let subtype = match f.wFormatTag {
+            1 => PCM,
+            3 => FLOAT,
+            0xfffe if f.cbSize >= 22 => unsafe {
+                ptr.cast::<WAVEFORMATEXTENSIBLE>()
+                    .read_unaligned()
+                    .SubFormat
+            },
+            _ => return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into()),
+        };
+        let kind = match (subtype, f.wBitsPerSample) {
+            (FLOAT, 32) => Sample::F32,
+            (PCM, 16) => Sample::S16,
+            (PCM, 24) => Sample::S24,
+            (PCM, 32) => Sample::S32,
+            _ => return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into()),
+        };
+        if !(1..=64).contains(&channels)
+            || !(8000..=768000).contains(&rate)
+            || stride != channels * f.wBitsPerSample as usize / 8
+        {
+            return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into());
+        }
+        Ok(Self {
+            channels,
+            stride,
+            rate,
+            kind,
+        })
+    }
+
+    fn decode(&self, bytes: &[u8], fft: &mut Spectrum) {
+        for frame in bytes.chunks_exact(self.stride) {
+            let sum = match self.kind {
+                Sample::F32 => frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                    .sum::<f32>(),
+                Sample::S16 => {
+                    frame
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32)
+                        .sum::<f32>()
+                        / 32768.
+                }
+                Sample::S24 => {
+                    frame
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|x| i32::from_le_bytes([0, x[0], x[1], x[2]]) as f32)
+                        .sum::<f32>()
+                        / 2147483648.
+                }
+                Sample::S32 => {
+                    frame
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|x| i32::from_le_bytes([x[0], x[1], x[2], x[3]]) as f32)
+                        .sum::<f32>()
+                        / 2147483648.
+                }
+            };
+            fft.push(if sum.is_finite() {
+                (sum / self.channels as f32).clamp(-4., 4.)
+            } else {
+                0.
+            });
+        }
+    }
+}
+
+struct Event(HANDLE);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct Loopback {
+    capture: IAudioCaptureClient,
+    client: IAudioClient,
+    event: Option<Event>,
+    format: Format,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        let _ = unsafe { self.client.Stop() };
+    }
+}
+
+impl Loopback {
+    fn open(device: &IMMDevice, event_driven: bool) -> Result<Self> {
+        unsafe {
+            let event = if event_driven {
+                Some(Event(CreateEventW(None, false, false, None)?))
+            } else {
+                None
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let ptr = client.GetMixFormat()?;
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | if event.is_some() {
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                } else {
+                    0
+                };
+            let init = Format::read(ptr).and_then(|format| {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, ptr, None)?;
+                Ok(format)
+            });
+            CoTaskMemFree(Some(ptr.cast()));
+            let format = init?;
+            if let Some(handle) = &event {
+                client.SetEventHandle(handle.0)?;
+            }
+            let capture = client.GetService::<IAudioCaptureClient>()?;
+            client.Start()?;
+            Ok(Self {
+                capture,
+                client,
+                event,
+                format,
+            })
+        }
+    }
+
+    fn drain(&self, spectrum: &mut Spectrum) -> Result<bool> {
+        let mut packet = false;
+        unsafe {
+            while self.capture.GetNextPacketSize()? > 0 {
+                let (mut ptr, mut frames, mut flags) = (null_mut(), 0, 0);
+                self.capture
+                    .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)?;
+                if frames == 0 {
+                    self.capture.ReleaseBuffer(0)?;
+                    break;
+                }
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !ptr.is_null() {
+                    // WASAPI 保证缓冲区可读到 ReleaseBuffer，且每帧有 nBlockAlign 字节。
+                    let data =
+                        std::slice::from_raw_parts(ptr, frames as usize * self.format.stride);
+                    self.format.decode(data, spectrum);
+                } else {
+                    for _ in 0..frames {
+                        spectrum.push(0.)
+                    }
+                }
+                self.capture.ReleaseBuffer(frames)?;
+                packet = true;
+            }
+        }
+        Ok(packet)
+    }
+}
+
+pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<[f32; BANDS]>) {
+    while signal.strong_count() > 0 {
+        let result = listen(&rx, &signal, &out);
+        *out.lock().unwrap() = [0.; BANDS];
+        let backoff = if result.is_ok() { 150 } else { 3000 };
+        if !matches!(
+            rx.recv_timeout(Duration::from_millis(backoff)),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+    }
+}
+
+fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<[f32; BANDS]>) -> Result<()> {
+    let devices = enumerator()?;
+    let (device, id) = output(&devices)?;
+    let client = Loopback::open(&device, true).or_else(|_| Loopback::open(&device, false))?;
+    let mut event = client.event.as_ref();
+    let mut fft = Spectrum::new(client.format.rate);
+    let mut probe = Instant::now();
+    let mut last_packet = probe;
+    let mut last_publish = probe;
+    while signal.strong_count() > 0 {
+        if probe.elapsed() >= Duration::from_secs(2) {
+            if output(&devices)?.1 != id {
+                break;
+            }
+            probe = Instant::now();
+        }
+        let idle = fft.bands == [0.; BANDS];
+        let timed_out = if let Some(handle) = event {
+            unsafe { WaitForSingleObject(handle.0, if idle { 160 } else { 24 }) == WAIT_TIMEOUT }
+        } else {
+            if rx.recv_timeout(Duration::from_millis(18)) == Err(RecvTimeoutError::Disconnected) {
+                break;
+            }
+            false
+        };
+        if client.drain(&mut fft)? {
+            last_packet = Instant::now();
+            if timed_out
+                && let Some(handle) = event
+                && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT
+            {
+                // 个别驱动接受事件模式却不发送信号，回退到有界轮询。
+                event = None;
+            }
+            if fft.pending >= fft.hop {
+                fft.compute();
+                last_publish = Instant::now();
+                if !idle || fft.bands != [0.; BANDS] {
+                    *out.lock().unwrap() = fft.bands;
+                }
+            }
+        } else if !idle
+            && last_packet.elapsed() > Duration::from_millis(90)
+            && last_publish.elapsed() > Duration::from_millis(20)
+        {
+            fft.decay();
+            *out.lock().unwrap() = fft.bands;
+            last_publish = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+struct Spectrum {
+    samples: [f32; N],
+    window: [f32; N],
+    bins: [(f32, f32); N],
+    twiddle: [(f32, f32); N / 2],
+    edges: [usize; BANDS + 1],
+    bands: [f32; BANDS],
+    index: usize,
+    pending: usize,
+    hop: usize,
+    silent: usize,
+    peak: f32,
+    step: usize,
+    count: usize,
+    accum: f32,
+}
+
+impl Spectrum {
+    fn new(rate: usize) -> Self {
+        // 高采样率先合并到约 48kHz，使低音频段仍然有足够的频率分辨率。
+        let step = (rate / 48000).max(1);
+        let rate = rate / step;
+        let max_hz = 15000f32.min(rate as f32 / 2.);
+        let mut edges = [0; BANDS + 1];
+        let mut next = 1;
+        for (i, b) in edges.iter_mut().enumerate() {
+            let hz = 40. * (max_hz / 40.).powf(i as f32 / BANDS as f32);
+            *b = ((hz * N as f32 / rate as f32).round() as usize).clamp(next, N / 2);
+            next = (*b + 1).min(N / 2);
+        }
+        Self {
+            samples: [0.; N],
+            bins: [(0., 0.); N],
+            bands: [0.; BANDS],
+            edges,
+            window: std::array::from_fn(|i| 0.5 - 0.5 * (TAU * i as f32 / (N - 1) as f32).cos()),
+            twiddle: std::array::from_fn(|i| (-TAU * i as f32 / N as f32).sin_cos()),
+            index: 0,
+            pending: 0,
+            hop: rate / 48,
+            silent: N,
+            peak: 0.,
+            step,
+            count: 0,
+            accum: 0.,
+        }
+    }
+
+    fn push(&mut self, value: f32) {
+        self.accum += value;
+        self.count += 1;
+        if self.count < self.step {
+            return;
+        }
+        let value = self.accum / self.step as f32;
+        self.accum = 0.;
+        self.count = 0;
+        self.samples[self.index] = value;
+        self.index = (self.index + 1) & (N - 1);
+        self.pending += 1;
+        self.silent = if value.abs() < 1e-8 {
+            (self.silent + 1).min(N)
+        } else {
+            0
+        };
+    }
+
+    fn decay(&mut self) {
+        self.peak *= 0.985;
+        for v in &mut self.bands {
+            *v *= 0.65;
+            if *v < 0.001 {
+                *v = 0.
+            }
+        }
+    }
+
+    fn compute(&mut self) {
+        self.pending = 0;
+        if self.silent >= N {
+            self.decay();
+            return;
+        }
+        for i in 0..N {
+            let j = i.reverse_bits() >> (usize::BITS - N.ilog2());
+            self.bins[j] = (
+                self.samples[(self.index + i) & (N - 1)] * self.window[i],
+                0.,
+            );
+        }
+        let mut len = 2;
+        while len <= N {
+            for chunk in self.bins.chunks_exact_mut(len) {
+                let (left, right) = chunk.split_at_mut(len / 2);
+                for (k, (a, b)) in left.iter_mut().zip(right).enumerate() {
+                    let (sin, cos) = self.twiddle[k * (N / len)];
+                    let re = cos * b.0 - sin * b.1;
+                    let im = cos * b.1 + sin * b.0;
+                    *b = (a.0 - re, a.1 - im);
+                    a.0 += re;
+                    a.1 += im;
+                }
+            }
+            len *= 2;
+        }
+        let mut levels = [0.; BANDS];
+        self.peak *= 0.988;
+        for (i, v) in levels.iter_mut().enumerate() {
+            let max = self.bins[self.edges[i]..self.edges[i + 1]]
+                .iter()
+                .map(|(re, im)| re * re + im * im)
+                .fold(0f32, f32::max);
+            *v = max.sqrt() / (N as f32 / 4.);
+            self.peak = self.peak.max(*v);
+        }
+        for (i, v) in self.bands.iter_mut().enumerate() {
+            let gain = 1. + 0.6 * i as f32 / (BANDS - 1) as f32;
+            let next = ((levels[i] / self.peak.max(0.004)).powf(0.6) * gain).min(1.);
+            *v = next.max(*v * 0.65 + next * 0.35);
+            if *v < 0.001 {
+                *v = 0.
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tones_peak_in_their_frequency_band_and_decay_to_silence() {
+        // 仅在内存生成测试样本，绝不向音频端点输出。
+        for rate in [44100, 48000, 96000, 192000] {
+            for hz in [440., 1000., 6000.] {
+                let mut fft = Spectrum::new(rate);
+                for i in 0..N * fft.step {
+                    fft.push(0.3 * (TAU * hz * i as f32 / rate as f32).sin())
+                }
+                fft.compute();
+                let bin = (N as f32 * hz * fft.step as f32 / rate as f32).round() as usize;
+                let band = fft
+                    .edges
+                    .windows(2)
+                    .position(|edge| edge[0] <= bin && bin < edge[1])
+                    .unwrap();
+                assert!(fft.bands[band] > 0.96);
+                assert!(fft.bands.iter().all(|x| (0.0..=1.0).contains(x)));
+                for _ in 0..N * fft.step {
+                    fft.push(0.)
+                }
+                for _ in 0..20 {
+                    fft.compute()
+                }
+                assert_eq!(fft.bands, [0.; BANDS]);
+            }
+        }
+    }
+
+    #[test]
+    fn pcm24_downmix_and_invalid_format() {
+        let mut fft = Spectrum::new(48000);
+        let format = Format {
+            channels: 2,
+            stride: 6,
+            rate: 48000,
+            kind: Sample::S24,
+        };
+        format.decode(&[0, 0, 0x80, 0, 0, 0, 0, 0, 0x40, 0, 0, 0x40], &mut fft);
+        assert_eq!(fft.samples[..2], [-0.5, 0.5]);
+        let f = WAVEFORMATEX {
+            wFormatTag: 3,
+            nChannels: 2,
+            nSamplesPerSec: 48000,
+            nBlockAlign: 2,
+            wBitsPerSample: 32,
+            ..Default::default()
+        };
+        assert!(unsafe { Format::read(&f) }.is_err());
+    }
+}
