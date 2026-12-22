@@ -41,7 +41,11 @@ YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能�
 | --- | --- |
 | ![小文件夹展开页，含搜索框和可滚动图标网格](docs/screenshots/folder-grid.png) | ![文件很少时，小文件夹面板保持一排，右键菜单可以伸到面板外](docs/screenshots/folder-menu.png) |
 
-[打开设置向导截图](docs/screenshots/setup-guide.png) · [时钟面板](docs/screenshots/clock.png) · [性能面板](docs/screenshots/performance.png) · [音乐来源](docs/screenshots/music-source.png)
+| 时钟 | 处理器监测 |
+| --- | --- |
+| ![月历、专注计时和秒表在同一个时钟面板](docs/screenshots/clock.png) | ![处理器占用趋势、温度和当前频率](docs/screenshots/performance.png) |
+
+[打开设置向导截图](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png)
 
 ### 功能介绍
 
