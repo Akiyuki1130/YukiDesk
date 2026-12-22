@@ -19,13 +19,15 @@
 
 ### 界面截图
 
-![YukiDesk 深色设置概览与模块开关](docs/native-dark.png)
+| 浅色设置概览 | 深色设置概览 |
+| --- | --- |
+| ![YukiDesk 浅色设置概览与模块开关](docs/native-light.png) | ![YukiDesk 深色设置概览与模块开关](docs/native-dark.png) |
 
 | 小文件夹 | 文件操作菜单 |
 | --- | --- |
 | ![小文件夹的可滚动图标网格](docs/screenshots/folder-grid.png) | ![右键菜单延伸到小文件夹外](docs/screenshots/folder-menu.png) |
 
-[浅色设置](docs/native-light.png) · [设置向导](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png) · [时钟面板](docs/screenshots/clock.png)
+[设置向导](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png) · [时钟面板](docs/screenshots/clock.png)
 
 ### 安装与上手
 
