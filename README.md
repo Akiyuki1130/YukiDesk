@@ -4,7 +4,7 @@
 
 ## 中文
 
-YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能翻项目文件夹、看时钟、切歌，或者瞄一眼 CPU 和网速。平时由窗口盖住。需要在当前窗口上方用它时，可以用快捷键或鼠标触顶唤出。
+YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒体控制和性能监测。顶栏位于普通窗口下方，可通过全局快捷键或鼠标触顶临时唤出。
 
 **[下载 YukiDesk 3.0.0 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.0/YukiDesk-Setup-x64-3.0.0.exe)** · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
@@ -22,14 +22,14 @@ YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能�
 | 从旧版升级 | 2.x 和早期 3.0.0 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
 
 1. 下载 `YukiDesk-Setup-x64-3.0.0.exe`，双击并按提示完成安装。
-2. 安装结束后 YukiDesk 会直接启动。回到桌面，在屏幕顶边找雪花按钮，点它打开设置。
-3. 第一次使用时，可以在向导里选好主题、文件夹展开方式和顶栏模块。现在没空就在右上角跳过，以后在设置右上角还能重开。
+2. 安装完成后，YukiDesk 自动启动。点击桌面顶栏左侧的雪花打开设置。
+3. 设置向导包含主题、文件夹展开方式和顶栏模块。右上角可跳过向导，也可从设置页重新打开。
 
 **从 2.x 升级**。直接运行上面的安装包。新版用 `%AppData%\YukiDesk\settings-v3.json` 保存之后的设置，原来的 `settings.json` 会留在数据目录。如果安装器提示程序正在使用，先完成文件操作，再从托盘退出旧版。
 
 ### 外观展示
 
-设置主题可以固定为浅色或深色，也可以跟随 Windows。主题和顶栏的胶囊材质分别设置。想换外观时，先试「外观 → 胶囊材质」里的纯色、高斯模糊和液态玻璃，再微调底色、边框、不透明度和缩放。
+「外观 → 设置主题」可选择浅色、深色或跟随 Windows。「外观 → 胶囊材质」提供纯色、高斯模糊和液态玻璃。底色、边框、不透明度和界面缩放可单独调整。
 
 | 浅色概览 | 深色概览 |
 | --- | --- |
@@ -45,57 +45,59 @@ YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能�
 | --- | --- |
 | ![月历、专注计时和秒表在同一个时钟面板](docs/screenshots/clock.png) | ![处理器占用趋势、温度和当前频率](docs/screenshots/performance.png) |
 
-[打开设置向导截图](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png)
+[设置向导](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png)
 
 ### 功能介绍
 
-#### 把手边的文件留在顶栏
+#### 小文件夹与常用项
 
-「小文件夹」适合放正在用的目录。悬停就能看内容，双击胶囊能在资源管理器里打开。面板里可以搜名称或拼音首字母，也能预览、筛选、置顶和多选。文件少就只占几行，内容多了用滚轮往下翻。详细列表和分页网格都能在需要时切换。
+悬停小文件夹可展开面板，双击可在资源管理器中打开目录。面板支持按名称或拼音首字母搜索，以及筛选、预览、置顶和多选。展开高度随内容变化。可以用滚轮浏览，也可以切换到详细列表或分页网格。
 
-「常用项」适合放几个固定入口。文件、快捷方式、文件夹和网址都能加进去。待处理的文件可以放进「临时收件箱」，按到达时间找最近放进去的内容。
+「常用项」支持文件、快捷方式、文件夹和网址。「临时收件箱」可按到达时间排序。
 
-#### 从桌面切歌、调音量
+#### 媒体控制与音量
 
-播放器向 Windows 注册媒体会话后，胶囊会显示歌名和封面。点一下切换播放和暂停，悬停可打开面板选上一首、下一首或切换来源。播放器提供进度时，可以在面板里拖动播放位置。
+播放器向 Windows 注册媒体会话后，胶囊显示歌名和封面。单击切换播放或暂停，悬停展开切歌和来源选择。播放器支持定位时，面板可拖动播放进度。
 
-短歌名会收紧胶囊，长歌名放不下时自动滚动。没有媒体会话时，胶囊会显示「媒体控制」。音量胶囊滚一格调两个百分点，点一下静音。想单独调某个应用的音量，悬停打开混音器。音频频谱在连续无声 30 秒后会切换到待机动画。
+媒体胶囊按歌名宽度调整，超过显示上限的歌名会滚动。没有媒体会话时显示「媒体控制」。音量胶囊每格滚轮调节两个百分点，单击可切换静音，悬停可打开应用混音器。音频频谱连续无声 30 秒后进入待机动画。
 
-#### 看时间、计时和性能
+#### 时钟与性能监测
 
-悬停时钟可看月历、农历、第二时区，或开一个专注计时。秒表支持记次。CPU、GPU、内存和网络速率可以分开摆，也能合在一个胶囊里。悬停性能胶囊可以看近一分钟的趋势。多显卡机器可以自己选要显示的显卡。
+时钟面板包含月历、农历、第二时区、专注计时和支持记次的秒表。CPU、GPU、内存和网络速率可单独显示或合并显示。性能面板显示最近 60 秒的趋势。「监测显卡」可选择要显示的 GPU。
 
-电源菜单里可以关机、重启、锁屏或临时保持唤醒。「此电脑」左键打开资源管理器，右键再选「属性」打开 Windows 系统信息。回收站可展开查看、还原文件或清空。
+#### 电源、此电脑与回收站
+
+电源菜单包含关机、重启、锁屏和保持唤醒。左键点击「此电脑」打开资源管理器，右键选择「属性」打开 Windows 系统信息。回收站面板支持查看、还原和清空。
 
 ### 使用教程
 
-#### 1. 加一个今天要用的文件夹
+#### 1. 添加小文件夹
 
-1. 打开「设置 → 小文件夹」。要挂一份已有的项目目录，选「直连文件夹」；需要一个新目录，选「新建小文件夹」。
-2. 回到桌面，悬停新出现的胶囊。右上角可以切换为详细列表。想每次按页浏览，就在「展开方式」里选「分页」。
-3. 要从键盘打开，在同一设置页给它绑定「小文件夹直达」。绑定后按 `Ctrl + Alt + 1`、`2` 或 `3`，即可打开对应的文件夹面板。
+1. 打开「设置 → 小文件夹」。「直连文件夹」用于添加已有目录，「新建小文件夹」会在存储目录下创建目录。
+2. 悬停顶栏中的文件夹胶囊。面板右上角可切换详细列表，「展开方式」可切换为分页。
+3. 在「小文件夹直达」绑定目录后，可用 `Ctrl + Alt + 1`、`Ctrl + Alt + 2` 或 `Ctrl + Alt + 3` 打开对应面板。
 
-> **拖放会移动原文件。** 只想放一份副本时，按住 `Ctrl` 再松鼠标。经常需要复制的话，在「设置 → 小文件夹 → 默认拖入操作」改为「复制」。直连已有目录时，原文件仍留在原路径。
+> **拖入默认移动原文件。** 按住 `Ctrl` 拖入可临时复制。「设置 → 小文件夹 → 默认拖入操作」可将默认行为改为复制。直连目录会保留原路径。
 
-右键顶栏上的目录可以「设为收件箱」。之后在小文件夹设置里还能开启 Windows「发送到」入口，从资源管理器把文件送进收件箱。
+右键目录胶囊并选择「设为收件箱」。设置后可在「小文件夹」中启用「加入 Windows『发送到』」，从资源管理器发送文件。
 
-#### 2. 打开网易云音乐的歌名和封面
+#### 2. 网易云音乐设置
 
 1. 在网易云音乐里打开「设置 → 系统」，勾选「开启 SMTC」。
-2. 播放一首歌，等顶栏显示歌名。若电脑上有几个播放器同时打开，进「设置 → 时间与监测 → 音乐来源」，选网易云音乐。
-3. 切换播放器后，要让系统决定当前来源，可以回到同一页选「跟随系统」。找不到入口时，在 YukiDesk 设置里搜「网易云」或「SMTC」。
+2. 开始播放。可在「设置 → 时间与监测 → 音乐来源」指定网易云音乐。
+3. 选择「跟随系统」可使用 Windows 当前的媒体会话。在 YukiDesk 设置中搜索「网易云」或「SMTC」可定位音乐来源。
 
-#### 3. 配一套顺手的顶栏
+#### 3. 顶栏布局
 
-在「概览」先试精简、日常、影音、监测里最接近的一组。再到「顶栏布局」点模块名，挑左侧、中间或右侧，并调整顺序。界面太挤时，可以合并性能指标，或者给最常用的模块开「优先显示」。
+在「概览」可应用精简、日常、影音或监测组合。在「顶栏布局」点击模块名，可选择左侧、中间或右侧，并调整顺序。开启「优先显示」的模块会优先保留在顶栏。CPU、GPU、内存和网络可合并为一个胶囊。
 
-在「通用」可以打开「鼠标触顶唤出」和「全局快捷键」。想让最大化窗口也给顶栏留位置，就打开「预留桌面空间」。如果只想让某些应用前台时换一套布局，到「预设与备份」先保存当前布局，再用「按应用切换预设」关联程序。
+「通用」包含「鼠标触顶唤出」「全局快捷键」和「预留桌面空间」。启用空间预留后，最大化窗口会为顶栏留出高度。「预设与备份 → 保存当前布局」可保存预设，再通过「按应用切换预设」关联前台应用。
 
-#### 4. 换电脑前备份一下
+#### 4. 配置备份
 
-在「设置 → 预设与备份」选「导出布局和外观」。需要一起迁移目录路径、直达键和常用项时，选择包含这些内容的导出方式。到新电脑用「从备份导入」，然后检查直连目录对应的盘符是否还在。
+在「设置 → 预设与备份」选择「导出布局和外观」。导出时可选择包含直连路径、直达键和常用项。恢复配置时选择「从备份导入」，并检查直连目录是否可用。
 
-备份记录的是设置和目录路径。项目文件仍放在 Windows 文件夹里，需要一并搬走时也要复制对应的目录。
+备份包含设置和目录路径。文件内容需另行备份。
 
 ### 快捷键
 
@@ -109,15 +111,15 @@ YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能�
 
 ### 常见问题
 
-**顶栏突然不见了。** 先回到桌面看看，再右键系统托盘里的 YukiDesk，检查是否处于隐藏状态。想在普通窗口上方临时叫出来，就去「通用」打开触顶唤出或全局快捷键。
+**顶栏未显示。** 检查桌面顶边。若顶栏处于隐藏状态，右键托盘图标并选择「显示顶栏」。「通用」可启用触顶唤出或全局快捷键。
 
-**只能看到「媒体控制」，没有歌名。** 先确认播放器正在播放，并检查它的系统媒体控制选项。网易云的开关在「设置 → 系统 → 开启 SMTC」。如果「音乐来源」固定到了一个没开的播放器，改回「跟随系统」。
+**媒体胶囊未显示歌名。** 确认播放器正在播放并启用了系统媒体控制。网易云的开关在「设置 → 系统 → 开启 SMTC」。「音乐来源」应选择正在运行的播放器或「跟随系统」。
 
-**小文件夹太长，或者常用目录没出现在顶栏。** 先看「小文件夹 → 展开方式」是不是自己习惯的视图。已有目录应通过「直连文件夹」添加。启用的模块太多时，靠右的「更多」里也可能收着文件夹。
+**小文件夹视图或入口。** 在「小文件夹 → 展开方式」切换视图。已有目录通过「直连文件夹」添加。顶栏空间不足时，可在「更多」中查找已折叠的文件夹。
 
-**CPU 温度一栏空着。** 温度和处理器占用率取自不同来源。支持的 AMD 处理器可在「时间与监测 → 原生 CPU 温度」检查 PawnIO。检测或安装失败时，按页面提示处理，其他性能指标仍可使用。
+**CPU 温度未显示。** 支持的 AMD 处理器可在「时间与监测 → 原生 CPU 温度」检查 PawnIO。CPU 占用率可独立显示。
 
-**想少一些动画或模糊。** 可以切换为纯色胶囊，在「通用」开启「遮挡时节能」，或把设置里的动画时长改成 0。只觉得字太细或太小的话，先调整「外观 → 界面缩放」。
+**动画、模糊和字号。** 动画时长设为 0 可关闭过渡。「外观」可选择纯色胶囊并调整界面缩放。「通用」可启用遮挡时节能。
 
 ### 源码与反馈
 
@@ -129,7 +131,7 @@ YukiDesk 是一条 Windows 桌面顶栏。回到桌面，鼠标移上去就能�
 
 ## English
 
-YukiDesk is a desktop bar for Windows. Return to the desktop and hover over a folder, check the time, change tracks, or see what your CPU and network are doing. Regular windows cover the bar. A configurable shortcut or the top edge of the screen can bring it forward.
+YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls, and system monitoring. It sits behind regular windows. Use a global shortcut or the top edge of the screen to reveal it.
 
 **[Download YukiDesk 3.0.0 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.0/YukiDesk-Setup-x64-3.0.0.exe)** · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
@@ -141,72 +143,72 @@ YukiDesk is a desktop bar for Windows. Return to the desktop and hover over a fo
 | --- | --- |
 | Windows version | Windows 10 version 1809 or later, or Windows 11 |
 | Installer | The 3.0.0 release installer is x64 and installs for the current Windows user |
-| Runtime | Runs after installation without a separate .NET Desktop Runtime or WebView installation |
+| Runtime | No separate .NET Desktop Runtime or WebView installation required |
 | Upgrade | Installs over 2.x and early 3.0.0 builds in the existing location, keeping folder paths and the startup preference |
 
 1. Run `YukiDesk-Setup-x64-3.0.0.exe`. YukiDesk opens when the installer finishes.
-2. Return to the desktop and click the snowflake at the top to open Settings.
-3. Use the wizard to pick a theme, a folder view, and the modules you want. You can skip it and reopen it from the top-right corner of Settings.
+2. Click the snowflake on the desktop bar to open Settings.
+3. The setup wizard covers the theme, folder view, and enabled modules. Use the top-right button to skip it or to reopen it from Settings.
 
-**Coming from 2.x?** Run the new installer over your existing copy. Version 3.0 saves the imported settings to `%AppData%\YukiDesk\settings-v3.json` and leaves the old `settings.json` in the data directory. If Setup reports that the app is in use, finish any file operation and quit the old copy from the tray.
+**Upgrading from 2.x.** Run the installer over the existing copy. Version 3.0 saves imported settings to `%AppData%\YukiDesk\settings-v3.json` and keeps `settings.json`. If Setup reports that YukiDesk is in use, finish any file operations and quit it from the tray.
 
 ### Appearance
 
-Settings can follow the Windows theme or stay in light or dark mode. The capsules have their own appearance controls. Pick a solid fill, Gaussian blur, or liquid glass in Appearance, then adjust the color, opacity, borders, and scale.
+Settings offers light, dark, and Windows themes. Appearance also controls capsule materials, including solid fill, Gaussian blur, and liquid glass. Color, opacity, borders, and scale have separate controls.
 
 [Light overview](docs/native-light.png) · [Dark overview](docs/native-dark.png) · [Capsule material picker](docs/screenshots/materials.png) · [Mini folder](docs/screenshots/folder-grid.png) · [File context menu](docs/screenshots/folder-menu.png) · [Setup wizard](docs/screenshots/setup-guide.png)
 
 ### Features
 
-#### Work with files from the bar
+#### Mini folders and favorites
 
-Hover over a mini folder to browse it or double-click its capsule to open it in Explorer. You can search by name or pinyin initials, filter, preview, pin, and select multiple files. A short folder takes up a few rows. Larger folders scroll, and you can switch to a detailed list or a paged grid.
+Hover over a mini folder to open its panel, or double-click the capsule to open it in Explorer. The panel supports search by name or pinyin initials, filtering, preview, pinning, and multiple selection. It resizes with its contents and supports scrolling, a detailed list, and a paged grid.
 
-Favorites hold files, shortcuts, folders, and websites. A mini folder can also act as an inbox, with recently added items sorted by arrival time.
+Favorites hold files, shortcuts, folders, and websites. A mini folder set as the inbox can sort items by arrival time.
 
-#### Control music and sound
+#### Media and volume
 
-When a player registers a Windows media session, YukiDesk shows its track title and artwork. Click the media capsule to play or pause. Hover for previous and next track controls, source selection, and seeking when the player provides a timeline.
+YukiDesk shows titles and artwork from Windows media sessions. Click the capsule to play or pause. Hover for track controls and source selection. Seeking is available when the player supports it.
 
-Short titles take up less room, and long titles scroll when they run out of space. The capsule stays available between media sessions. Scroll over the volume capsule to change the level by two percentage points per notch, click to mute, or hover to open the per-app mixer. The spectrum starts its idle animation after 30 seconds of silence.
+The capsule width follows the title up to its width limit. Longer titles scroll. With no media session, the capsule shows Media controls. On the volume capsule, scroll to adjust by two percentage points per notch, click to toggle mute, or hover to open the app mixer. The spectrum switches to its idle animation after 30 seconds of silence.
 
-#### Check the time and system load
+#### Clock and monitoring
 
-Hover over the clock for the calendar, lunar dates, a second time zone, the focus timer, and the stopwatch. CPU, GPU, memory, and network readings can use separate capsules or share one. Expand a reading to see its recent trend. Choose a GPU in Settings if your PC has more than one.
+The clock panel includes a calendar, lunar dates, a second time zone, a focus timer, and a stopwatch with lap timing. CPU, GPU, memory, and network readings can appear separately or in one capsule. The monitoring panels show the last 60 seconds. Select the GPU under 「监测显卡」.
+
+#### Power, This PC, and Recycle Bin
 
 The power menu includes sleep, lock, shutdown, restart, and a keep-awake option. Left-click This PC to open Explorer. Right-click it and choose Properties to open Windows system information. The Recycle Bin panel supports browsing, restoring, and emptying items.
 
 ### User guide
 
-The Chinese menu labels below are included so you can find them in the app.
-
-#### 1. Pin a project folder
+#### 1. Add a mini folder
 
 1. In Settings, open Mini folders (「小文件夹」). Choose 「直连文件夹」 to link an existing directory, or 「新建小文件夹」 to create a new one.
-2. Hover over the new capsule. Use the view button in the panel to switch to a list, or choose the paged layout under 「展开方式」.
-3. To open the folder from the keyboard, assign it to one of the three shortcuts in Mini folders. Press `Ctrl + Alt + 1`, `2`, or `3` to open the assigned panel.
+2. Hover over the capsule. Use the panel's view button for the detailed list or choose the paged grid under 「展开方式」.
+3. Assign the folder under 「小文件夹直达」. Use `Ctrl + Alt + 1`, `Ctrl + Alt + 2`, or `Ctrl + Alt + 3` to open the assigned panel.
 
-> **A drop moves the original file by default.** Hold `Ctrl` for a one-off copy. To copy on every drop, change 「默认拖入操作」 in Mini folders. Linking a folder leaves the files in their existing location.
+> **Dropping a file moves it by default.** Hold `Ctrl` while dropping to copy it. To change the default, use 「默认拖入操作」. Linking a directory keeps its original path.
 
-Right-click a folder capsule and choose 「设为收件箱」 to make it an inbox. You can then add it to Windows' **Send to** menu from the Mini folders settings.
+Right-click a folder capsule and choose 「设为收件箱」. Enable 「加入 Windows『发送到』」 under Mini folders to add the inbox to Explorer's **Send to** menu.
 
-#### 2. Set up NetEase Cloud Music
+#### 2. NetEase Cloud Music
 
 1. In NetEase Cloud Music, open Settings → System and tick 「开启 SMTC」.
-2. Play a song. If another player appears in the capsule, open 「时间与监测 → 音乐来源」 in YukiDesk and choose NetEase Cloud Music.
-3. To let Windows choose the active player, select 「跟随系统」 in the same picker. Search for `SMTC` in YukiDesk Settings to find it again.
+2. Start playback. To select NetEase Cloud Music as the source, open 「时间与监测 → 音乐来源」 in YukiDesk.
+3. Choose 「跟随系统」 to follow the current Windows media session. Search Settings for `SMTC` to find the source option.
 
-#### 3. Arrange the bar around the way you use it
+#### 3. Bar layout
 
-Start with one of the four presets in Overview. In 「顶栏布局」, select a module to move it left, center, or right, change its order, or give it priority when the bar is crowded. Merge the performance readings if you'd like them to take up less room.
+Overview offers four module presets. In 「顶栏布局」, select a module to set its left, center, or right position, change its order, or give it priority. CPU, GPU, memory, and network readings can share one capsule.
 
-Turn on edge reveal or the global shortcut under 「通用」. Use 「预留桌面空间」 if you want maximized windows to leave room for the bar. For a layout that applies only while a particular app is in front, save a preset under 「预设与备份」 and bind it with 「按应用切换预设」.
+「通用」 contains edge reveal, the global shortcut, and desktop space reservation. Reservation leaves room for the bar when windows are maximized. Save a layout under 「预设与备份」 and use 「按应用切换预设」 to apply it while a selected app is in the foreground.
 
-#### 4. Take your layout to another PC
+#### 4. Configuration backup
 
-Open 「预设与备份 → 导出布局和外观」. If you also need folder paths, shortcuts, and favorites, choose the more complete export. Use 「从备份导入」 on the new PC and check that linked directories still point to the right drives.
+Use 「预设与备份 → 导出布局和外观」 to export settings. The export can include linked paths, shortcuts, and favorites. Use 「从备份导入」 to restore settings, then check that linked directories are available.
 
-The export saves preferences and references to folders. Copy the files themselves separately if you want them on the new PC.
+The export stores settings and paths. Back up file contents separately.
 
 ### Keyboard shortcuts
 
@@ -220,15 +222,15 @@ The export saves preferences and references to folders. Copy the files themselve
 
 ### Troubleshooting
 
-**Where did the bar go?** Return to the desktop first. If it is still missing, right-click the YukiDesk tray icon and check whether the bar is hidden. Use edge reveal or a global shortcut to show it over another window.
+**Bar hidden.** Check the desktop. To show a hidden bar, right-click the tray icon and select 「显示顶栏」. Enable edge reveal or a global shortcut under 「通用」 to show the bar over another window.
 
-**The media capsule has no title or artwork.** Check that the player is playing and has Windows media controls enabled. Make sure Music source is set to a running player or to 「跟随系统」.
+**Track title or artwork missing.** Start playback and enable the player's Windows media controls. Set Music source to a running player or choose 「跟随系统」.
 
-**My folder is missing.** Link an existing directory through Mini folders and check that the module is enabled. A crowded bar can move folder capsules into the overflow menu.
+**Mini folder missing.** Link the directory in Mini folders, check that the module is enabled, and check the overflow menu.
 
-**CPU temperature is blank.** CPU load and temperature use different data sources. On supported AMD processors, check PawnIO under 「时间与监测 → 原生 CPU 温度」. The other performance readings are available while temperature detection is being set up.
+**CPU temperature unavailable.** On supported AMD processors, check PawnIO under 「时间与监测 → 原生 CPU 温度」. CPU load is available independently.
 
-**The movement or blur is distracting.** Try solid capsule fills and set the animation duration to zero. If your concern is readability, adjust the interface scale in Appearance.
+**Animation, blur, and text size.** Set the animation duration to zero to turn off transitions. Appearance provides solid capsule fills and an interface scale setting.
 
 ### Source and feedback
 
