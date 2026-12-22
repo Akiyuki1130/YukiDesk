@@ -733,21 +733,6 @@ pub fn rename(owner: HWND, item: &Item, name: &str) -> Result<()> {
     }
 }
 
-pub fn open(owner: HWND, path: &str) -> bool {
-    (unsafe {
-        ShellExecuteW(
-            Some(owner),
-            PCWSTR::null(),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    }
-    .0 as isize)
-        > 32
-}
-
 #[cfg(test)]
 mod icon_tests {
     use super::*;

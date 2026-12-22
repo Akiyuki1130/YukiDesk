@@ -587,7 +587,9 @@ impl App {
 
     fn run_quick(&mut self, action: Action) {
         match action {
-            Action::Open(path) => os::open(&path),
+            Action::Open(path) => {
+                self.open_target(path, false);
+            }
             Action::Inbox(path) => {
                 crate::manage::inbox(&mut self.store.s, &path);
                 self.changed(true);

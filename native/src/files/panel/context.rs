@@ -612,7 +612,7 @@ impl Panel {
                 let path = index
                     .filter(|&i| self.items[i].folder && !self.bin())
                     .map_or(&self.path, |i| &self.items[i].path);
-                shell::open(self.hwnd, path);
+                self.open_request = Some((path.clone(), false));
             }
             SelectAll => {
                 self.selecting = true;

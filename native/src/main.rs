@@ -11,6 +11,7 @@ mod files;
 mod flyout;
 mod glass;
 mod jobs;
+mod launch;
 mod manage;
 mod metrics;
 mod os;
@@ -272,6 +273,7 @@ struct App {
     glass: glass::Glass,
     pg: glass::Glass,
     jobs: jobs::Jobs,
+    launches: launch::Launches,
     scene: String,
     front: String,
     screen: RECT,
@@ -355,6 +357,7 @@ impl App {
             glass: Default::default(),
             pg: Default::default(),
             jobs: Default::default(),
+            launches: Default::default(),
             scene: String::new(),
             front: String::new(),
             screen: os::primary(),
@@ -683,6 +686,9 @@ impl App {
                 dt = dt.min(24)
             }
         }
+        if self.launches.pending() {
+            dt = dt.min(95);
+        }
         // Windows 的 SetTimer 在 15.6 ms 时钟上会把 16 ms 取整到两个时钟周期。
         if self.animating
             || self.flyout.animating
@@ -702,6 +708,7 @@ impl App {
         }
     }
     fn tick(&mut self) {
+        self.poll_launches();
         let now = Instant::now();
         let second = now.duration_since(self.last) >= ms(980);
         let p = os::cursor();

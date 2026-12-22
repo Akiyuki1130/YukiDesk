@@ -315,6 +315,7 @@ pub struct Panel {
     menu: Option<context::Menu>,
     down: Option<(Control, f32, f32)>,
     drag: Option<FileDrag>,
+    open_request: Option<(String, bool)>,
     zones: Vec<(RECT, String)>,
     icons: HashMap<usize, Option<Image>>,
     requested: Vec<usize>,
@@ -394,6 +395,7 @@ impl Panel {
             menu: None,
             down: None,
             drag: None,
+            open_request: None,
             zones: vec![],
             icons: HashMap::new(),
             requested: vec![],
@@ -1103,20 +1105,12 @@ impl Panel {
             self.navigate(path, settings);
             return false;
         }
-        if !shell::open(self.hwnd, &path) {
-            self.error("无法打开文件。请检查文件是否仍存在。");
-            return false;
-        }
-        if settings["TrackRecentDesktopTargets"] == true {
-            let mut recent: Vec<_> = strings(&settings["RecentDesktopTargets"])
-                .filter(|s| !s.eq_ignore_ascii_case(&path))
-                .take(19)
-                .map(str::to_owned)
-                .collect();
-            recent.insert(0, path);
-            settings["RecentDesktopTargets"] = json!(recent);
-        }
+        self.open_request = Some((path, true));
         !self.pinned
+    }
+
+    pub fn take_open(&mut self) -> Option<(String, bool)> {
+        self.open_request.take()
     }
 
     fn targets(&self, index: Option<usize>) -> Vec<&Item> {
@@ -1254,9 +1248,8 @@ impl Panel {
                     .preview
                     .map(|i| self.items[i].path.as_str())
                     .unwrap_or(&self.path);
-                if shell::open(self.hwnd, path) {
-                    return !self.pinned;
-                }
+                self.open_request = Some((path.to_owned(), false));
+                return !self.pinned;
             }
             Control::View => {
                 self.viewport.list = !self.viewport.list;
@@ -1666,6 +1659,34 @@ mod tests {
             assert!(Instant::now() < deadline, "读取目录超时 {}", panel.error);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn file_activation_hands_the_path_to_the_launcher() {
+        let dir = std::env::temp_dir().join(format!(
+            "YukiDesk-open-{}-{}",
+            std::process::id(),
+            shell::now(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, "sample").unwrap();
+        let mut settings = json!({"TrackRecentDesktopTargets":true});
+        let mut panel = Panel::new(HWND::default(), dir.to_str().unwrap(), &settings);
+        wait_for(&mut panel, &mut settings, 1);
+        let path = file.to_str().unwrap().to_owned();
+
+        assert!(panel.open(0, &mut settings));
+        assert_eq!(panel.take_open(), Some((path.clone(), true)));
+        assert!(settings["RecentDesktopTargets"].is_null());
+
+        panel.pinned = true;
+        assert!(!panel.open(0, &mut settings));
+        assert_eq!(panel.take_open(), Some((path, true)));
+        assert!(panel.take_open().is_none());
+        drop(panel);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

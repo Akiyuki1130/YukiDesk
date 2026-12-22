@@ -569,9 +569,14 @@ impl App {
     pub(super) fn after_panel_event(
         &mut self,
         before: Option<Value>,
-        close: bool,
+        mut close: bool,
         msg: u32,
     ) -> bool {
+        if let Some((path, remember)) = self.file.as_mut().and_then(files::Panel::take_open)
+            && !self.open_target(path, remember)
+        {
+            close = false;
+        }
         if before.is_some_and(|b| b != self.store.s) {
             self.save_later = true;
             for k in [
@@ -599,23 +604,8 @@ impl App {
         true
     }
     pub(super) fn launch(&mut self, target: &str) {
-        if !os::supported(target) {
-            return;
-        }
-        os::open(target);
-        if self.s.yes("TrackRecentDesktopTargets") {
-            let mut recent = vec![json!(target)];
-            recent.extend(
-                self.s
-                    .items("RecentDesktopTargets")
-                    .iter()
-                    .filter(|v| v.as_str() != Some(target))
-                    .take(19)
-                    .cloned(),
-            );
-            self.s["RecentDesktopTargets"] = Value::Array(recent);
-            self.store.s["RecentDesktopTargets"] = self.s["RecentDesktopTargets"].clone();
-            self.save_later = true
+        if os::supported(target) {
+            self.open_target(target.to_owned(), true);
         }
     }
     pub(super) fn activate(&mut self, p: Pill) {
@@ -670,8 +660,9 @@ impl App {
                     self.activate(p)
                 }
                 WM_LBUTTONDBLCLK if matches!(p.id, "folders" | "recycle") => {
-                    self.close_panel();
-                    os::open(&p.path)
+                    if self.open_target(p.path, false) {
+                        self.close_panel();
+                    }
                 }
                 WM_MOUSEWHEEL if p.id == "volume" => self.audio.wheel_volume((w.0 >> 16) as i16),
                 _ => {}

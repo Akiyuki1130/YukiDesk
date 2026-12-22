@@ -1,15 +1,15 @@
-# YukiDesk 3.0.0
+# YukiDesk 3.0.1
 
 使用 Rust、Win32、Direct2D 和 DirectWrite 开发的 Windows 桌面顶栏。安装包内置程序本体，无需 .NET Desktop Runtime 或 WebView。设置和面板按显示器 DPI 重新绘制。
 
-[下载 3.0.0 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.0/YukiDesk-Setup-x64-3.0.0.exe) · [中英文项目介绍](../README.md) · [发行记录](https://github.com/Akiyuki1130/YukiDesk/releases)
+[下载 3.0.1 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe) · [中英文项目介绍](../README.md) · [发行记录](https://github.com/Akiyuki1130/YukiDesk/releases)
 
 ![深色设置概览](../docs/native-dark.png)
 
 ## 安装和升级
 
-1. 3.0.0 x64 安装包可直接覆盖 2.x。首次安装的默认路径为 `%LocalAppData%\Programs\YukiDesk`。
-2. 从 2.x 或早期 3.0.0 升级时，运行 3.0.0 安装包覆盖安装。安装完成后自动启动 YukiDesk。升级沿用原来的开机自启和小文件夹路径。已有 3.0 设置时优先读取 `%AppData%\YukiDesk\settings-v3.json`，否则从 2.x 导入。旧版的 `settings.json` 保留。默认目录下的独立预览版会在升级成功后卸载。静默部署如需暂缓启动，可加 `/NOLAUNCH`。
+1. 3.0.1 x64 安装包可直接覆盖 2.x 和 3.0.0。首次安装的默认路径为 `%LocalAppData%\Programs\YukiDesk`。
+2. 安装完成后自动启动 YukiDesk。升级沿用原来的开机自启和小文件夹路径。已有 3.x 设置时优先读取 `%AppData%\YukiDesk\settings-v3.json`，否则从 2.x 导入。旧版的 `settings.json` 保留。默认目录下的独立预览版会在升级成功后卸载。静默部署如需暂缓启动，可加 `/NOLAUNCH`。
 3. 小文件夹默认显示可滚动的竖向图标网格，每排最多 4 个。面板高度跟随文件和搜索结果的行数。面板右上角可切换到详细列表。网格和列表默认每格滚轮移动两行。可在设置或向导的「小文件夹 → 展开方式」改为每排 5 个的分页网格，每格翻一页。动画时长设为 0 时立即滚动。
 4. **拖入默认移动原件**。按住 Ctrl 可复制，按住 Shift 可移动，也可以在「小文件夹 → 默认拖入操作」中改为复制。
 
@@ -47,7 +47,7 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 .\native\target\release\YukiDesk.exe --settings
 ```
 
-安装 Inno Setup 6 后运行 `.\native\package.ps1 -Arch x64`。可通过 `-Compiler` 指定 ISCC.exe。输出目录为 `native\installers`，安装包文件名为 `YukiDesk-Setup-x64-3.0.0.exe`。
+安装 Inno Setup 6 后运行 `.\native\package.ps1 -Arch x64`。可通过 `-Compiler` 指定 ISCC.exe。输出目录为 `native\installers`，安装包文件名为 `YukiDesk-Setup-x64-3.0.1.exe`。
 
 ### 隔离检查
 

@@ -377,7 +377,10 @@ pub fn smoke(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         app.close_panel()
     }
     small_folder(app, &out)?;
-    fs::write(out.join("passed.txt"), "YukiDesk 3.0.0")?;
+    fs::write(
+        out.join("passed.txt"),
+        concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),
+    )?;
     Ok(())
 }
 

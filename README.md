@@ -1,12 +1,12 @@
 # YukiDesk
 
-[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0)
+[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1)
 
 ## 中文
 
 YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒体控制和性能监测。顶栏位于普通窗口下方，可通过全局快捷键或鼠标触顶临时唤出。
 
-**[下载 YukiDesk 3.0.0 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.0/YukiDesk-Setup-x64-3.0.0.exe)** · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[下载 YukiDesk 3.0.1 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe)** · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 ![YukiDesk 3.0.0 顶栏。左侧是设置和小文件夹，中间是时钟，右侧是性能、音乐和音量](docs/screenshots/topbar.png)
 
@@ -17,11 +17,11 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 | 项目 | 说明 |
 | --- | --- |
 | 系统 | Windows 10 1809 及以上版本，或 Windows 11 |
-| 安装包 | 3.0.0 正式包为 x64，按当前用户安装 |
+| 安装包 | 3.0.1 正式包为 x64，按当前用户安装 |
 | 运行环境 | 安装后可以直接启动，无需另装 .NET Desktop Runtime 或 WebView |
-| 从旧版升级 | 2.x 和早期 3.0.0 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
+| 从旧版升级 | 2.x 和 3.0.0 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
 
-1. 下载 `YukiDesk-Setup-x64-3.0.0.exe`，双击并按提示完成安装。
+1. 下载 `YukiDesk-Setup-x64-3.0.1.exe`，双击并按提示完成安装。
 2. 安装完成后，YukiDesk 自动启动。点击桌面顶栏左侧的雪花打开设置。
 3. 设置向导包含主题、文件夹展开方式和顶栏模块。右上角可跳过向导，也可从设置页重新打开。
 
@@ -133,7 +133,7 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 
 YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls, and system monitoring. It sits behind regular windows. Use a global shortcut or the top edge of the screen to reveal it.
 
-**[Download YukiDesk 3.0.0 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.0/YukiDesk-Setup-x64-3.0.0.exe)** · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.0) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[Download YukiDesk 3.0.1 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe)** · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 [Install and upgrade](#install-and-upgrade) · [Appearance](#appearance) · [Features](#features) · [User guide](#user-guide) · [Troubleshooting](#troubleshooting)
 
@@ -142,11 +142,11 @@ YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls
 | Item | Details |
 | --- | --- |
 | Windows version | Windows 10 version 1809 or later, or Windows 11 |
-| Installer | The 3.0.0 release installer is x64 and installs for the current Windows user |
+| Installer | The 3.0.1 release installer is x64 and installs for the current Windows user |
 | Runtime | No separate .NET Desktop Runtime or WebView installation required |
-| Upgrade | Installs over 2.x and early 3.0.0 builds in the existing location, keeping folder paths and the startup preference |
+| Upgrade | Installs over 2.x and 3.0.0 in the existing location, keeping folder paths and the startup preference |
 
-1. Run `YukiDesk-Setup-x64-3.0.0.exe`. YukiDesk opens when the installer finishes.
+1. Run `YukiDesk-Setup-x64-3.0.1.exe`. YukiDesk opens when the installer finishes.
 2. Click the snowflake on the desktop bar to open Settings.
 3. The setup wizard covers the theme, folder view, and enabled modules. Use the top-right button to skip it or to reopen it from Settings.
 

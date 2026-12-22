@@ -136,7 +136,10 @@ pub fn tray(hwnd: HWND, icon: HICON, op: NOTIFY_ICON_MESSAGE, note: &str) {
             uCallbackMessage: TRAY,
             ..Default::default()
         };
-        wide("YukiDesk  3.0.0", &mut n.szTip);
+        wide(
+            concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),
+            &mut n.szTip,
+        );
         if !note.is_empty() {
             n.uFlags |= NIF_INFO;
             wide("YukiDesk", &mut n.szInfoTitle);
