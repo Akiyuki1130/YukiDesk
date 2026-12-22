@@ -41,30 +41,13 @@ fn animations_enabled() -> bool {
     enabled != 0
 }
 
-fn title_width(title: &str) -> windows_core::Result<f32> {
-    use windows::{Win32::Graphics::DirectWrite::*, core::w};
-    unsafe {
-        let f: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let format = f.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.,
-            w!("zh-CN"),
-        )?;
-        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        let layout = f.CreateTextLayout(
-            &title.encode_utf16().collect::<Vec<_>>(),
-            &format,
-            65536.,
-            38.,
-        )?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        layout.GetMetrics(&mut metrics)?;
-        Ok(metrics.width.ceil() + 1.)
-    }
+const MEDIA_LEFT: f32 = 45.;
+const MEDIA_PADDING: f32 = MEDIA_LEFT + 13.;
+const MEDIA_MAX_WIDTH: f32 = 208.;
+const MEDIA_FONT_SIZE: f32 = 13.;
+
+fn media_title_width(c: &Canvas, title: &str) -> f32 {
+    c.measure(title, MEDIA_FONT_SIZE).ceil() + 1.
 }
 
 struct Song {
@@ -77,8 +60,8 @@ struct Song {
 }
 
 impl Song {
-    fn new(p: &Pill, a: &audio::Snapshot) -> Self {
-        let width = title_width(&p.name).unwrap_or_else(|_| name_width(&p.name));
+    fn new(c: &Canvas, p: &Pill, a: &audio::Snapshot) -> Self {
+        let width = media_title_width(c, &p.name);
         let mut song = Self {
             id: a.track,
             label: p.name.clone(),
@@ -111,12 +94,12 @@ impl Song {
     fn draw(&self, c: &Canvas, p: &Pill, fg: u32, y: f32, animate: bool) {
         let x = p.x;
         if self.thumb.is_empty() {
-            c.icon(p.symbol(), x + 7., 4. + y, 26., 38., 16., fg)
+            c.icon(p.symbol(), x + 12., 4. + y, 26., 38., 16., fg)
         } else {
-            c.image(&self.thumb, 72, 72, x + 8., 10. + y, 26., 26.)
+            c.image(&self.thumb, 72, 72, x + 12., 11. + y, 24., 24.)
         }
-        let width = p.width - 47.;
-        c.clip(x + 38., 6., width, 34.);
+        let width = p.width - MEDIA_PADDING;
+        c.clip(x + MEDIA_LEFT, 6., width, 34.);
         let extent = if animate {
             self.width.max(width) + 3.
         } else {
@@ -124,11 +107,11 @@ impl Song {
         };
         c.text(
             &self.label,
-            x + 38. - self.offset,
+            x + MEDIA_LEFT - self.offset,
             4. + y,
             extent,
             38.,
-            13.,
+            MEDIA_FONT_SIZE,
             fg,
             false,
         );
@@ -201,7 +184,7 @@ impl NowPlaying {
     fn draw(&mut self, c: &Canvas, p: &Pill, fg: u32, a: &audio::Snapshot, duration: Duration) {
         let now = Instant::now();
         if self.current.id != a.track || self.current.label != p.name {
-            self.previous = Some(std::mem::replace(&mut self.current, Song::new(p, a)));
+            self.previous = Some(std::mem::replace(&mut self.current, Song::new(c, p, a)));
             self.changed = now;
             self.enabled = animations_enabled();
         } else {
@@ -224,9 +207,9 @@ impl NowPlaying {
         } else {
             self.previous = None
         }
-        let extra = self.current.width - (p.width - 47.);
+        let extra = self.current.width - (p.width - MEDIA_PADDING);
         self.current.offset = 0.;
-        if animate && extra > 1. && !self.animating {
+        if self.enabled && extra > 1. && !self.animating {
             let (offset, wait) = marquee(elapsed.saturating_sub(duration).as_secs_f32(), extra);
             self.current.offset = offset;
             if wait > 0. {
@@ -235,7 +218,7 @@ impl NowPlaying {
                 self.animating = true
             }
         }
-        self.current.draw(c, p, fg, y, animate);
+        self.current.draw(c, p, fg, y, self.enabled);
         c.unclip();
     }
 }
@@ -266,7 +249,7 @@ impl Pill {
     pub fn symbol(&self) -> &'static str {
         match self.id {
             "power" => "\u{e7e8}",
-            "thispc" => "\u{e770}",
+            "thispc" => "\u{e7f4}",
             "recycle" => "\u{e74d}",
             "folders" => "\u{e838}",
             "favorites" => "\u{e734}",
@@ -295,8 +278,22 @@ pub fn percent(p: Option<f64>) -> String {
 }
 fn rate(p: Option<f64>) -> String {
     match p {
-        Some(v) if v >= 1048576. => format!("{:.1} M", v / 1048576.),
-        Some(v) => format!("{:.0} K", v / 1024.),
+        Some(mut v) => {
+            let mut unit = "K";
+            v /= 1024.;
+            for next in ["M", "G", "T"] {
+                if v < 999.5 {
+                    break;
+                }
+                v /= 1024.;
+                unit = next;
+            }
+            if unit != "K" && v < 9.95 {
+                format!("{v:.1}{unit}")
+            } else {
+                format!("{v:.0}{unit}")
+            }
+        }
         None => "—".into(),
     }
 }
@@ -305,7 +302,17 @@ fn name_width(name: &str) -> f32 {
         .map(|c| if c.is_ascii() { 7.8 } else { 14. })
         .sum()
 }
+// 测量和绘制共用字号，留白不随文字调整而改变。
+fn label_size(id: &str) -> f32 {
+    match id {
+        "folders" | "clock" => 13.5,
+        "cpu" | "gpu" | "memory" | "performance" => 12.75,
+        "network" => 12.5,
+        _ => 13.,
+    }
+}
 pub fn build(
+    c: &Canvas,
     s: &Value,
     folders: &[String],
     a: &audio::Snapshot,
@@ -322,6 +329,7 @@ pub fn build(
         if !key.is_empty() && !s.yes(key) && id != "favorites" {
             continue;
         }
+        let size = label_size(id);
         let mut add = |name: &str, width: f32, path: &str| {
             out.push(Pill {
                 id,
@@ -342,7 +350,7 @@ pub fn build(
                         .file_name()
                         .and_then(|x| x.to_str())
                         .unwrap_or(path);
-                    add(name, (name_width(name) + 46.).min(170.), path)
+                    add(name, (c.measure(name, size).ceil() + 46.).min(170.), path)
                 }
             }
             "favorites" => {
@@ -360,13 +368,30 @@ pub fn build(
             }
             "clock" => {
                 let label = clock.label(s);
-                add(&label, name_width(&label) + 34., "")
+                add(&label, c.measure(&label, size).ceil() + 24., "")
             }
-            "cpu" if !combined => add(&format!("CPU  {}", percent(m.cpu)), 90., ""),
-            "gpu" if !combined => add(&format!("GPU  {}", percent(gpu)), 90., ""),
-            "memory" if !combined => add(&format!("内存  {}", percent(m.mem_percent())), 93., ""),
+            "cpu" | "gpu" | "memory" if !combined => {
+                let (title, value) = match id {
+                    "cpu" => ("CPU", m.cpu),
+                    "gpu" => ("GPU", gpu),
+                    _ => ("内存", m.mem_percent()),
+                };
+                let label = format!("{title} {}", percent(value));
+                let width = c
+                    .measure(&label, size)
+                    .max(c.measure(&format!("{title} 88%"), size))
+                    .ceil()
+                    + 17.;
+                add(&label, width, "")
+            }
             "network" if !combined => {
-                add(&format!("↓ {}  ↑ {}", rate(m.down), rate(m.up)), 145., "")
+                let label = format!("↓{}  ↑{}", rate(m.down), rate(m.up));
+                let width = c
+                    .measure("↓9.9M  ↑9.9M", size)
+                    .max(c.measure(&label, size))
+                    .ceil()
+                    + 19.;
+                add(&label, width, "")
             }
             "performance" if combined => {
                 let t = [
@@ -383,19 +408,22 @@ pub fn build(
                 .map(|(_, v)| v)
                 .collect::<Vec<_>>();
                 if !t.is_empty() {
-                    add(&t.join("   "), t.len() as f32 * 59. + 24., "")
+                    let label = t.join("  ");
+                    add(&label, c.measure(&label, size).ceil() + 20., "")
                 }
             }
-            "spectrum" => add("", 94., ""),
-            "music" if a.has_session => add(
-                if a.title.is_empty() {
+            "spectrum" => add("", 125., ""),
+            "music" => {
+                let title = if !a.has_session {
+                    "媒体控制"
+                } else if a.title.trim().is_empty() {
                     "正在播放"
                 } else {
-                    &a.title
-                },
-                174.,
-                "",
-            ),
+                    a.title.trim()
+                };
+                let width = (media_title_width(c, title) + MEDIA_PADDING).min(MEDIA_MAX_WIDTH);
+                add(title, width, "")
+            }
             "volume" => add(
                 if a.muted {
                     "静音".into()
@@ -403,12 +431,12 @@ pub fn build(
                     percent(a.volume.map(|v| v as f64 * 100.))
                 }
                 .as_str(),
-                80.,
+                76.,
                 "",
             ),
             "battery" => {
                 if let Some(b) = m.battery {
-                    add(&format!("{}%", b.percent), 84., "")
+                    add(&format!("{}%", b.percent), 76., "")
                 }
             }
             _ => {}
@@ -432,12 +460,14 @@ pub fn arrange(mut p: Vec<Pill>, width: f32) -> (Vec<Pill>, Vec<Pill>) {
             used -= v.width + 6.;
             overflow.push(v);
         }
-        p.push(Pill {
-            id: "more",
-            width: 38.,
-            zone: 2,
-            ..Default::default()
-        });
+        if overflow.iter().any(|v| v.id != "spectrum") {
+            p.push(Pill {
+                id: "more",
+                width: 38.,
+                zone: 2,
+                ..Default::default()
+            });
+        }
         overflow.reverse();
     }
     let mut zones = [0.; 3];
@@ -464,7 +494,7 @@ pub fn paint(
     hover: Option<usize>,
     a: &audio::Snapshot,
 ) {
-    if !pills.iter().any(|p| p.id == "music") {
+    if !a.has_session || !pills.iter().any(|p| p.id == "music") {
         MUSIC.with_borrow_mut(|m| *m = None)
     }
     let glass = s.num("PillMaterial") >= 3;
@@ -523,20 +553,43 @@ pub fn paint(
                 s.dec("BorderThickness").clamp(0., 4.),
             )
         }
-        if hover == Some(i) {
+        if hover == Some(i) && p.id != "spectrum" {
             c.tint(x, y, w, 38., 19., fg, 0.15)
         }
         match p.id {
-            "settings" => c.snow(x + 19., 23., 10.5, fg),
+            "settings" => c.snow(x + 19., 23., 10., fg),
+            "power" | "thispc" | "recycle" => c.icon(p.symbol(), x, 4., w, 38., 17., fg),
             "spectrum" => {
                 for (i, b) in a.bands.iter().enumerate() {
-                    let h = 3. + b.clamp(0., 1.) * 21.;
-                    c.fill(x + 12. + i as f32 * 4.5, 23. - h / 2., 2.6, h, 1.3, fg)
+                    let v = b.clamp(0., 1.);
+                    let h = 1.6 + 18.4 * v;
+                    c.tint(
+                        x + (w - 93.2) * 0.5 + i as f32 * 6.,
+                        33. - h,
+                        3.2,
+                        h,
+                        1.5,
+                        fg,
+                        0.4 + 0.6 * v,
+                    )
                 }
+            }
+            "music" if !a.has_session => {
+                c.icon(p.symbol(), x + 12., 4., 26., 38., 16., fg);
+                c.text(
+                    &p.name,
+                    x + MEDIA_LEFT,
+                    4.,
+                    w - MEDIA_PADDING,
+                    38.,
+                    MEDIA_FONT_SIZE,
+                    fg,
+                    false,
+                );
             }
             "music" => MUSIC.with_borrow_mut(|m| {
                 let playback = m.get_or_insert_with(|| NowPlaying {
-                    current: Song::new(p, a),
+                    current: Song::new(c, p, a),
                     previous: None,
                     changed: Instant::now(),
                     enabled: animations_enabled(),
@@ -551,21 +604,36 @@ pub fn paint(
                     Duration::from_millis(s.num("AnimationDurationMs").clamp(0, 1200) as u64),
                 );
             }),
-            "volume" | "folders" | "favorites" | "battery" => {
+            "volume" | "battery" => {
+                let text_w = c.measure(&p.name, 13.).ceil() + 1.;
+                let left = x + (w - 18. - 6. - text_w) * 0.5;
                 c.icon(
                     if p.id == "volume" && a.muted {
                         "\u{e74f}"
                     } else {
                         p.symbol()
                     },
-                    x + 7.,
+                    left,
                     4.,
-                    26.,
+                    18.,
                     38.,
-                    16.,
+                    18.,
                     fg,
                 );
-                c.text(&p.name, x + 36., 4., w - 44., 38., 13., fg, false)
+                c.center(&p.name, left + 24., 4., text_w, 38., 13., fg, false)
+            }
+            "folders" | "favorites" => {
+                c.icon(p.symbol(), x + 7., 4., 26., 38., 16., fg);
+                c.text(
+                    &p.name,
+                    x + 36.,
+                    4.,
+                    w - 44.,
+                    38.,
+                    label_size(p.id),
+                    fg,
+                    false,
+                )
             }
             _ if p.name.is_empty() => c.icon(p.symbol(), x, 4., w, 38., 18., fg),
             _ => c.center(
@@ -574,7 +642,7 @@ pub fn paint(
                 4.,
                 w - 10.,
                 38.,
-                if p.id == "clock" { 14. } else { 13. },
+                label_size(p.id),
                 fg,
                 false,
             ),
@@ -584,6 +652,89 @@ pub fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measured_capsules_fit_at_high_dpi() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let canvas = Canvas::new(1920, (46. * dpi) as i32, dpi).unwrap();
+            let mut s = serde_json::json!({"ShowDate":true,"ShowWeekday":true});
+            crate::config::normalize(&mut s, std::path::Path::new(r"C:\test"));
+            let mut sample = metrics::Snapshot::default();
+            sample.cpu = Some(100.);
+            sample.down = Some(999. * 1048576.);
+            sample.up = Some(9.8 * 1048576.);
+            let audio = audio::Snapshot {
+                has_session: true,
+                title: "用于检查高分辨率胶囊宽度上限的长歌名".into(),
+                volume: Some(1.),
+                ..Default::default()
+            };
+            let folders = [r"C:\test\工作文件".into()];
+            let pills = build(
+                &canvas,
+                &s,
+                &folders,
+                &audio,
+                &sample,
+                &clock::Clock::default(),
+            );
+            let pill = |id: &str| pills.iter().find(|p| p.id == id).unwrap();
+            let clock = pill("clock");
+            let pad = clock.width - canvas.measure(&clock.name, label_size(clock.id));
+            assert!((24.0..25.0).contains(&pad));
+            let folder = pill("folders");
+            let pad = folder.width - canvas.measure(&folder.name, label_size(folder.id));
+            assert!((46.0..47.0).contains(&pad));
+            for (key, max) in [
+                ("cpu", 90.),
+                ("gpu", 90.),
+                ("memory", 93.),
+                ("network", 145.),
+            ] {
+                let p = pill(key);
+                assert!(p.width < max && canvas.measure(&p.name, label_size(key)) <= p.width - 12.);
+            }
+            assert_eq!(pill("spectrum").width, 125.);
+            assert_eq!(pill("music").width, MEDIA_MAX_WIDTH);
+            assert!(canvas.measure("100%", 13.) + 24. <= pill("volume").width);
+        }
+    }
+    #[test]
+    fn music_toggle_keeps_a_compact_entry_before_a_media_session() {
+        let canvas = Canvas::new(1280, 46, 1.).unwrap();
+        let mut settings = serde_json::json!({"ShowMusic":true});
+        crate::config::normalize(&mut settings, std::path::Path::new(r"C:\test"));
+        let music = |s: &Value, audio: &audio::Snapshot| {
+            build(
+                &canvas,
+                s,
+                &[],
+                audio,
+                &metrics::Snapshot::default(),
+                &clock::Clock::default(),
+            )
+            .into_iter()
+            .find(|p| p.id == "music")
+        };
+        let idle = music(&settings, &audio::Snapshot::default()).unwrap();
+        assert_eq!(idle.name, "媒体控制");
+        let active = music(
+            &settings,
+            &audio::Snapshot {
+                has_session: true,
+                title: "光".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(active.name, "光");
+        assert_eq!(
+            active.width,
+            MEDIA_PADDING + media_title_width(&canvas, "光")
+        );
+        assert!(active.width < idle.width);
+        settings["ShowMusic"] = false.into();
+        assert!(music(&settings, &audio::Snapshot::default()).is_none());
+    }
     #[test]
     fn ticker_has_two_stable_endpoints() {
         assert_eq!(marquee(0., 90.).0, 0.);

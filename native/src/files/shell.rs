@@ -1,5 +1,9 @@
 use super::*;
-use std::sync::Arc;
+mod icons;
+mod preload;
+pub(super) use icons::fill_cached;
+pub use preload::Preloader;
+use std::sync::{Arc, Mutex};
 use std::{
     os::windows::fs::MetadataExt,
     ptr,
@@ -8,7 +12,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, FILETIME, POINT, PROPERTYKEY, SIZE, SYSTEMTIME, WAIT_OBJECT_0},
+        Foundation::{E_INVALIDARG, FILETIME, PROPERTYKEY, SIZE, SYSTEMTIME, WAIT_OBJECT_0},
         Graphics::Gdi::*,
         Storage::FileSystem::*,
         System::{
@@ -24,15 +28,16 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Result, s, w},
+    core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, PWSTR, Result, s, w},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Item {
     pub name: String,
     pub path: String,
     pub folder: bool,
     pub modified: u64,
+    pub created: u64,
     pub size: u64,
     pub offline: bool,
     // 回收站下不同位置的同名文件只能凭 PIDL 区分，不能据显示名反推文件系统路径。
@@ -41,14 +46,27 @@ pub struct Item {
 
 impl Item {
     fn file(entry: fs::DirEntry) -> Option<Self> {
+        Self::from_entry(entry, false)
+    }
+
+    fn from_entry(entry: fs::DirEntry, prefetch: bool) -> Option<Self> {
         let meta = entry.metadata().ok()?;
+        let offline = meta.file_attributes()
+            & (FILE_ATTRIBUTE_OFFLINE.0
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0)
+            != 0;
+        if prefetch && (offline || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0) {
+            return None;
+        }
         Some(Self {
             name: entry.file_name().into_string().ok()?,
             path: entry.path().into_os_string().into_string().ok()?,
             folder: meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
             modified: meta.last_write_time(),
+            created: meta.creation_time(),
             size: meta.file_size(),
-            offline: meta.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0,
+            offline,
             recycled: None,
         })
     }
@@ -106,6 +124,7 @@ pub(super) fn configured_folder(owner: HWND, path: &str, name: Option<&str>) -> 
         path: path.into(),
         folder: true,
         modified: 0,
+        created: 0,
         size: 0,
         offline: false,
         recycled: None,
@@ -202,6 +221,7 @@ fn recycled() -> Result<Vec<Item>> {
             let props = item.cast::<IShellItem2>().ok();
             result.push(Item {
                 name,
+                created: 0,
                 recycled: Some(bytes),
                 path: props
                     .as_ref()
@@ -233,8 +253,8 @@ fn bin_state() -> Option<(i64, i64)> {
     Some((s.i64NumItems, s.i64Size))
 }
 
-#[derive(Clone)]
-pub struct Image {
+pub type Image = Arc<Pixels>;
+pub struct Pixels {
     pub bytes: Vec<u8>,
     pub w: u32,
     pub h: u32,
@@ -246,53 +266,7 @@ fn image(item: &Item, preview: bool) -> Option<Image> {
     if preview || item.recycled.is_some() {
         return extract(item, preview);
     }
-    // 只缓存常规图标。路径和修改时间共同标识，避免同名替换后继续展示旧图标。
-    type IconCache = std::sync::Mutex<std::collections::VecDeque<(String, u64, Image)>>;
-    static ICONS: std::sync::OnceLock<IconCache> = std::sync::OnceLock::new();
-    let cache = ICONS.get_or_init(Default::default);
-    if let Some((_, _, icon)) = cache
-        .lock()
-        .ok()?
-        .iter()
-        .find(|(p, m, _)| p == &item.path && *m == item.modified)
-    {
-        return Some(icon.clone());
-    }
-    let icon = extract(item, false)?;
-    let mut entries = cache.lock().ok()?;
-    if entries.len() >= 96 {
-        entries.pop_front();
-    }
-    entries.push_back((item.path.clone(), item.modified, icon.clone()));
-    Some(icon)
-}
-
-// 仅预取本地目录首屏。云文件、网络共享、大图预览与回收站都按需读取。
-pub fn preload(paths: &[String]) {
-    let local = paths
-        .iter()
-        .filter(|p| !p.starts_with(r"\\"))
-        .take(6)
-        .cloned()
-        .collect::<Vec<_>>();
-    if local.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        if unsafe { OleInitialize(None) }.is_err() {
-            return;
-        }
-        for p in local {
-            if let Ok(entries) = fs::read_dir(p) {
-                for item in entries.flatten().take(12).filter_map(Item::file) {
-                    let _ = image(&item, false);
-                }
-            }
-        }
-        unsafe {
-            OleUninitialize();
-        }
-    });
+    icons::load(item)
 }
 fn extract(item: &Item, preview: bool) -> Option<Image> {
     let factory = item
@@ -306,11 +280,45 @@ fn extract(item: &Item, preview: bool) -> Option<Image> {
     } else {
         SIIGBF_ICONONLY
     };
-    unsafe {
-        let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags).ok()?;
-        let result = read_pixels(bitmap, side);
+    let load = |n: i32| unsafe {
+        let bitmap = factory.GetImage(SIZE { cx: n, cy: n }, flags).ok()?;
+        let result = read_pixels(bitmap, n);
         let _ = DeleteObject(bitmap.into());
         result
+    };
+    let icon = load(side)?;
+    // 部分关联程序只提供 48px 图标。Shell 在更大的画布上将它居中并加一圈方框。
+    // 用原始档位重取这种图标，保留真正的文件图案和预览图。
+    if !preview && has_shell_frame(&icon) {
+        return load(48).or(Some(icon));
+    }
+    Some(icon)
+}
+fn has_shell_frame(image: &Pixels) -> bool {
+    let n = image.w as usize;
+    if n <= 48 || image.w != image.h {
+        return false;
+    }
+    let alpha = |x: usize, y: usize| image.bytes[(y * n + x) * 4 + 3];
+    // 四边都是低透明度的完整边线，且与中间的图案隔开数个透明像素。
+    let edge = |x, y| (1..=110).contains(&alpha(x, y));
+    (4..n - 4).all(|i| edge(i, 0) && edge(i, n - 1) && edge(0, i) && edge(n - 1, i))
+        && (4..n - 4).all(|i| alpha(i, 4) == 0 && alpha(i, n - 5) == 0)
+}
+fn premultiply(bytes: &mut [u8]) {
+    let pixels = bytes.as_chunks_mut::<4>().0;
+    if pixels.iter().all(|p| p[3] == 0) {
+        for p in pixels {
+            p[3] = 255;
+        }
+    } else if pixels.iter().any(|p| p[..3].iter().any(|c| *c > p[3])) {
+        // Shell 位图有时使用直通 alpha。Direct2D 的 BGRA 目标要求预乘。
+        for p in pixels {
+            let a = u16::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
     }
 }
 fn read_pixels(bitmap: HBITMAP, limit: i32) -> Option<Image> {
@@ -355,22 +363,19 @@ fn read_pixels(bitmap: HBITMAP, limit: i32) -> Option<Image> {
         if lines != height {
             return None;
         }
-        if bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
-            for p in bytes.as_chunks_mut::<4>().0 {
-                p[3] = 255;
-            }
-        }
-        Some(Image {
+        premultiply(&mut bytes);
+        Some(Arc::new(Pixels {
             bytes,
             w: width as u32,
             h: height as u32,
-        })
+        }))
     }
 }
 
 pub enum Job {
     Reload,
-    Image(u64, usize, bool),
+    Icons(u64, Vec<usize>),
+    Preview(u64, usize),
 }
 pub enum Update {
     Entries(u64, Arc<Vec<Item>>),
@@ -379,12 +384,17 @@ pub enum Update {
 }
 
 /// 按面板生命周期启动 STA。用监视句柄捕获目录变化，图标只提取视口内的项目。
-pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>) {
+pub(super) type DirectorySnapshot = Arc<Mutex<Option<Update>>>;
+
+pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot) {
     let (send, jobs) = mpsc::channel();
     let (events, receive) = mpsc::channel();
+    // 菜单打开时面板保留旧条目用于命中。后台只保留最新快照。
+    let snapshot: DirectorySnapshot = Arc::default();
+    let latest = snapshot.clone();
     std::thread::spawn(move || {
         if unsafe { OleInitialize(None) }.is_err() {
-            let _ = events.send(Update::Error("无法启动 Windows Shell".into()));
+            *latest.lock().unwrap() = Some(Update::Error("无法启动 Windows Shell".into()));
             return;
         }
         let bin = path == BIN;
@@ -406,9 +416,11 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>) {
         let mut totals = None;
         let mut items = Arc::new(Vec::new());
         let mut revision = 0;
+        let mut valid = false;
         let mut reload = true;
         let mut last = std::time::Instant::now();
         let mut checked = last;
+        let mut pending = Vec::new();
         loop {
             if reload {
                 if bin {
@@ -421,31 +433,59 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>) {
                         .map(|i| i.flatten().filter_map(Item::file).collect())
                         .map_err(|e| e.to_string())
                 };
-                revision += 1;
-                let message = match data {
-                    Ok(entries) => {
-                        items = Arc::new(entries);
-                        Update::Entries(revision, items.clone())
-                    }
-                    Err(error) => {
-                        items = Arc::new(Vec::new());
-                        Update::Error(error)
-                    }
-                };
-                if events.send(message).is_err() {
-                    break;
+                // Windows 菜单、拖放和目录通知可能先后请求同一次刷新。内容没有变时
+                // 保留原版本和未完成的图标队列，避免取消菜单后重刷整页。
+                if !valid || data.as_ref().ok() != Some(items.as_ref()) {
+                    pending.clear();
+                    revision += 1;
+                    valid = data.is_ok();
+                    let message = match data {
+                        Ok(entries) => {
+                            items = Arc::new(entries);
+                            Update::Entries(revision, items.clone())
+                        }
+                        Err(error) => {
+                            items = Arc::new(Vec::new());
+                            Update::Error(error)
+                        }
+                    };
+                    *latest.lock().unwrap() = Some(message);
                 }
                 last = std::time::Instant::now();
                 checked = last;
                 reload = false;
             }
-            match jobs.recv_timeout(Duration::from_millis(350)) {
+            // 快速滚动时仅处理最新视口。每取一个图标后检查有无新请求，
+            // 避免拖动滚动条后等待所有已滚出屏幕的项读取完成。
+            let timeout = if pending.is_empty() {
+                Duration::from_millis(350)
+            } else {
+                Duration::ZERO
+            };
+            match jobs.recv_timeout(timeout) {
                 Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Job::Reload) => reload = true,
-                Ok(Job::Image(id, i, preview)) if id == revision && i < items.len() => {
-                    let pixels = image(&items[i], preview);
-                    if events.send(Update::Icon(id, i, preview, pixels)).is_err() {
+                Ok(Job::Icons(id, mut indices)) if id == revision => {
+                    indices.reverse();
+                    pending = indices;
+                }
+                Ok(Job::Preview(id, i)) if id == revision && i < items.len() => {
+                    let pixels = image(&items[i], true);
+                    if events.send(Update::Icon(id, i, true, pixels)).is_err() {
                         break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(i) = pending.pop()
+                        && let Some(item) = items.get(i)
+                    {
+                        let pixels = image(item, false);
+                        if events
+                            .send(Update::Icon(revision, i, false, pixels))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 _ => {}
@@ -475,7 +515,7 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>) {
             OleUninitialize();
         }
     });
-    (send, receive)
+    (send, receive, snapshot)
 }
 
 fn object<T: Interface>(owner: HWND, items: &[&Item]) -> Result<T> {
@@ -514,78 +554,162 @@ impl Drop for Menu {
         }
     }
 }
-impl Menu {
-    fn select(&self, owner: HWND) -> usize {
-        unsafe {
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            TrackPopupMenu(
-                self.0,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                owner,
-                None,
-            )
-            .0 as usize
-        }
-    }
-}
-pub fn menu(owner: HWND, entries: &[&str]) -> usize {
-    unsafe {
-        let Ok(raw) = CreatePopupMenu() else { return 0 };
-        let menu = Menu(raw);
-        for (i, label) in entries.iter().enumerate() {
-            if !label.is_empty() {
-                let _ = AppendMenuW(raw, MF_STRING, i + 1, &HSTRING::from(*label));
-            }
-        }
-        menu.select(owner)
-    }
+// HMENU 仅用来向 Shell 查询可执行的命令，不交给系统绘制。命令 ID 只在
+// 本次查询的 IContextMenu 上有效，必须与同一组 PIDL 和隐藏的 HMENU 一起保存。
+pub(super) struct ShellCommands {
+    context: IContextMenu,
+    menu: Menu,
 }
 
-pub fn command(owner: HWND, items: &[&Item], path: &str, verb: &str) -> Result<()> {
-    unsafe {
-        if verb == "empty" {
-            return SHEmptyRecycleBinW(Some(owner), PCWSTR::null(), 0);
+impl ShellCommands {
+    pub fn query(owner: HWND, items: &[&Item], path: &str) -> Result<Self> {
+        unsafe {
+            let context: IContextMenu = if items.is_empty() {
+                let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+                let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject)?;
+                folder.CreateViewObject(owner)?
+            } else {
+                object(owner, items)?
+            };
+            let menu = Menu(CreatePopupMenu()?);
+            context
+                .QueryContextMenu(menu.0, 0, 1, 0x7fff, CMF_NORMAL)
+                .ok()?;
+            Ok(Self { context, menu })
         }
-        let context: IContextMenu = if verb == "paste" {
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
-            let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject)?;
-            folder.CreateViewObject(owner)?
-        } else {
-            object(owner, items)?
-        };
-        let menu = Menu(CreatePopupMenu()?);
-        context
-            .QueryContextMenu(menu.0, 0, 1, 0x7fff, CMF_NORMAL)
-            .ok()?;
-        let command = match verb {
-            "undelete" => s!("undelete"),
-            "copy" => s!("copy"),
-            "cut" => s!("cut"),
-            "paste" => s!("paste"),
-            "delete" => s!("delete"),
-            "properties" => s!("properties"),
-            "menu" => {
-                let id = menu.select(owner);
-                if id == 0 {
-                    return Ok(());
+    }
+
+    pub fn labels(&self) -> Vec<(u32, String)> {
+        let mut commands = Vec::new();
+        self.collect(self.menu.0, "", &mut commands);
+        commands
+    }
+
+    fn collect(&self, menu: HMENU, parent: &str, commands: &mut Vec<(u32, String)>) {
+        unsafe {
+            for pos in 0..GetMenuItemCount(Some(menu)).min(128) {
+                let state = GetMenuState(menu, pos as u32, MF_BYPOSITION);
+                if state & (MF_DISABLED.0 | MF_GRAYED.0) != 0 {
+                    continue;
                 }
-                PCSTR((id - 1) as *const u8)
+                let mut text = [0u16; 512];
+                let n = GetMenuStringW(menu, pos as u32, Some(&mut text), MF_BYPOSITION);
+                if n <= 0 {
+                    continue;
+                }
+                let name = caption(&String::from_utf16_lossy(&text[..n as usize]));
+                if name.is_empty() {
+                    continue;
+                }
+                let sub = GetSubMenu(menu, pos);
+                if !sub.is_invalid() {
+                    // 动态子菜单、纯图形扩展由资源管理器中的原项目承接。
+                    if parent.is_empty() {
+                        self.collect(sub, &name, commands)
+                    }
+                    continue;
+                }
+                let id = GetMenuItemID(menu, pos);
+                if !(1..=0x7fff).contains(&id) {
+                    continue;
+                }
+                let mut verb = [0u16; 128];
+                if self
+                    .context
+                    .GetCommandString(
+                        (id - 1) as usize,
+                        GCS_VERBW,
+                        None,
+                        PSTR(verb.as_mut_ptr().cast()),
+                        verb.len() as u32,
+                    )
+                    .is_ok()
+                {
+                    let key = String::from_utf16_lossy(&verb)
+                        .trim_end_matches('\0')
+                        .to_ascii_lowercase();
+                    if matches!(
+                        key.as_str(),
+                        "open"
+                            | "copy"
+                            | "cut"
+                            | "delete"
+                            | "rename"
+                            | "paste"
+                            | "properties"
+                            | "undelete"
+                    ) {
+                        continue;
+                    }
+                }
+                commands.push((
+                    id,
+                    if parent.is_empty() {
+                        name
+                    } else {
+                        format!("{parent} · {name}")
+                    },
+                ));
             }
-            _ => return Err(E_INVALIDARG.into()),
-        };
+        }
+    }
+
+    pub fn run(&self, owner: HWND, id: u32) -> Result<()> {
+        if !(1..=0x7fff).contains(&id) {
+            return Err(E_INVALIDARG.into());
+        }
+        self.invoke(owner, PCSTR((id - 1) as *const u8))
+    }
+
+    fn invoke(&self, owner: HWND, verb: PCSTR) -> Result<()> {
         let info = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
             hwnd: owner,
-            lpVerb: command,
+            lpVerb: verb,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        context.InvokeCommand(&info)
+        unsafe { self.context.InvokeCommand(&info) }
     }
+}
+
+fn caption(text: &str) -> String {
+    let mut text = text.split('\t').next().unwrap_or("").trim().to_owned();
+    if let Some(i) = text.rfind("(&")
+        && text.as_bytes().get(i + 3) == Some(&b')')
+    {
+        text.replace_range(i..i + 4, "");
+    }
+    text.replace("&&", "\0")
+        .replace('&', "")
+        .replace('\0', "&")
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn shell_captions_drop_mnemonics_and_shortcuts() {
+    assert_eq!(caption("在此处打开(&O)\tCtrl+O"), "在此处打开");
+    assert_eq!(caption("R&&D &tools"), "R&D tools");
+    assert_eq!(caption("压缩到(&Z)…"), "压缩到…");
+}
+
+pub fn command(owner: HWND, items: &[&Item], path: &str, verb: &str) -> Result<()> {
+    if verb == "empty" {
+        return unsafe { SHEmptyRecycleBinW(Some(owner), PCWSTR::null(), 0) };
+    }
+    let command = match verb {
+        "undelete" => s!("undelete"),
+        "copy" => s!("copy"),
+        "cut" => s!("cut"),
+        "paste" => s!("paste"),
+        "delete" => s!("delete"),
+        "properties" => s!("properties"),
+        _ => return Err(E_INVALIDARG.into()),
+    };
+    let items = if verb == "paste" { &[][..] } else { items };
+    ShellCommands::query(owner, items, path)?.invoke(owner, command)
 }
 
 pub fn rename(owner: HWND, item: &Item, name: &str) -> Result<()> {
@@ -622,4 +746,36 @@ pub fn open(owner: HWND, path: &str) -> bool {
     }
     .0 as isize)
         > 32
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    #[test]
+    fn shell_alpha_is_applied_once() {
+        let mut bytes = [
+            255, 255, 255, 12, 150, 150, 150, 51, 255, 255, 255, 0, 221, 148, 9, 255,
+        ];
+        premultiply(&mut bytes);
+        let expected = [12, 12, 12, 12, 30, 30, 30, 51, 0, 0, 0, 0, 221, 148, 9, 255];
+        assert_eq!(bytes, expected);
+        premultiply(&mut bytes);
+        assert_eq!(bytes, expected);
+    }
+    #[test]
+    fn only_retry_padded_icons() {
+        let mut icon = Pixels {
+            w: 72,
+            h: 72,
+            bytes: vec![0; 72 * 72 * 4],
+        };
+        for i in 0..72 {
+            for pos in [i, 71 * 72 + i, i * 72, i * 72 + 71] {
+                icon.bytes[pos * 4 + 3] = 51;
+            }
+        }
+        assert!(has_shell_frame(&icon));
+        icon.bytes[(72 * 4 + 32) * 4 + 3] = 255;
+        assert!(!has_shell_frame(&icon))
+    }
 }

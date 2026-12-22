@@ -45,7 +45,7 @@ pub fn defaults(root: &Path) -> Value {
     "HoverCloseDelayMs":250,"RevealEdgeDwellMs":110,"RevealDurationSeconds":5,"RevealHotkeyKey":68,
     "RevealHotkeyModifiers":3,"DesktopSpaceHeight":46,"FocusMinutes":25,"BreakMinutes":5,
     "ShowSeconds":true,"AutoCheckUpdate":true,"RecycleNewestFirst":true,"CopyOnFolderDrop":false,
-    "SettingsThemeMode":0,"EcoWhenCovered":true,"ShowClock":true
+    "SettingsThemeMode":0,"EcoWhenCovered":true,"ShowClock":true,"FolderCompact":false
     });
     for (_, _, key, _) in MODULES {
         if !key.is_empty() && key != "ShowFavorites" {
@@ -157,7 +157,6 @@ impl Store {
             .unwrap_or_else(|| PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("YukiDesk"))
             .join("MiniFolders");
         fs::create_dir_all(&dir)?;
-        let mut s = None;
         let mut files = vec![
             dir.join("settings-v3.json"),
             dir.join("settings-v3.backup.json"),
@@ -167,39 +166,10 @@ impl Store {
         if test.is_none() {
             files.push(dir.join("../DesktopBar/settings.json"));
         }
-        for path in files {
-            if !path.try_exists()? {
-                continue;
-            }
-            match read(&path) {
-                Ok(v) => {
-                    s = Some(v);
-                    break;
-                }
-                Err(e) => {
-                    let quarantine = path.with_extension(format!("corrupt-{}", std::process::id()));
-                    fs::copy(&path, quarantine)?;
-                    if path == dir.join("settings-v3.json")
-                        && !dir.join("settings-v3.backup.json").exists()
-                    {
-                        return Err(e);
-                    }
-                    if path.ends_with("settings-v3.backup.json")
-                        || path.ends_with("settings.backup.json")
-                    {
-                        return Err(e);
-                    }
-                    if !dir.join("settings.backup.json").exists()
-                        && !dir.join("settings-v3.backup.json").exists()
-                    {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        let mut s = s.unwrap_or_else(|| defaults(&root));
-        if s.num("SchemaVersion") < 3 {
-            s["AutoStart"] = false.into();
+        let mut s = recover(&files)?.unwrap_or_else(|| defaults(&root));
+        if test.is_none() {
+            // 预览版曾使用独立启动项，覆盖升级后以实际登录启动项为准。
+            s["AutoStart"] = crate::os::autostart_enabled().into();
         }
         normalize(&mut s, &root);
         if Path::new(s.str("StorageRoot")) == root && !root.exists() {
@@ -225,20 +195,44 @@ impl Store {
         write(&p, &self.s)
     }
 }
+fn recover(files: &[PathBuf]) -> io::Result<Option<Value>> {
+    let mut invalid = None;
+    for path in files {
+        match read(path) {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let copy = path.with_extension(format!("corrupt-{}", std::process::id()));
+                fs::copy(path, copy)?;
+                invalid.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    invalid.map_or(Ok(None), Err)
+}
 pub fn read(p: &Path) -> io::Result<Value> {
     if fs::metadata(p)?.len() > 16 * 1024 * 1024 {
-        return Err(io::Error::other("配置文件过大"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "配置文件过大"));
     }
     let bytes = fs::read(p)?;
     let data: Value =
-        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))?;
+        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if !data.is_object() {
-        return Err(io::Error::other("设置格式无效"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "设置格式无效"));
     }
     Ok(data)
 }
 pub fn write(path: &Path, v: &Value) -> io::Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITE_ID: AtomicUsize = AtomicUsize::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{now}-{id}.tmp", std::process::id()));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -255,7 +249,7 @@ pub fn write(path: &Path, v: &Value) -> io::Result<()> {
     result
 }
 const PROFILE: &str = "BarLayout ShowPower ShowThisPc ShowRecycleBin ShowFolders ShowFavorites ShowMusic ShowVolume ShowSpectrum ShowMonitorCpu ShowMonitorGpu ShowMonitorMemory ShowMonitorNetwork CombinePerfModules PillMaterial GlassStyle FreezePanelGlass GlassMaxFps ShowInScreenCapture WallpaperOnlyCapture RevealOnTopEdge RevealWithHotkey RevealEdgeDwellMs RevealDurationSeconds RevealOnPointerScreen RevealDisplayName ReserveDesktopSpace ShowBattery ShowClock";
-const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop EcoWhenCovered";
+const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop FolderCompact EcoWhenCovered";
 fn subset(s: &Value, list: &str) -> Value {
     let mut v = json!({});
     for k in list.split_whitespace() {
@@ -317,13 +311,38 @@ mod tests {
     }
     #[test]
     fn layout_backup() {
-        let mut s = json!({"CopyOnFolderDrop":true,"AutoStart":true,"LinkedFolders":["A"]});
+        let mut s = json!({"CopyOnFolderDrop":true,"FolderCompact":true,"AutoStart":true,"LinkedFolders":["A"]});
         let v = export(&s, false);
         s = json!({});
         assert!(import(&mut s, &v));
         assert!(s.yes("CopyOnFolderDrop"));
+        assert!(s.yes("FolderCompact"));
         assert!(!s.yes("AutoStart"));
         assert!(s["LinkedFolders"].is_null())
+    }
+    #[test]
+    fn recovers_from_older_settings_and_preserves_the_corrupt_files() {
+        let dir = env::temp_dir().join(format!("yukidesk-recover-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let files = [
+            "settings-v3.json",
+            "settings-v3.backup.json",
+            "settings.json",
+        ]
+        .map(|name| dir.join(name));
+        assert!(recover(&files).unwrap().is_none());
+        fs::write(&files[0], "{").unwrap();
+        fs::write(&files[1], "[]").unwrap();
+        assert!(recover(&files).is_err());
+        let previous = json!({"ShowClock":false});
+        write(&files[2], &previous).unwrap();
+        assert_eq!(recover(&files).unwrap(), Some(previous));
+        for (path, contents) in files.iter().zip(["{", "[]"]) {
+            let copy = path.with_extension(format!("corrupt-{}", std::process::id()));
+            assert_eq!(fs::read_to_string(path).unwrap(), contents);
+            assert_eq!(fs::read_to_string(&copy).unwrap(), contents);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn saves_preserve_legacy_and_previous_version() {

@@ -11,7 +11,6 @@ use windows::Win32::{
 enum Kind {
     Music,
     Volume,
-    Spectrum,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +34,7 @@ impl Rect {
 
 const SEEK: Rect = Rect(34., 163., 332., 32.);
 const OUTPUT: Rect = Rect(39., 100., 261., 30.);
+const DEVICE: Rect = Rect(29., 58., 286., 39.);
 const SOURCE: Rect = Rect(20., 319., 360., 50.);
 const MUTE: Rect = Rect(323., 59., 41., 41.);
 const PLAY: Rect = Rect(171., 232., 58., 58.);
@@ -46,8 +46,6 @@ const BACK: Rect = Rect(313., 14., 32., 32.);
 const MORE: Rect = Rect(351., 14., 32., 32.);
 const APP_UP: Rect = Rect(313., 149., 32., 32.);
 const APP_DOWN: Rect = Rect(351., 149., 32., 32.);
-const PEAK: Rect = Rect(20., 319., 174., 50.);
-const HOLD: Rect = Rect(206., 319., 174., 50.);
 
 fn app_slider(i: usize) -> Rect {
     Rect(169., 194. + i as f32 * 45., 112., 32.)
@@ -55,6 +53,10 @@ fn app_slider(i: usize) -> Rect {
 fn app_mute(i: usize) -> Rect {
     Rect(336., 194. + i as f32 * 45., 32., 32.)
 }
+fn source_row(i: usize) -> Rect {
+    Rect(20., 59. + i as f32 * 45., 360., 41.)
+}
+const RETURN_TO_MUSIC: Rect = Rect(20., 335., 360., 38.);
 
 fn clock(seconds: f64) -> String {
     let t = seconds.max(0.) as u64;
@@ -111,16 +113,12 @@ pub struct Panel {
     preferred: String,
     track: u64,
     since: Instant,
-    peaks: [f32; 16],
-    pause: Option<[f32; 16]>,
-    show_peaks: bool,
 }
 
 impl Panel {
     pub fn new(id: &str) -> Self {
         let kind = match id {
             "volume" => Kind::Volume,
-            "spectrum" => Kind::Spectrum,
             _ => Kind::Music,
         };
         Self {
@@ -132,9 +130,6 @@ impl Panel {
             preferred: String::new(),
             track: 0,
             since: Instant::now(),
-            peaks: [0.; 16],
-            pause: None,
-            show_peaks: false,
         }
     }
 
@@ -195,7 +190,6 @@ impl Panel {
             Kind::Music if self.source_list => self.draw_sources(c, s),
             Kind::Music => self.draw_music(c, s),
             Kind::Volume => self.draw_volume(c, s),
-            Kind::Spectrum => self.draw_spectrum(c, s),
         }
     }
 
@@ -238,7 +232,7 @@ impl Panel {
                 h,
             );
         } else {
-            c.icon("\u{e995}", 34., 34., 104., 104., 38., c.accent)
+            c.icon("\u{e8d6}", 34., 34., 104., 104., 38., c.accent)
         }
         let label = if s.playing {
             "正在播放"
@@ -375,8 +369,8 @@ impl Panel {
             .enumerate()
         {
             let selected = self.preferred.eq_ignore_ascii_case(id);
-            let y = 59. + i as f32 * 45.;
-            let r = Rect(20., y, 360., 41.);
+            let r = source_row(i);
+            let y = r.1;
             c.fill(
                 20.,
                 y,
@@ -394,7 +388,7 @@ impl Panel {
                 c.icon("\u{e73e}", 336., y, 28., 41., 14., c.accent)
             }
         }
-        self.button(c, Rect(20., 335., 360., 38.), "返回音乐", false);
+        self.button(c, RETURN_TO_MUSIC, "返回音乐", false);
     }
 
     fn draw_volume(&mut self, c: &Canvas, s: &Snapshot) {
@@ -409,6 +403,11 @@ impl Panel {
         };
         c.center(&current, 298., 11., 88., 36., 17., c.accent, true);
         c.fill(20., 51., 360., 91., 18., c.card);
+        let hot = DEVICE.contains(self.pointer);
+        if hot {
+            let Rect(x, y, w, h) = DEVICE;
+            c.tint(x, y, w, h, 11., c.accent, 0.1);
+        }
         c.text(
             if s.output.is_empty() {
                 "暂无默认播放设备"
@@ -417,16 +416,18 @@ impl Panel {
             },
             38.,
             62.,
-            273.,
+            190.,
             32.,
             15.,
             c.fg,
             true,
         );
+        c.center("声音设置", 235., 62., 57., 32., 12., c.accent, false);
+        c.icon("\u{e76c}", 291., 62., 17., 32., 11., c.accent);
         self.icon(
             c,
             MUTE,
-            if s.muted { "\u{e74f}" } else { "\u{e767}" },
+            if s.muted { "\u{e74f}" } else { "\u{e995}" },
             18.,
             s.muted,
         );
@@ -503,71 +504,11 @@ impl Panel {
             self.icon(
                 c,
                 app_mute(i),
-                if app.muted { "\u{e74f}" } else { "\u{e767}" },
+                if app.muted { "\u{e74f}" } else { "\u{e995}" },
                 15.,
                 app.muted,
             );
         }
-    }
-
-    fn draw_spectrum(&mut self, c: &Canvas, s: &Snapshot) {
-        let levels = self.pause.unwrap_or(s.bands);
-        c.text("音频频谱", 22., 13., 170., 36., 19., c.fg, true);
-        c.center(
-            if self.pause.is_some() {
-                "已定格"
-            } else if levels == [0.; 16] {
-                "等待播放"
-            } else {
-                "实时"
-            },
-            292.,
-            13.,
-            88.,
-            36.,
-            13.,
-            c.sub,
-            false,
-        );
-        c.fill(20., 59., 360., 242., 18., c.card);
-        for i in 0..4 {
-            c.fill(39., 89. + i as f32 * 57., 322., 1., 0., c.line)
-        }
-        for (i, &level) in levels.iter().enumerate() {
-            let x = 42. + i as f32 * 20.2;
-            let h = (level * 173.).max(5.);
-            let color = mix(c.accent, c.fg, 0.34 * i as f32 / 15.);
-            c.fill(x, 260. - h, 13., h, 6.5, color);
-            if self.pause.is_none() {
-                self.peaks[i] = self.peaks[i].max(level)
-            }
-            if self.show_peaks && self.peaks[i] > 0. {
-                c.fill(x, 253. - self.peaks[i] * 173., 13., 3., 1.5, c.sub);
-            }
-        }
-        c.text("低频", 40., 264., 62., 30., 12., c.sub, false);
-        c.center("中频", 169., 264., 62., 30., 12., c.sub, false);
-        c.center("高频", 315., 264., 55., 30., 12., c.sub, false);
-        self.button(
-            c,
-            PEAK,
-            if self.show_peaks {
-                "清除峰值"
-            } else {
-                "记录峰值"
-            },
-            self.show_peaks,
-        );
-        self.button(
-            c,
-            HOLD,
-            if self.pause.is_some() {
-                "继续显示"
-            } else {
-                "定格频谱"
-            },
-            self.pause.is_some(),
-        );
     }
 
     fn scroll(&mut self, up: bool, length: usize, shown: usize) {
@@ -577,6 +518,33 @@ impl Panel {
             self.offset + 1
         };
         self.offset = next.min(length.saturating_sub(shown));
+    }
+
+    /// 只有跨过按钮边缘或拖动滑块时才需要新的音频快照。
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn needs_motion(&self, x: f32, y: f32) -> bool {
+        if self.drag.is_some() {
+            return true;
+        }
+        let crossed = |r: Rect| r.contains(self.pointer) != r.contains((x, y));
+        match self.kind {
+            Kind::Music if self.source_list => {
+                [BACK, MORE, RETURN_TO_MUSIC].into_iter().any(crossed)
+                    || (0..6).any(|i| crossed(source_row(i)))
+            }
+            Kind::Music => [SEEK, SOURCE, PLAY, PREV, NEXT, REWIND, FORWARD]
+                .into_iter()
+                .any(crossed),
+            Kind::Volume => {
+                [OUTPUT, DEVICE, MUTE, APP_UP, APP_DOWN]
+                    .into_iter()
+                    .any(crossed)
+                    || (0..4).any(|i| crossed(app_slider(i)) || crossed(app_mute(i)))
+            }
+        }
     }
 
     fn update_drag(&mut self, x: f32, commit: bool, a: &Audio, s: &Snapshot) {
@@ -612,6 +580,10 @@ impl Panel {
     ) -> bool {
         self.pointer = (x, y);
         let p = self.pointer;
+        if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
+            self.drag = None;
+            return false;
+        }
         if msg == WM_KEYDOWN {
             match VIRTUAL_KEY(w.0 as u16) {
                 VK_ESCAPE if self.source_list => {
@@ -637,14 +609,15 @@ impl Panel {
             return false;
         }
         if msg == WM_MOUSEWHEEL {
-            let up = (w.0 >> 16) as i16 > 0;
+            let delta = (w.0 >> 16) as i16;
+            let up = delta > 0;
             if self.source_list {
                 self.scroll(up, s.sources.len() + 1, 6)
             } else if self.kind == Kind::Volume {
                 if y >= 149. {
                     self.scroll(up, s.apps.len(), 4)
-                } else if let Some(level) = s.volume {
-                    a.set_volume(level + if up { 0.04 } else { -0.04 })
+                } else {
+                    a.wheel_volume(delta)
                 }
             }
             return false;
@@ -664,11 +637,11 @@ impl Panel {
             Kind::Music if self.source_list => {
                 if BACK.contains(p) || MORE.contains(p) {
                     self.scroll(BACK.contains(p), s.sources.len() + 1, 6)
-                } else if Rect(20., 335., 360., 38.).contains(p) {
+                } else if RETURN_TO_MUSIC.contains(p) {
                     self.source_list = false;
                     self.offset = 0
-                } else if Rect(20., 59., 360., 270.).contains(p) {
-                    let i = self.offset + ((y - 59.) / 45.) as usize;
+                } else if let Some(row) = (0..6).find(|&i| source_row(i).contains(p)) {
+                    let i = self.offset + row;
                     let id = if i == 0 {
                         Some(String::new())
                     } else {
@@ -703,7 +676,10 @@ impl Panel {
                 }
             }
             Kind::Volume => {
-                if MUTE.contains(p) {
+                if DEVICE.contains(p) {
+                    crate::os::open("ms-settings:sound");
+                    return true;
+                } else if MUTE.contains(p) {
                     a.set_mute(!s.muted)
                 } else if OUTPUT.contains(p) && s.volume.is_some() {
                     self.drag = Some(Drag::Master)
@@ -720,18 +696,6 @@ impl Panel {
                     }
                 }
             }
-            Kind::Spectrum => {
-                if HOLD.contains(p) {
-                    self.pause = if self.pause.is_some() {
-                        None
-                    } else {
-                        Some(s.bands)
-                    };
-                } else if PEAK.contains(p) {
-                    self.show_peaks = !self.show_peaks;
-                    self.peaks = self.pause.unwrap_or(s.bands);
-                }
-            }
         }
         self.update_drag(x, false, a, s);
         false
@@ -741,6 +705,21 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_only_redraws_for_hover_changes_or_dragging() {
+        let mut p = Panel::new("volume");
+        assert!(!p.needs_motion(10., 10.));
+        assert!(p.needs_motion(60., 75.));
+        p.pointer = (60., 75.);
+        assert!(!p.needs_motion(288., 75.));
+        assert!(p.needs_motion(330., 75.));
+        assert!(p.needs_motion(120., 115.));
+        p.pointer = (120., 115.);
+        assert!(!p.needs_motion(140., 115.));
+        p.drag = Some(Drag::Master);
+        assert!(p.needs_motion(140., 115.));
+    }
+
     #[test]
     fn sliders_and_scroll_clamp_to_visible_ranges() {
         assert_eq!(OUTPUT.fraction(-10.), 0.);

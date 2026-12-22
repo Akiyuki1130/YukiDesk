@@ -224,7 +224,7 @@ fn elevate(path: &Path, installer: bool) -> Result<(), String> {
         lpParameters: if installer {
             PCWSTR::null()
         } else {
-            w!("--tempslave")
+            w!("--temperature-session")
         },
         nShow: if installer {
             SW_SHOWNORMAL.0

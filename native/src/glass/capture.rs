@@ -71,9 +71,23 @@ impl Source {
             self.spec = Some(spec);
             self.pixels.clear();
             self.layers = None;
-            self.desktop = None;
+            if spec.mode == Mode::Screen
+                && let Some(d) = &mut self.desktop
+                && intersect(spec.area, d.bounds) == Some(spec.area)
+            {
+                d.first = true;
+            } else {
+                self.desktop = None;
+            }
             self.gdi = None;
             self.failed = None;
+        }
+        // 短时面板只读当前矩形，避免快速划过目录时反复创建整屏 DXGI 复制会话。
+        if spec.mode == Mode::Panel && self.gdi_capture(spec).is_ok() {
+            // 部分合成器对排除捕获的窗口返回黑色，退回壁纸，避免闪黑。
+            if self.pixels.iter().any(|p| p[0] | p[1] | p[2] != 0) {
+                return false;
+            }
         }
         if spec.mode == Mode::Screen {
             if self.desktop.is_none()

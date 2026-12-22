@@ -21,8 +21,78 @@ use windows::{
 
 const N: usize = 2048;
 const BANDS: usize = 16;
+const SILENCE: [f32; BANDS] = [0.; BANDS];
+const NO_DATA: Duration = Duration::from_millis(100);
+const IDLE_AFTER: Duration = Duration::from_secs(30);
+const IDLE_FRAME_MS: u32 = 67;
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+/// 采集、上次有效信号时间、顶栏渲染互相独立。即使驱动阻塞也能清除旧波形。
+pub(super) struct State {
+    bands: [f32; BANDS],
+    last_sound: Instant,
+    drawn: [f32; BANDS],
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            bands: SILENCE,
+            last_sound: Instant::now(),
+            drawn: SILENCE,
+        }
+    }
+}
+
+impl State {
+    fn publish(&mut self, bands: [f32; BANDS], now: Instant) {
+        self.bands = bands;
+        if bands != SILENCE {
+            self.last_sound = now;
+        }
+    }
+
+    pub(super) fn interval(&self, now: Instant) -> Option<u32> {
+        let elapsed = now.saturating_duration_since(self.last_sound);
+        if elapsed >= IDLE_AFTER {
+            Some(IDLE_FRAME_MS)
+        } else if self.drawn != SILENCE || (elapsed < NO_DATA && self.bands != SILENCE) {
+            Some(33)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn frame(&self, now: Instant) -> [f32; BANDS] {
+        let elapsed = now.saturating_duration_since(self.last_sound);
+        if elapsed < NO_DATA {
+            return self.bands;
+        }
+        if elapsed < IDLE_AFTER {
+            return SILENCE;
+        }
+
+        // 待机涟漪按单调时钟推进，无声时无需启动 FFT 或单独的动画线程。
+        let millis = (elapsed - IDLE_AFTER).as_millis();
+        let step = IDLE_FRAME_MS as u128;
+        let period = 170 * (BANDS + 6) as u128;
+        let head = (millis / step * step % period) as f32 / 170. - 1.5;
+        std::array::from_fn(|i| {
+            let d = ((head - i as f32) / 1.8).abs().min(1.);
+            0.78 * (1. - d * d * (3. - 2. * d))
+        })
+    }
+
+    pub(super) fn changed(&self, now: Instant) -> bool {
+        self.drawn != self.frame(now)
+    }
+
+    pub(super) fn draw(&mut self, now: Instant) -> [f32; BANDS] {
+        self.drawn = self.frame(now);
+        self.drawn
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Sample {
@@ -138,6 +208,7 @@ struct Loopback {
     client: IAudioClient,
     event: Option<Event>,
     format: Format,
+    quiet_poll_ms: u64,
 }
 
 impl Drop for Loopback {
@@ -168,6 +239,9 @@ impl Loopback {
             });
             CoTaskMemFree(Some(ptr.cast()));
             let format = init?;
+            let quiet_poll_ms = client.GetBufferSize().ok().map_or(18, |frames| {
+                (500 * u64::from(frames) / format.rate as u64).clamp(6, 70)
+            });
             if let Some(handle) = &event {
                 client.SetEventHandle(handle.0)?;
             }
@@ -178,6 +252,7 @@ impl Loopback {
                 client,
                 event,
                 format,
+                quiet_poll_ms,
             })
         }
     }
@@ -211,10 +286,10 @@ impl Loopback {
     }
 }
 
-pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<[f32; BANDS]>) {
+pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<State>) {
     while signal.strong_count() > 0 {
         let result = listen(&rx, &signal, &out);
-        *out.lock().unwrap() = [0.; BANDS];
+        out.lock().unwrap().publish(SILENCE, Instant::now());
         let backoff = if result.is_ok() { 150 } else { 3000 };
         if !matches!(
             rx.recv_timeout(Duration::from_millis(backoff)),
@@ -225,7 +300,7 @@ pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<[f32; BANDS]
     }
 }
 
-fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<[f32; BANDS]>) -> Result<()> {
+fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<State>) -> Result<()> {
     let devices = enumerator()?;
     let (device, id) = output(&devices)?;
     let client = Loopback::open(&device, true).or_else(|_| Loopback::open(&device, false))?;
@@ -233,7 +308,6 @@ fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<[f32; BANDS]>) ->
     let mut fft = Spectrum::new(client.format.rate);
     let mut probe = Instant::now();
     let mut last_packet = probe;
-    let mut last_publish = probe;
     while signal.strong_count() > 0 {
         if probe.elapsed() >= Duration::from_secs(2) {
             if output(&devices)?.1 != id {
@@ -241,15 +315,26 @@ fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<[f32; BANDS]>) ->
             }
             probe = Instant::now();
         }
-        let idle = fft.bands == [0.; BANDS];
+        let idle = fft.bands == SILENCE;
         let timed_out = if let Some(handle) = event {
             unsafe { WaitForSingleObject(handle.0, if idle { 160 } else { 24 }) == WAIT_TIMEOUT }
         } else {
-            if rx.recv_timeout(Duration::from_millis(18)) == Err(RecvTimeoutError::Disconnected) {
+            let interval = if idle {
+                client.quiet_poll_ms
+            } else {
+                client.quiet_poll_ms.min(18)
+            };
+            if rx.recv_timeout(Duration::from_millis(interval))
+                == Err(RecvTimeoutError::Disconnected)
+            {
                 break;
             }
             false
         };
+        if last_packet.elapsed() >= NO_DATA && fft.silent < N {
+            fft.reset();
+            out.lock().unwrap().publish(SILENCE, Instant::now());
+        }
         if client.drain(&mut fft)? {
             last_packet = Instant::now();
             if timed_out
@@ -261,18 +346,10 @@ fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<[f32; BANDS]>) ->
             }
             if fft.pending >= fft.hop {
                 fft.compute();
-                last_publish = Instant::now();
-                if !idle || fft.bands != [0.; BANDS] {
-                    *out.lock().unwrap() = fft.bands;
+                if !idle || fft.bands != SILENCE {
+                    out.lock().unwrap().publish(fft.bands, Instant::now());
                 }
             }
-        } else if !idle
-            && last_packet.elapsed() > Duration::from_millis(90)
-            && last_publish.elapsed() > Duration::from_millis(20)
-        {
-            fft.decay();
-            *out.lock().unwrap() = fft.bands;
-            last_publish = Instant::now();
         }
     }
     Ok(())
@@ -338,27 +415,30 @@ impl Spectrum {
         self.samples[self.index] = value;
         self.index = (self.index + 1) & (N - 1);
         self.pending += 1;
-        self.silent = if value.abs() < 1e-8 {
+        self.silent = if value.abs() < 1e-5 {
             (self.silent + 1).min(N)
         } else {
             0
         };
     }
 
-    fn decay(&mut self) {
-        self.peak *= 0.985;
-        for v in &mut self.bands {
-            *v *= 0.65;
-            if *v < 0.001 {
-                *v = 0.
-            }
-        }
+    fn reset(&mut self) {
+        self.bands = SILENCE;
+        self.samples.fill(0.);
+        self.index = 0;
+        self.pending = 0;
+        self.silent = N;
+        self.peak = 0.;
+        self.count = 0;
+        self.accum = 0.;
     }
 
     fn compute(&mut self) {
         self.pending = 0;
-        if self.silent >= N {
-            self.decay();
+        if self.silent >= self.hop.min(N) {
+            if self.silent < N || self.bands != SILENCE {
+                self.reset();
+            }
             return;
         }
         for i in 0..N {
@@ -408,7 +488,65 @@ impl Spectrum {
 mod tests {
     use super::*;
     #[test]
-    fn tones_peak_in_their_frequency_band_and_decay_to_silence() {
+    fn opening_a_panel_does_not_consume_the_final_zero_frame() {
+        use crate::audio::{Audio, Worker};
+        use std::sync::{Arc, Mutex, mpsc};
+        let (tx, _rx) = mpsc::channel();
+        let mut audio = Audio::start();
+        audio.spectrum = Some(Worker {
+            tx: Arc::new(tx),
+            state: Arc::new(Mutex::new(State {
+                drawn: [0.6; BANDS],
+                ..Default::default()
+            })),
+        });
+        assert_eq!(audio.snapshot().bands, SILENCE);
+        assert!(audio.spectrum_frame());
+        assert_eq!(audio.bar_snapshot().bands, SILENCE);
+        assert!(!audio.spectrum_frame());
+    }
+
+    #[test]
+    fn missing_packets_emit_one_final_zero_frame_before_sleep() {
+        let mut state = State::default();
+        let start = state.last_sound;
+        state.publish([0.8; BANDS], start);
+        assert_eq!(state.interval(start), Some(33));
+        assert_eq!(state.draw(start), [0.8; BANDS]);
+        let stale = start + NO_DATA;
+        assert!(state.changed(stale));
+        assert_eq!(state.interval(stale), Some(33));
+        assert_eq!(state.draw(stale), SILENCE);
+        assert!(!state.changed(stale));
+        assert_eq!(state.interval(stale), None);
+    }
+
+    #[test]
+    fn silent_packets_do_not_delay_idle_wave_and_sound_interrupts_it() {
+        let mut state = State::default();
+        let start = state.last_sound;
+        state.publish([0.8; BANDS], start);
+        state.draw(start);
+        let stop = start + Duration::from_millis(23);
+        state.publish(SILENCE, stop);
+        assert!(state.changed(stop));
+        assert_eq!(state.draw(stop), SILENCE);
+        let idle = start + Duration::from_secs(30);
+        state.publish(SILENCE, idle - Duration::from_millis(1));
+        assert_eq!(state.interval(idle - Duration::from_millis(1)), None);
+        assert_eq!(state.interval(idle), Some(67));
+        let first = state.draw(idle);
+        assert_ne!(first, SILENCE);
+        let later = idle + Duration::from_millis(370);
+        assert_ne!(state.draw(later), first);
+        state.publish([0.2; BANDS], later);
+        assert_eq!(state.interval(later), Some(33));
+        assert_eq!(state.draw(later), [0.2; BANDS]);
+        assert_eq!(state.frame(later + Duration::from_secs(29)), SILENCE);
+    }
+
+    #[test]
+    fn tones_peak_in_their_frequency_band_and_reset_on_a_silent_hop() {
         // 仅在内存生成测试样本，绝不向音频端点输出。
         for rate in [44100, 48000, 96000, 192000] {
             for hz in [440., 1000., 6000.] {
@@ -425,13 +563,13 @@ mod tests {
                     .unwrap();
                 assert!(fft.bands[band] > 0.96);
                 assert!(fft.bands.iter().all(|x| (0.0..=1.0).contains(x)));
-                for _ in 0..N * fft.step {
+                for _ in 0..fft.hop * fft.step {
                     fft.push(0.)
                 }
-                for _ in 0..20 {
-                    fft.compute()
-                }
-                assert_eq!(fft.bands, [0.; BANDS]);
+                fft.compute();
+                assert_eq!(fft.bands, SILENCE);
+                assert_eq!(fft.samples, [0.; N]);
+                assert_eq!(fft.peak, 0.);
             }
         }
     }

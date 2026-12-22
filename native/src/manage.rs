@@ -2,7 +2,8 @@
 use crate::{
     config::{self, Pref},
     files,
-    os::{confirm, menu, notice, open, select, supported},
+    os::{confirm, notice, open, select, supported},
+    settings::Picker,
 };
 use serde_json::{Value, json};
 use std::{
@@ -102,7 +103,7 @@ pub fn rows(page: usize, s: &Value, folders: &[String]) -> Vec<Row> {
         4 => {
             row("添加常用项", "选择文件、快捷方式或文件夹。", "favorite");
             row("添加网址", "支持以 https:// 或 http:// 开头的网址。", "url");
-            for (i, link) in s.items("DesktopLinks").iter().enumerate() {
+            for link in s.items("DesktopLinks") {
                 row(
                     &format!(
                         "{}{}",
@@ -110,7 +111,7 @@ pub fn rows(page: usize, s: &Value, folders: &[String]) -> Vec<Row> {
                         link.str("Title")
                     ),
                     link.str("Target"),
-                    &format!("link:{i}"),
+                    &format!("link:{}", link.str("Target")),
                 );
             }
             row(
@@ -148,18 +149,18 @@ pub fn rows(page: usize, s: &Value, folders: &[String]) -> Vec<Row> {
                 "从 YukiDesk 布局备份恢复设置并合并预设。",
                 "import",
             );
-            for (i, p) in s.items("DesktopPresets").iter().enumerate() {
+            for p in s.items("DesktopPresets") {
                 row(
                     &format!("预设 · {}", p.str("Name")),
                     "应用、重命名、复制、更新或删除。",
-                    &format!("preset:{i}"),
+                    &format!("preset:{}", p.str("Name")),
                 );
             }
-            for (i, r) in s.items("AppScenes").iter().enumerate() {
+            for r in s.items("AppScenes") {
                 row(
                     r.str("Program"),
                     &format!("临时切换至「{}」", r.str("Preset")),
-                    &format!("scene:{i}"),
+                    &format!("scene:{}", r.str("Program")),
                 );
             }
         }
@@ -168,13 +169,209 @@ pub fn rows(page: usize, s: &Value, folders: &[String]) -> Vec<Row> {
     rows
 }
 
-fn choose(hwnd: HWND, options: &[String], clear: &str) -> Option<String> {
-    let mut menu_items: Vec<_> = options.iter().map(String::as_str).collect();
-    if !clear.is_empty() {
-        menu_items.push(clear)
+fn action_key(id: &str) -> Option<(&str, &str)> {
+    let raw = id.strip_prefix("manage:")?;
+    Some(raw.split_once(':').unwrap_or((raw, "")))
+}
+
+// 选择页打开后列表可能刷新。按原目标定位，避免操作到原下标的新条目。
+fn find(s: &Value, list: &str, field: &str, key: &str) -> Option<usize> {
+    s.items(list).iter().position(|v| v.str(field) == key)
+}
+
+fn order_options(p: &mut Picker, i: usize, count: usize) {
+    p.add("up", "上移", "移到上一项之前", false);
+    if i == 0 {
+        p.disable();
     }
-    let i = menu(hwnd, &menu_items).checked_sub(1)?;
-    Some(options.get(i).cloned().unwrap_or_default())
+    p.add("down", "下移", "移到下一项之后", false);
+    if i + 1 >= count {
+        p.disable();
+    }
+}
+
+pub fn picker(id: &str, s: &Value, folders: &[String]) -> Option<Picker> {
+    let (action, key) = action_key(id)?;
+    let mut p;
+    match action {
+        "root" => {
+            p = Picker::new(id, "小文件夹存储目录");
+            p.add("open", "在资源管理器中打开", s.str("StorageRoot"), false);
+            p.add(
+                "change",
+                "更改存储目录",
+                "显示新目录中的子文件夹，原有文件保留在原处",
+                false,
+            );
+        }
+        "folder" | "linked" => {
+            p = Picker::new(id, leaf(key));
+            p.add("open", "打开文件夹", key, false);
+            if action == "folder" {
+                let local = folders.iter().filter(|path| managed(s, path));
+                let i = local.clone().position(|path| same(path, key))?;
+                order_options(&mut p, i, local.count());
+                p.add(
+                    "rename",
+                    "重命名",
+                    "同时更新直达快捷键和常用项的路径",
+                    false,
+                );
+            } else {
+                p.add(
+                    "relink",
+                    "重新绑定",
+                    "选择新的直连目录，原有文件保留在原处",
+                    false,
+                );
+            }
+            p.add(
+                "inbox",
+                "设为收件箱",
+                "优先显示最近放入的文件",
+                same(key, s.str("InboxFolder")),
+            );
+            if action == "folder" {
+                p.add(
+                    "delete",
+                    "删除文件夹",
+                    "将同时删除其中的文件，操作前会再次确认",
+                    false,
+                );
+            } else {
+                p.add(
+                    "unlink",
+                    "移除入口",
+                    "移除直连和关联的快捷键，保留原始文件",
+                    false,
+                );
+            }
+            p.danger();
+        }
+        "inbox" | "key" => {
+            let current = if action == "inbox" {
+                p = Picker::new(id, "临时收件箱");
+                s.str("InboxFolder")
+            } else {
+                let i = key.parse::<usize>().ok()?;
+                let path = s.items("FolderShortcuts").get(i)?;
+                p = Picker::new(id, &format!("小文件夹直达 · Ctrl + Alt + {}", i + 1));
+                path.as_str().unwrap_or_default()
+            };
+            for path in folders {
+                p.add(
+                    path.as_str(),
+                    leaf(path),
+                    path.as_str(),
+                    same(path, current),
+                );
+            }
+            if action == "inbox" {
+                p.add(
+                    "browse",
+                    "选择其他文件夹",
+                    "将新目录添加到直连文件夹",
+                    false,
+                );
+                p.add(
+                    "",
+                    "不使用收件箱",
+                    "保留文件夹及其中的文件",
+                    current.is_empty(),
+                );
+            } else {
+                p.add("", "不分配", "解除这组快捷键的绑定", current.is_empty());
+            }
+        }
+        "favorite" => {
+            p = Picker::new(id, "添加常用项");
+            p.add(
+                "file",
+                "文件或快捷方式",
+                "从本机选择文件、程序或快捷方式",
+                false,
+            );
+            p.add("folder", "文件夹", "在常用项中添加目录入口", false);
+        }
+        "link" => {
+            let i = find(s, "DesktopLinks", "Target", key)?;
+            let item = &s.items("DesktopLinks")[i];
+            p = Picker::new(id, item.str("Title"));
+            p.add("open", "打开", key, false);
+            if !supported(key) {
+                p.disable();
+            }
+            if item.yes("OnBar") {
+                p.add("unpin", "取消固定到顶栏", "保留在常用项列表中", false);
+            } else {
+                p.add("pin", "固定到顶栏", "在顶栏单独显示此入口", false);
+            }
+            p.add("rename", "重命名", "仅更改显示名称", false);
+            order_options(&mut p, i, s.items("DesktopLinks").len());
+            p.add("remove", "移除常用项", "移除入口，保留原始文件", false);
+            p.danger();
+        }
+        "preset" => {
+            find(s, "DesktopPresets", "Name", key)?;
+            p = Picker::new(id, &format!("预设 · {key}"));
+            p.add("apply", "应用预设", "切换到保存的布局和外观", false);
+            p.add("rename", "重命名", "同时更新应用关联", false);
+            p.add("duplicate", "复制预设", "创建可单独调整的副本", false);
+            p.add(
+                "overwrite",
+                "用当前布局覆盖",
+                "将当前布局和外观写入此预设",
+                false,
+            );
+            p.danger();
+            p.add("delete", "删除预设", "同时移除与此预设的应用关联", false);
+            p.danger();
+        }
+        "bind" | "scene" => {
+            let current = if action == "scene" {
+                let i = find(s, "AppScenes", "Program", key)?;
+                p = Picker::new(id, key);
+                s.items("AppScenes")[i].str("Preset")
+            } else {
+                p = Picker::new(id, "按应用切换预设");
+                ""
+            };
+            for preset in s.items("DesktopPresets") {
+                let name = preset.str("Name");
+                if !name.is_empty() {
+                    let detail = if action == "scene" {
+                        "应用位于前台时启用"
+                    } else {
+                        "选择使用此预设的应用程序"
+                    };
+                    p.add(name, name, detail, current == name);
+                }
+            }
+            if action == "scene" {
+                p.add("", "移除关联", "保留预设，停止自动切换", false);
+                p.danger();
+            } else if p.items.is_empty() {
+                return None;
+            }
+        }
+        "export" => {
+            p = Picker::new(id, "导出布局和外观");
+            p.add(
+                "layout",
+                "仅布局、预设及外观",
+                "不包含小文件夹路径和常用项",
+                false,
+            );
+            p.add(
+                "full",
+                "同时包含目录路径和常用项",
+                "包括文件夹偏好和快捷键，不复制文件内容",
+                false,
+            );
+        }
+        _ => return None,
+    }
+    Some(p)
 }
 fn selected_path(hwnd: HWND, folder: bool) -> Option<String> {
     select(hwnd, folder, false)?
@@ -195,7 +392,7 @@ fn connect(s: &mut Value, path: &str) {
         links.push(path.into());
     }
 }
-fn inbox(s: &mut Value, path: &str) {
+pub(super) fn inbox(s: &mut Value, path: &str) {
     s["InboxFolder"] = path.into();
     if !path.is_empty() {
         if !s["FolderViews"][path].is_object() {
@@ -278,7 +475,14 @@ fn send_to(target: &str) -> windows::core::Result<bool> {
     Ok(true)
 }
 
-fn folder(hwnd: HWND, path: &str, s: &mut Value, folders: &[String], text: Option<&str>) -> Prompt {
+fn folder(
+    hwnd: HWND,
+    path: &str,
+    s: &mut Value,
+    folders: &[String],
+    text: Option<&str>,
+    choice: Option<&str>,
+) -> Prompt {
     let mut order: Vec<_> = folders
         .iter()
         .filter(|p| managed(s, p))
@@ -309,16 +513,13 @@ fn folder(hwnd: HWND, path: &str, s: &mut Value, folders: &[String], text: Optio
         remap(s, path, dest.to_str());
         order[i] = next.to_owned();
     } else {
-        match menu(
-            hwnd,
-            &["打开", "上移", "下移", "重命名", "设为收件箱", "删除文件夹"],
-        ) {
-            1 => open(path),
-            2 if i > 0 => order.swap(i, i - 1),
-            3 if i + 1 < order.len() => order.swap(i, i + 1),
-            4 => return Some(("重命名小文件夹".into(), name.into())),
-            5 => inbox(s, path),
-            6 if confirm(hwnd, &format!("要删除「{name}」及其中的文件吗？\n{path}")) => {
+        match choice? {
+            "open" => open(path),
+            "up" if i > 0 => order.swap(i, i - 1),
+            "down" if i + 1 < order.len() => order.swap(i, i + 1),
+            "rename" => return Some(("重命名小文件夹".into(), name.into())),
+            "inbox" => inbox(s, path),
+            "delete" if confirm(hwnd, &format!("要删除「{name}」及其中的文件吗？\n{path}")) => {
                 if let Err(e) = files::configured_folder(hwnd, path, None) {
                     notice(hwnd, &e.message());
                 } else if !Path::new(path).exists() {
@@ -346,7 +547,7 @@ fn save(s: &mut Value, name: &str, profile: Value) {
     }
 }
 
-fn preset(hwnd: HWND, i: usize, s: &mut Value, text: Option<&str>) -> Prompt {
+fn preset(hwnd: HWND, i: usize, s: &mut Value, text: Option<&str>, choice: Option<&str>) -> Prompt {
     let item = s.items("DesktopPresets").get(i)?;
     let name = item.str("Name").to_owned();
     let values = item["Values"].clone();
@@ -369,13 +570,10 @@ fn preset(hwnd: HWND, i: usize, s: &mut Value, text: Option<&str>) -> Prompt {
         }
         return None;
     }
-    match menu(
-        hwnd,
-        &["应用", "重命名", "复制预设", "用当前布局覆盖", "删除预设"],
-    ) {
-        1 => config::apply(s, &values),
-        2 => return Some(("重命名预设".into(), name)),
-        3 => {
+    match choice? {
+        "apply" => config::apply(s, &values),
+        "rename" => return Some(("重命名预设".into(), name)),
+        "duplicate" => {
             let mut next = format!("{name} 副本");
             let mut n = 2;
             while preset_exists(s, &next) {
@@ -384,11 +582,12 @@ fn preset(hwnd: HWND, i: usize, s: &mut Value, text: Option<&str>) -> Prompt {
             }
             save(s, &next, values);
         }
-        4 if item.is_object() && confirm(hwnd, &format!("用当前布局覆盖「{name}」吗？")) =>
+        "overwrite"
+            if item.is_object() && confirm(hwnd, &format!("用当前布局覆盖「{name}」吗？")) =>
         {
             s["DesktopPresets"][i]["Values"] = config::profile(s);
         }
-        5 if confirm(hwnd, &format!("删除预设「{name}」及其应用关联吗？")) => {
+        "delete" if confirm(hwnd, &format!("删除预设「{name}」及其应用关联吗？")) => {
             s["DesktopPresets"].as_array_mut()?.remove(i);
             s["AppScenes"]
                 .as_array_mut()?
@@ -431,18 +630,23 @@ fn import(hwnd: HWND, s: &mut Value) -> Option<()> {
     Some(())
 }
 
-pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option<&str>) -> Prompt {
-    let raw = id.strip_prefix("manage:")?;
-    let (action, key) = raw.split_once(':').unwrap_or((raw, ""));
-    let index = || key.parse::<usize>().ok();
+pub fn run(
+    hwnd: HWND,
+    id: &str,
+    s: &mut Value,
+    folders: &[String],
+    text: Option<&str>,
+    choice: Option<&str>,
+) -> Prompt {
+    let (action, key) = action_key(id)?;
     let text = text.map(str::trim);
     if text == Some("") {
         return None;
     }
     match action {
-        "root" => match menu(hwnd, &["在资源管理器中打开", "更改存储目录…"]) {
-            1 => open(s.str("StorageRoot")),
-            2 => {
+        "root" => match choice? {
+            "open" => open(s.str("StorageRoot")),
+            "change" => {
                 let dir = selected_path(hwnd, true)?;
                 if fs::read_dir(&dir).is_err() {
                     notice(hwnd, "目录暂时无法读取。");
@@ -473,7 +677,7 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
                 s["ShowFolders"] = true.into();
             }
         }
-        "folder" => return folder(hwnd, key, s, folders, text),
+        "folder" => return folder(hwnd, key, s, folders, text, choice),
         "connect" => {
             let path = selected_path(hwnd, true)?;
             if folders.iter().any(|current| same(current, &path)) {
@@ -483,31 +687,31 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             connect(s, &path);
             s["ShowFolders"] = true.into();
         }
-        "linked" if connected(s, key) => {
-            match menu(hwnd, &["打开", "重新绑定…", "设为收件箱", "移除入口"]) {
-                1 => open(key),
-                2 => {
-                    let path = selected_path(hwnd, true)?;
-                    if folders.iter().any(|p| same(p, &path)) {
-                        notice(hwnd, "顶栏已包含该文件夹。");
-                        return None;
-                    }
-                    remap(s, key, Some(&path));
+        "linked" if connected(s, key) => match choice? {
+            "open" => open(key),
+            "relink" => {
+                let path = selected_path(hwnd, true)?;
+                if folders.iter().any(|p| same(p, &path)) {
+                    notice(hwnd, "顶栏已包含该文件夹。");
+                    return None;
                 }
-                3 => inbox(s, key),
-                4 => remap(s, key, None),
-                _ => {}
+                remap(s, key, Some(&path));
             }
-        }
+            "inbox" => inbox(s, key),
+            "unlink" => remap(s, key, None),
+            _ => {}
+        },
         "inbox" => {
-            let mut choices = folders.to_vec();
-            choices.push("选择其他文件夹…".into());
-            let mut path = choose(hwnd, &choices, "清除收件箱")?;
-            if path == "选择其他文件夹…" {
-                path = selected_path(hwnd, true)?;
-                connect(s, &path);
+            let target = choice?;
+            if target == "browse" {
+                let path = selected_path(hwnd, true)?;
+                if !folders.iter().any(|v| same(v, &path)) {
+                    connect(s, &path);
+                }
+                inbox(s, &path);
+            } else if target.is_empty() || folders.iter().any(|path| path == target) {
+                inbox(s, target);
             }
-            inbox(s, &path);
         }
         "sendto" => {
             let path = s.str("InboxFolder");
@@ -522,11 +726,11 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             }
         }
         "key" => {
-            let i = index()?;
-            if i >= 3 {
+            let i = key.parse::<usize>().ok()?;
+            let path = choice?;
+            if i >= 3 || (!path.is_empty() && !folders.iter().any(|v| v == path)) {
                 return None;
             }
-            let path = choose(hwnd, folders, "不分配")?;
             if !path.is_empty()
                 && s.yes("RevealWithHotkey")
                 && s.num("RevealHotkeyModifiers") == 3
@@ -564,9 +768,9 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             } else {
                 selected_path(
                     hwnd,
-                    match menu(hwnd, &["添加文件或快捷方式…", "添加文件夹…"]) {
-                        1 => false,
-                        2 => true,
+                    match choice? {
+                        "file" => false,
+                        "folder" => true,
                         _ => return None,
                     },
                 )?
@@ -592,7 +796,7 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             s["ShowFavorites"] = true.into();
         }
         "link" => {
-            let i = index()?;
+            let i = find(s, "DesktopLinks", "Target", key)?;
             let item = s.items("DesktopLinks").get(i)?;
             if !item.is_object() {
                 return None;
@@ -601,30 +805,16 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
                 s["DesktopLinks"][i]["Title"] = name.into();
                 return None;
             }
-            let pin = item.yes("OnBar");
-            match menu(
-                hwnd,
-                &[
-                    "打开",
-                    if pin {
-                        "取消固定到顶栏"
-                    } else {
-                        "固定到顶栏"
-                    },
-                    "重命名",
-                    "上移",
-                    "下移",
-                    "移除常用项",
-                ],
-            ) {
-                1 if supported(item.str("Target")) => open(item.str("Target")),
-                2 => s["DesktopLinks"][i]["OnBar"] = (!pin).into(),
-                3 => return Some(("常用项名称".into(), item.str("Title").into())),
-                4 if i > 0 => s["DesktopLinks"].as_array_mut()?.swap(i, i - 1),
-                5 if i + 1 < s.items("DesktopLinks").len() => {
+            match choice? {
+                "open" if supported(item.str("Target")) => open(item.str("Target")),
+                "pin" => s["DesktopLinks"][i]["OnBar"] = true.into(),
+                "unpin" => s["DesktopLinks"][i]["OnBar"] = false.into(),
+                "rename" => return Some(("常用项名称".into(), item.str("Title").into())),
+                "up" if i > 0 => s["DesktopLinks"].as_array_mut()?.swap(i, i - 1),
+                "down" if i + 1 < s.items("DesktopLinks").len() => {
                     s["DesktopLinks"].as_array_mut()?.swap(i, i + 1)
                 }
-                6 => {
+                "remove" => {
                     s["DesktopLinks"].as_array_mut()?.remove(i);
                 }
                 _ => {}
@@ -643,7 +833,15 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             }
             save(s, name, config::profile(s));
         }
-        "preset" => return preset(hwnd, index()?, s, text),
+        "preset" => {
+            return preset(
+                hwnd,
+                find(s, "DesktopPresets", "Name", key)?,
+                s,
+                text,
+                choice,
+            );
+        }
         "examples" => {
             for name in ["日常", "游戏", "录制"] {
                 let mut values = config::profile(s);
@@ -664,14 +862,17 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             }
         }
         "bind" | "scene" => {
-            let choices = s
-                .items("DesktopPresets")
-                .iter()
-                .map(|p| p.str("Name").to_string())
-                .collect::<Vec<_>>();
-            if choices.is_empty() {
+            if action == "bind" && choice.is_none() {
                 notice(hwnd, "请先保存一个预设，或添加示例预设。");
                 return None;
+            }
+            let choice = choice?;
+            if choice.is_empty() {
+                if action != "scene" {
+                    return None;
+                }
+            } else {
+                find(s, "DesktopPresets", "Name", choice)?;
             }
             let program = if action == "bind" {
                 let exe = select(hwnd, false, false)?;
@@ -682,20 +883,9 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
                 }
                 name.to_owned()
             } else {
-                s.items("AppScenes")
-                    .get(index()?)?
-                    .str("Program")
-                    .to_owned()
+                find(s, "AppScenes", "Program", key)?;
+                key.to_owned()
             };
-            let choice = choose(
-                hwnd,
-                &choices,
-                if action == "scene" {
-                    "移除关联"
-                } else {
-                    ""
-                },
-            )?;
             let rules = s["AppScenes"].as_array_mut()?;
             rules.retain(|rule| !rule.str("Program").eq_ignore_ascii_case(&program));
             if !choice.is_empty() {
@@ -703,10 +893,9 @@ pub fn run(hwnd: HWND, id: &str, s: &mut Value, folders: &[String], text: Option
             }
         }
         "export" => {
-            let include = match menu(hwnd, &["仅布局、预设及外观", "同时包含目录路径和常用项"])
-            {
-                1 => false,
-                2 => true,
+            let include = match choice? {
+                "layout" => false,
+                "full" => true,
                 _ => return None,
             };
             let file = select(hwnd, false, true)?;
@@ -727,6 +916,46 @@ mod tests {
     use super::*;
     fn profile() -> Value {
         config::defaults(Path::new(r"C:\example"))
+    }
+    #[test]
+    fn folder_picker_preserves_paths_when_the_list_refreshes() {
+        let mut s = profile();
+        let mut folders = vec![r"C:\example\资料".to_owned(), r"D:\直连\资料".to_owned()];
+        let id = "manage:key:0";
+        let page = picker(id, &s, &folders).unwrap();
+        let selected = &page.items[1].value;
+        folders.swap(0, 1);
+        run(HWND::default(), id, &mut s, &folders, None, Some(selected));
+        assert_eq!(s["FolderShortcuts"][0], r"D:\直连\资料");
+        folders.remove(0);
+        run(
+            HWND::default(),
+            "manage:inbox",
+            &mut s,
+            &folders,
+            None,
+            Some(selected),
+        );
+        assert!(s.str("InboxFolder").is_empty());
+        run(HWND::default(), id, &mut s, &folders, None, Some(""));
+        assert!(s["FolderShortcuts"][0].is_null());
+    }
+    #[test]
+    fn favorite_picker_tracks_the_original_target_including_colons() {
+        let mut s = profile();
+        s["DesktopLinks"] = json!([
+            {"Title":"示例","Target":"https://example.org:8443/"},
+            {"Title":"目录","Target":r"D:\example"}
+        ]);
+        let id = "manage:link:https://example.org:8443/";
+        assert!(picker(id, &s, &[]).is_some());
+        run(HWND::default(), id, &mut s, &[], None, Some("down"));
+        run(HWND::default(), id, &mut s, &[], None, Some("pin"));
+        assert!(!s["DesktopLinks"][0].yes("OnBar"));
+        assert!(s["DesktopLinks"][1].yes("OnBar"));
+        run(HWND::default(), id, &mut s, &[], None, Some("remove"));
+        assert!(picker(id, &s, &[]).is_none());
+        assert_eq!(s["DesktopLinks"][0]["Title"], "目录");
     }
     #[test]
     fn relink_keeps_children_and_clears_shortcuts_on_unlink() {
@@ -751,19 +980,29 @@ mod tests {
     fn examples_are_idempotent_and_rename_updates_rules() {
         let mut s = profile();
         for _ in 0..2 {
-            run(HWND::default(), "manage:examples", &mut s, &[], None);
+            run(HWND::default(), "manage:examples", &mut s, &[], None, None);
         }
         assert_eq!(s.items("DesktopPresets").len(), 3);
         s["AppScenes"] = json!([{"Program":"game.exe","Preset":"游戏"}]);
         run(
             HWND::default(),
-            "manage:preset:1",
+            "manage:preset:游戏",
             &mut s,
             &[],
             Some("专注"),
+            None,
         );
         assert_eq!(s["AppScenes"][0]["Preset"], "专注");
         assert!(!s["DesktopPresets"][1]["Values"].yes("ShowMusic"));
+        let id = "manage:scene:game.exe";
+        let page = picker(id, &s, &[]).unwrap();
+        assert_eq!(page.items[1].value, "专注");
+        run(HWND::default(), id, &mut s, &[], None, Some("游戏"));
+        assert_eq!(s["AppScenes"][0]["Preset"], "专注");
+        run(HWND::default(), id, &mut s, &[], None, Some("录制"));
+        assert_eq!(s["AppScenes"][0]["Preset"], "录制");
+        run(HWND::default(), id, &mut s, &[], None, Some(""));
+        assert!(s.items("AppScenes").is_empty());
     }
     #[test]
     fn cannot_escape_storage_root() {

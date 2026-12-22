@@ -36,6 +36,7 @@ pub(super) enum Command {
     Mixer(bool),
     Write {
         epoch: u64,
+        revision: u64,
         pid: Option<u32>,
         edit: Edit,
     },
@@ -44,6 +45,7 @@ pub(super) enum Command {
 #[derive(Default)]
 pub(super) struct State {
     pub epoch: u64,
+    pub revision: u64,
     pub volume: Option<f32>,
     pub muted: bool,
     pub output: String,
@@ -64,10 +66,25 @@ impl State {
             (volume, &mut self.muted)
         };
         match edit {
-            Edit::Level(v) => *level = v,
-            Edit::Mute(v) => *mute = v,
+            Edit::Level(v) if *level != v => *level = v,
+            Edit::Mute(v) if *mute != v => *mute = v,
+            _ => return false,
         }
+        self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    // COM 回读期间滑块可能已再次移动，旧回调不能把新位置拉回去。
+    fn update_master(&mut self, revision: u64, (level, muted): (f32, bool)) {
+        if self.revision == revision {
+            self.volume = Some(level);
+            self.muted = muted;
+        }
+    }
+    fn refresh(&mut self, next: Self) {
+        if self.epoch != next.epoch || self.revision == next.revision {
+            *self = next;
+        }
     }
 }
 
@@ -244,7 +261,7 @@ impl Endpoint {
         }
     }
 
-    fn snapshot(&mut self, epoch: u64, mixer: bool) -> Result<State> {
+    fn snapshot(&mut self, epoch: u64, revision: u64, mixer: bool) -> Result<State> {
         let (volume, muted) = self.read()?;
         self.groups = if mixer {
             groups(&self.device).unwrap_or_default()
@@ -256,6 +273,7 @@ impl Endpoint {
         let apps = rows.into_iter().map(|g| g.row.clone()).collect();
         Ok(State {
             epoch,
+            revision,
             volume: Some(volume),
             muted,
             apps,
@@ -311,6 +329,7 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
     let mut endpoint: Option<Endpoint> = None;
     let mut pending = BTreeMap::<Option<u32>, Pending>::new();
     let mut epoch = 0;
+    let mut revision = 0;
     let mut mixer = false;
     let mut refresh = Instant::now();
     let mut flush = refresh;
@@ -331,23 +350,23 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
                 Ok(Command::Device) => refresh = Instant::now(),
                 Ok(Command::Write {
                     epoch: expected,
+                    revision: latest,
                     pid,
                     edit,
                 }) => {
                     if expected == epoch && endpoint.is_some() {
+                        revision = latest;
                         // 合并高频拖动；同时保留静音和音量两个不同的修改。
                         if pending.is_empty() {
-                            flush = Instant::now() + Duration::from_millis(40)
+                            flush = Instant::now() + Duration::from_millis(32)
                         }
                         pending.entry(pid).or_default().push(edit);
                     }
                 }
                 Ok(Command::Volume) => {
                     if pending.is_empty() {
-                        if let Some((v, m)) = endpoint.as_ref().and_then(|e| e.read().ok()) {
-                            let mut state = out.lock().unwrap();
-                            state.volume = Some(v);
-                            state.muted = m;
+                        if let Some(values) = endpoint.as_ref().and_then(|e| e.read().ok()) {
+                            out.lock().unwrap().update_master(revision, values);
                         } else {
                             refresh = Instant::now()
                         }
@@ -375,11 +394,27 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
             if let Some(bound) = &endpoint
                 && bound.id.eq_ignore_ascii_case(&id)
             {
+                let master = pending.contains_key(&None);
+                let apps = pending.keys().any(Option::is_some);
                 for (pid, change) in std::mem::take(&mut pending) {
                     bound.write(pid, change)
                 }
+                // 拖动时只回读主音量。等用户停下后再枚举进程、会话与设备属性。
+                if !stop && now < refresh && (master || apps) {
+                    if apps {
+                        refresh = Instant::now() + Duration::from_millis(240);
+                    }
+                    if !master {
+                        continue;
+                    }
+                    if let Ok(values) = bound.read() {
+                        out.lock().unwrap().update_master(revision, values);
+                        continue;
+                    }
+                }
             } else {
                 epoch += 1;
+                revision = 0;
                 endpoint = Endpoint::open(device, id, &watch).ok();
             }
         } else {
@@ -391,11 +426,11 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
         }
         let state = endpoint
             .as_mut()
-            .and_then(|e| e.snapshot(epoch, mixer).ok());
+            .and_then(|e| e.snapshot(epoch, revision, mixer).ok());
         if state.is_none() {
             endpoint = None
         }
-        *out.lock().unwrap() = state.unwrap_or_default();
+        out.lock().unwrap().refresh(state.unwrap_or_default());
         let watching = registered && endpoint.as_ref().is_some_and(|e| e.watch.is_some());
         refresh = Instant::now()
             + Duration::from_millis(if mixer {
@@ -422,6 +457,34 @@ mod tests {
         p.push(Edit::Mute(true));
         p.push(Edit::Level(0.7));
         assert_eq!((p.level, p.mute), (Some(0.7), Some(true)));
+    }
+
+    #[test]
+    fn late_reads_do_not_undo_slider_or_mute_previews() {
+        let mut state = State {
+            epoch: 1,
+            volume: Some(0.5),
+            ..Default::default()
+        };
+        assert!(state.preview(None, Edit::Level(0.3)));
+        assert!(!state.preview(None, Edit::Level(0.3)));
+        assert!(state.preview(None, Edit::Mute(true)));
+        state.update_master(1, (0.1, false));
+        state.refresh(State {
+            epoch: 1,
+            revision: 1,
+            volume: Some(0.1),
+            ..Default::default()
+        });
+        assert_eq!((state.volume, state.muted), (Some(0.3), true));
+        state.update_master(2, (0.29, true));
+        assert_eq!(state.volume, Some(0.29));
+        state.refresh(State {
+            epoch: 2,
+            volume: Some(0.8),
+            ..Default::default()
+        });
+        assert_eq!((state.volume, state.muted), (Some(0.8), false));
     }
 
     #[test]

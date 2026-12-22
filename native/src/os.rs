@@ -119,38 +119,6 @@ pub fn select(hwnd: HWND, folder: bool, save: bool) -> Option<PathBuf> {
         value.is_absolute().then_some(value)
     }
 }
-pub fn menu(hwnd: HWND, items: &[&str]) -> usize {
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return 0 };
-        for (i, title) in items.iter().enumerate() {
-            let _ = AppendMenuW(
-                m,
-                if title.is_empty() {
-                    MF_SEPARATOR
-                } else {
-                    MF_STRING
-                },
-                i + 1,
-                &HSTRING::from(*title),
-            );
-        }
-        let p = cursor();
-        let _ = SetForegroundWindow(hwnd);
-        let i = TrackPopupMenu(
-            m,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            p.x,
-            p.y,
-            None,
-            hwnd,
-            None,
-        )
-        .0;
-        let _ = DestroyMenu(m);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        i as usize
-    }
-}
 fn wide(s: &str, out: &mut [u16]) {
     let len = out.len() - 1;
     for (i, t) in s.encode_utf16().take(len).enumerate() {
@@ -196,10 +164,25 @@ pub fn dark(mode: i32) -> bool {
         val == 0
     }
 }
+pub fn autostart_enabled() -> bool {
+    let mut bytes = 0;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            w!("YukiDesk"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        ) == ERROR_SUCCESS
+            && bytes > 2
+    }
+}
 pub fn autostart(enabled: bool) -> bool {
     unsafe {
         let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let name = w!("YukiDesk.Native");
+        let name = w!("YukiDesk");
         if enabled {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
@@ -365,6 +348,23 @@ pub fn hotkeys(hwnd: HWND, s: &Value, enabled: bool) -> bool {
         }
         ok
     }
+}
+pub fn hotkey_available(hwnd: HWND, modifiers: u32, key: i32) -> bool {
+    const TEST_ID: i32 = 14;
+    unsafe {
+        if RegisterHotKey(
+            Some(hwnd),
+            TEST_ID,
+            HOT_KEY_MODIFIERS(modifiers & 15) | MOD_NOREPEAT,
+            vk(key),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let _ = UnregisterHotKey(Some(hwnd), TEST_ID);
+    }
+    true
 }
 pub fn awake(on: bool) -> bool {
     unsafe {

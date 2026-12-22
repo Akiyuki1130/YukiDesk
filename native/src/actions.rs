@@ -32,11 +32,6 @@ fn restore(s: &mut Value, v: &Value) {
         s[*k] = v[i].clone()
     }
 }
-fn choice(hwnd: HWND, items: &[(String, String)]) -> Option<String> {
-    let names = items.iter().map(|v| v.1.as_str()).collect::<Vec<_>>();
-    let i = os::menu(hwnd, &names);
-    items.get(i.checked_sub(1)?).map(|v| v.0.clone())
-}
 fn limits(k: &str) -> (f64, f64, bool) {
     match k {
         "FocusMinutes" => (1., 120., true),
@@ -55,6 +50,55 @@ fn limits(k: &str) -> (f64, f64, bool) {
     }
 }
 impl App {
+    fn settings_canvas(
+        &mut self,
+        suggested: RECT,
+        dpi: f32,
+        center: bool,
+    ) -> windows_core::Result<()> {
+        let anchor = POINT {
+            x: suggested.left + (suggested.right - suggested.left) / 2,
+            y: suggested.top + (suggested.bottom - suggested.top) / 2,
+        };
+        let (area, _) = self.menu_screen(anchor);
+        let available_w = area.right - area.left;
+        let available_h = area.bottom - area.top;
+        let dpi = dpi
+            .min((available_w - 12).max(1) as f32 / 900.)
+            .min((available_h - 12).max(1) as f32 / 642.);
+        let w = (900. * dpi).round() as i32;
+        let h = (642. * dpi).round() as i32;
+        let point = if center {
+            POINT {
+                x: area.left + (available_w - w) / 2,
+                y: area.top + (available_h - h) / 2,
+            }
+        } else {
+            POINT {
+                x: suggested
+                    .left
+                    .clamp(area.left, (area.right - w).max(area.left)),
+                y: suggested
+                    .top
+                    .clamp(area.top, (area.bottom - h).max(area.top)),
+            }
+        };
+        let canvas = Canvas::new(w.max(1), h.max(1), dpi)?;
+        unsafe {
+            SetWindowPos(
+                self.prefs,
+                None,
+                point.x,
+                point.y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        self.view = Some(canvas);
+        Ok(())
+    }
+
     pub fn show_settings(&mut self, guide: bool) {
         unsafe {
             self.close_panel();
@@ -69,52 +113,64 @@ impl App {
             };
             self.ui.guide = guide.then_some(0);
             self.ui.go(if guide { 1 } else { page });
-            let r = os::primary();
-            let dpi = (GetDpiForWindow(self.prefs) as f32 / 96.)
-                .min((r.right - 16) as f32 / 900.)
-                .min((r.bottom - 55) as f32 / 642.);
-            let w = (900. * dpi) as i32;
-            let h = (642. * dpi) as i32;
+            self.ui.stop_motion();
+            let opening = self.view.is_none() || self.settings_closing();
             if self.view.is_none() {
-                let _ = SetWindowPos(
-                    self.prefs,
-                    Some(HWND_TOP),
-                    (r.right - w) / 2,
-                    (r.bottom - h - 30) / 2,
-                    w,
-                    h,
-                    SWP_NOACTIVATE,
-                );
+                let r = self.screen;
+                let dpi = GetDpiForWindow(self.bar).max(96) as f32 / 96.;
+                if let Err(e) = self.settings_canvas(r, dpi, true) {
+                    log(e);
+                    os::notice(
+                        self.bar,
+                        "设置界面未能初始化。请查看数据目录下的 YukiDesk.log。",
+                    );
+                    return;
+                }
             }
-            self.view = Canvas::new(w, h, dpi).map_err(log).ok();
-            self.previous = None;
-            if self.view.is_none() {
-                os::notice(
-                    self.bar,
-                    "设置界面未能初始化。请查看数据目录下的 native.log。",
-                );
-                return;
+            if opening {
+                self.begin_settings_motion(false);
             }
             self.configure();
             self.draw_settings();
             self.schedule();
-            let _ = ShowWindow(self.prefs, SW_SHOW);
-            let _ = SetForegroundWindow(self.prefs);
-            let _ = SetFocus(Some(self.prefs));
-            if guide && let Err(e) = fs::write(self.store.dir.join("setup-wizard-seen"), b"3.0.0") {
-                log(e)
+            if !self.store.isolated || IsWindowVisible(self.bar).as_bool() {
+                let _ = ShowWindow(self.prefs, SW_SHOW);
+                let _ = SetForegroundWindow(self.prefs);
+                let _ = SetFocus(Some(self.prefs));
             }
         }
     }
-    pub fn hide_settings(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.prefs, SW_HIDE);
+    fn complete_guide(&mut self) {
+        if self.ui.guide.is_some()
+            && let Err(e) = fs::write(
+                self.store.dir.join("setup-wizard-seen"),
+                env!("CARGO_PKG_VERSION"),
+            )
+        {
+            log(e);
         }
-        self.view = None;
-        self.previous = None;
-        self.configure();
-        self.ui.anim = None;
+        self.hide_settings();
+    }
+    fn settings_closing(&self) -> bool {
+        self.prefs_motion.as_ref().is_some_and(|m| m.closing)
+    }
+    fn begin_settings_motion(&mut self, closing: bool) {
+        self.prefs_motion = window_motion::WindowMotion::begin(
+            self.prefs_motion.as_ref(),
+            os::bounds(self.prefs),
+            closing,
+            self.s.num("AnimationDurationMs"),
+        );
+    }
+    pub fn hide_settings(&mut self) {
+        if self.view.is_none() || self.settings_closing() {
+            return;
+        }
+        self.ui.stop_motion();
+        self.ui.focus_changed(false);
+        self.ui.search = false;
         self.ui.editor = None;
+        self.ui.picker = None;
         if self.ui.guide.is_some() {
             self.ui.page = 0;
         }
@@ -122,51 +178,86 @@ impl App {
         self.ui.undo.clear();
         self.ui.redo.clear();
         self.ui.keys = false;
+        self.begin_settings_motion(true);
+        if self.prefs_motion.is_some() {
+            self.present_settings();
+        } else {
+            self.finish_hide_settings();
+        }
+        self.schedule();
+    }
+    fn finish_hide_settings(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.prefs, SW_HIDE);
+        }
+        self.prefs_motion = None;
+        self.view = None;
+        self.configure();
     }
     pub fn draw_settings(&mut self) {
+        if self.settings_closing() {
+            return;
+        }
         if let Some(c) = &mut self.view {
             self.ui.status.clone_from(&self.jobs.status);
             self.ui.note.clone_from(&self.jobs.note);
             c.theme(os::dark(self.store.s.num("SettingsThemeMode")));
-            c.start();
-            self.ui.draw(c, &self.store.s, &self.folders);
-            if let (Some(old), Some(start)) = (&self.previous, self.ui.anim) {
-                let t = (start.elapsed().as_secs_f32() * 1000.
-                    / self.s.num("AnimationDurationMs").max(1) as f32)
-                    .min(1.);
-                c.clip(198., 58., c.w - 198., c.h - 65.);
-                c.composite(
-                    old,
-                    c.dib.size.cx as u32,
-                    c.dib.size.cy as u32,
-                    -12. * t,
-                    0.,
-                    c.w,
-                    c.h,
-                    (1. - t).powi(2),
-                );
-                c.unclip();
-            } else {
-                self.previous = None;
+            if let Err(e) = self.ui.render(c, &self.store.s, &self.folders) {
+                log(e);
+                self.ui.stop_motion();
+                return;
             }
-            let r = os::bounds(self.prefs);
-            if let Err(e) = c.end().and_then(|_| {
-                c.present(
-                    self.prefs,
-                    POINT {
-                        x: r.left,
-                        y: r.top,
-                    },
-                    255,
-                )
-            }) {
-                log(e)
-            }
+            self.ui.sync_input(self.prefs, false);
+            self.present_settings()
         }
     }
-    fn manage(&mut self, id: &str, v: Option<&str>) {
+    pub fn animate_settings(&mut self) {
+        let Some(c) = &self.view else { return };
+        if self.settings_closing() || !self.ui.needs_frame() {
+            self.present_settings();
+            return;
+        }
+        if !self.ui.animating() {
+            self.draw_settings();
+            return;
+        }
+        if let Err(e) = self.ui.next_frame(c) {
+            log(e);
+            self.ui.stop_motion();
+            self.draw_settings();
+            return;
+        }
+        self.present_settings()
+    }
+    fn present_settings(&mut self) {
+        let Some(c) = &self.view else { return };
+        let (position, alpha) = if let Some(motion) = &mut self.prefs_motion {
+            let (position, alpha, done) = motion.frame(Instant::now(), c.dpi);
+            if done {
+                if motion.closing {
+                    self.finish_hide_settings();
+                    return;
+                }
+                self.prefs_motion = None;
+            }
+            (position, alpha)
+        } else {
+            let r = os::bounds(self.prefs);
+            (
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                255,
+            )
+        };
+        if let Err(e) = c.present(self.prefs, position, alpha) {
+            log(e)
+        }
+    }
+    fn manage(&mut self, id: &str, v: Option<&str>, choice: Option<&str>) {
         if let Some((title, value)) =
-            manage::run(self.prefs, id, &mut self.store.s, &self.folders, v)
+            manage::run(self.prefs, id, &mut self.store.s, &self.folders, v, choice)
         {
             self.ui.edit(id, &title, &value)
         }
@@ -216,23 +307,59 @@ impl App {
                     .collect(),
             )
         } else if id.starts_with("manage:") {
-            self.manage(id, Some(val))
+            self.manage(id, Some(val), None)
         }
     }
     pub fn action(&mut self, id: &str) {
-        if matches!(id, "back" | "next")
-            || id.starts_with("page:")
-            || id.starts_with("preview:")
-            || id.starts_with("step:")
-        {
-            // 只在切页时保留一帧，动画结束即释放。
-            self.previous = self.view.as_ref().map(|c| c.dib.bytes().to_vec());
-        }
-        let h = self.prefs;
-        let before = self.store.s.clone();
         if id.is_empty() {
             return;
         }
+        let millis = self.s.num("AnimationDurationMs");
+        if id == "pickerBack" {
+            self.ui.close_picker(millis);
+            self.draw_settings();
+            self.schedule();
+            return;
+        }
+        if let Some(index) = id.strip_prefix("pick:") {
+            if let Some((original, value)) =
+                index.parse().ok().and_then(|i| self.ui.pick(i, millis))
+            {
+                self.apply_action(&original, Some(&value));
+            }
+            return;
+        }
+        let page = settings::Picker::for_setting(id, &self.store.s, &self.audio)
+            .or_else(|| manage::picker(id, &self.store.s, &self.folders))
+            .or_else(|| self.jobs.picker(id));
+        if let Some(page) = page {
+            self.ui.open_picker(page, millis);
+            self.draw_settings();
+            self.schedule();
+            return;
+        }
+        let target = match id {
+            "next" => self.ui.guide.map(|v| v + 1),
+            "back" => self.ui.guide.map(|v| v.saturating_sub(1)),
+            _ => id
+                .strip_prefix("page:")
+                .or_else(|| id.strip_prefix("preview:"))
+                .or_else(|| id.strip_prefix("step:"))
+                .and_then(|s| s.split(':').next()?.parse().ok()),
+        };
+        if let Some(target) = target
+            && self.view.is_some()
+        {
+            self.ui.transition(target, millis);
+        } else {
+            self.ui.anim = None
+        }
+        self.apply_action(id, None);
+    }
+
+    fn apply_action(&mut self, id: &str, choice: Option<&str>) {
+        let h = self.prefs;
+        let before = self.store.s.clone();
         let s = &mut self.store.s;
         if let Some(k) = id.strip_prefix('?') {
             let on = !s.yes(k);
@@ -266,44 +393,14 @@ impl App {
             self.ui.guide = t.parse().ok();
             self.ui.go(1);
         } else if id.starts_with("manage:") {
-            self.manage(id, None)
-        } else if let Some(t) = id.strip_prefix("layout:") {
-            let key = t.split(':').next().unwrap_or("");
-            if let Some(rows) = s["BarLayout"].as_array_mut()
-                && let Some(i) = rows.iter().position(|v| v.str("Id") == key)
-            {
-                let n = os::menu(
-                    h,
-                    &[
-                        "放在左侧",
-                        "放在中间",
-                        "放在右侧",
-                        "",
-                        "向前移动",
-                        "向后移动",
-                        if rows[i].yes("KeepVisible") {
-                            "取消优先显示"
-                        } else {
-                            "优先显示"
-                        },
-                    ],
-                );
-                match n {
-                    1..=3 => {
-                        rows[i]["Zone"] = (n - 1).into();
-                        if key == "clock" {
-                            s["TimeOnRight"] = (n == 3).into()
-                        }
-                    }
-                    5 if i > 0 => rows.swap(i, i - 1),
-                    6 if i + 1 < rows.len() => rows.swap(i, i + 1),
-                    7 => rows[i]["KeepVisible"] = (!rows[i].yes("KeepVisible")).into(),
-                    _ => {}
-                }
-            }
+            self.manage(id, None, choice)
+        } else if let Some(value) = choice
+            && !matches!(id, "pawn" | "update")
+        {
+            settings::Picker::apply(id, value, s);
         } else {
             match id {
-                "search" => self.ui.search = true,
+                "search" => self.ui.focus_search(),
                 "cancel" => {
                     self.ui.editor = None;
                     self.ui.keys = false
@@ -316,7 +413,7 @@ impl App {
                 "next" | "back" => {
                     let i = self.ui.guide.unwrap_or(0);
                     if id == "next" && i >= 5 {
-                        self.hide_settings();
+                        self.complete_guide();
                         return;
                     }
                     self.ui.guide = Some(if id == "next" {
@@ -326,11 +423,18 @@ impl App {
                     });
                     self.ui.go(1)
                 }
-                "skip" | "close" => {
+                "skip" => {
+                    self.complete_guide();
+                    return;
+                }
+                "close" => {
                     self.hide_settings();
                     return;
                 }
                 "hotkey" => self.ui.keys = true,
+                "folderView:0" => s["FolderCompact"] = false.into(),
+                "folderView:1" => s["FolderCompact"] = true.into(),
+                "folderView" => s["FolderCompact"] = (!s.yes("FolderCompact")).into(),
                 "drop:0" => s["CopyOnFolderDrop"] = false.into(),
                 "drop:1" => s["CopyOnFolderDrop"] = true.into(),
                 "drop" => s["CopyOnFolderDrop"] = (!s.yes("CopyOnFolderDrop")).into(),
@@ -346,28 +450,6 @@ impl App {
                         restore(s, &v)
                     }
                 }
-                "theme" => {
-                    let n = os::menu(h, &["跟随系统", "浅色", "深色"]);
-                    if n > 0 {
-                        s["SettingsThemeMode"] = (n - 1).into()
-                    }
-                }
-                "material" => {
-                    let n = os::menu(h, &["纯色", "高斯模糊", "液态玻璃"]);
-                    if n > 0 {
-                        s["PillMaterial"] = [0, 3, 4][n - 1].into()
-                    }
-                }
-                "style" => {
-                    let n = os::menu(h, &["清透", "柔雾", "自定义"]);
-                    if n > 0 {
-                        s["PillMaterial"] = 4.into();
-                        s["GlassStyle"] = (n - 1).into();
-                        if n < 3 {
-                            s["GlassFrost"] = if n == 1 { 0.25 } else { 0.75 }.into()
-                        }
-                    }
-                }
                 "exclude" => {
                     let val = s
                         .items("EdgeExcludedApps")
@@ -378,43 +460,9 @@ impl App {
                     self.ui
                         .edit(id, "排除应用    用逗号分隔程序名，例如 game.exe", &val)
                 }
-                "screen" | "zone" | "gpu" | "source" => {
-                    let (key, default, options) = match id {
-                        "screen" => (
-                            "RevealDisplayName",
-                            "主显示器",
-                            os::monitors()
-                                .into_iter()
-                                .map(|(n, r)| {
-                                    (
-                                        n.clone(),
-                                        format!(
-                                            "{}   {} × {}",
-                                            n,
-                                            r.right - r.left,
-                                            r.bottom - r.top
-                                        ),
-                                    )
-                                })
-                                .collect(),
-                        ),
-                        "zone" => ("SecondTimeZoneId", "关闭", clock::zones()),
-                        "gpu" => ("MonitorGpuLuid", "自动选择", metrics::gpu_choices()),
-                        _ => (
-                            "PreferredMediaSource",
-                            "跟随系统",
-                            self.audio.snapshot().sources,
-                        ),
-                    };
-                    let mut items = vec![(String::new(), default.to_owned())];
-                    items.extend(options);
-                    if let Some(value) = choice(h, &items) {
-                        s[key] = value.into()
-                    }
-                }
-                "pawn" => self.jobs.pawn(h),
+                "pawn" => self.jobs.pawn(h, choice),
                 "update" => {
-                    if self.jobs.update(h) {
+                    if self.jobs.update(h, choice) {
                         unsafe { PostQuitMessage(0) }
                     }
                 }
@@ -423,12 +471,13 @@ impl App {
                 "site" => os::open("https://akiyuki.cn/post/yukidesk-desktop-bar"),
                 "license" => os::notice(
                     h,
-                    "YukiDesk · Rust 原生版\n\n拼音数据来自 Unicode Unihan 17.0.0。\nAMDFamily17 来自 PawnIO.Modules，适用 LGPL-2.1。\n使用 windows-rs、serde_json 等开源库。详见安装目录的第三方声明。",
+                    "YukiDesk\n\n拼音数据来自 Unicode Unihan 17.0.0。\nAMDFamily17 来自 PawnIO.Modules，适用 LGPL-2.1。\n使用 windows-rs、serde_json 等开源库。详见安装目录的第三方声明。",
                 ),
                 _ => {}
             }
         }
         if self.store.s != before {
+            self.ui.track_switches(&before, &self.store.s);
             if !matches!(id, "undo" | "redo") && group(&before) != group(&self.store.s) {
                 if self.ui.page == 0 && self.ui.guide.is_none() {
                     self.ui.undo.push(group(&before));
@@ -447,6 +496,15 @@ impl App {
         }
     }
     fn key(&mut self, v: VIRTUAL_KEY) {
+        if let Some(picker) = &mut self.ui.picker {
+            self.ui.hover.clear();
+            if let Some(action) = picker.key(v) {
+                self.action(&action);
+            } else {
+                self.draw_settings();
+            }
+            return;
+        }
         let ctrl = down(VK_CONTROL);
         if self.ui.keys {
             if v == VK_ESCAPE {
@@ -464,6 +522,21 @@ impl App {
                 + 4 * down(VK_SHIFT) as u32
                 + 8 * (down(VK_LWIN) || down(VK_RWIN)) as u32;
             if mods == 0 && k < 90 {
+                return;
+            }
+            let key = k as i32;
+            if self.s.num("RevealHotkeyModifiers") == mods as i32
+                && self.s.num("RevealHotkeyKey") == key
+            {
+                self.ui.keys = false;
+                self.draw_settings();
+                return;
+            }
+            if !self.store.isolated && !os::hotkey_available(self.bar, mods, key) {
+                os::notice(
+                    self.prefs,
+                    "这个组合键已被系统或其他应用占用。请选择其他组合键。",
+                );
                 return;
             }
             self.store.s["RevealHotkeyModifiers"] = mods.into();
@@ -490,18 +563,14 @@ impl App {
                 self.action(&id);
                 return;
             }
-            if v == VK_BACK {
-                self.input(None)
-            }
             if ctrl && v == VK_V {
-                self.input(Some(&paste(self.prefs)))
+                self.ui.insert(&paste(self.prefs));
+                self.draw_settings();
+                return;
             }
-            if ctrl
-                && v == VK_A
-                && let Some(e) = &mut self.ui.editor
-            {
-                e.select = true;
-                self.draw_settings()
+            if self.ui.input_key(v, ctrl, down(VK_SHIFT)) {
+                self.draw_settings();
+                return;
             }
             if self.ui.editor.is_none() {
                 match v {
@@ -535,43 +604,45 @@ impl App {
             }
         }
     }
-    fn input(&mut self, text: Option<&str>) {
-        let dst = if let Some(e) = &mut self.ui.editor {
-            if e.select {
-                e.value.clear();
-                e.select = false;
-            }
-            &mut e.value
-        } else if self.ui.search {
-            self.ui.index = 0;
-            self.ui.scroll = 0.;
-            &mut self.ui.query
-        } else {
-            return;
-        };
-        if let Some(s) = text {
-            if dst.len() < 4096 {
-                dst.push_str(s)
-            }
-        } else {
-            dst.pop();
-        }
-        self.draw_settings()
-    }
     pub fn setting_event(&mut self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
-        let Some(c) = &self.view else { return false };
-        let (x, y) = pos(self.prefs, c.dpi);
+        if self.settings_closing() {
+            return matches!(msg,
+                WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST |
+                WM_IME_CHAR | WM_NCLBUTTONDOWN | WM_SYSCOMMAND);
+        }
+        let Some(c) = &self.view else {
+            return msg == WM_NCLBUTTONDOWN;
+        };
         match msg {
+            WM_NCLBUTTONDOWN | WM_ENTERSIZEMOVE => {
+                // 从当前屏幕位置开始系统拖动，后续帧不再将窗口拉回原点。
+                if self.prefs_motion.take().is_some() {
+                    self.present_settings();
+                    self.schedule();
+                }
+                return false;
+            }
             WM_MOUSEMOVE => {
+                let (x, y) = pos(self.prefs, c.dpi);
                 let id = self.ui.hit(x, y);
                 if self.ui.hover != id {
+                    if let Some(picker) = &mut self.ui.picker {
+                        picker.clear_focus();
+                    }
                     self.ui.hover = id;
                     self.draw_settings()
                 }
             }
             WM_LBUTTONDOWN => {
+                let (x, y) = pos(self.prefs, c.dpi);
                 let id = self.ui.hit(x, y);
-                if id.is_empty() && y < 60. && self.ui.editor.is_none() {
+                if matches!(id.as_str(), "search" | "edit") {
+                    self.ui.close_picker(0);
+                    self.ui.stop_motion();
+                    self.ui.click_text(c, x);
+                    self.draw_settings();
+                    self.schedule();
+                } else if id.is_empty() && y < 60. && self.ui.editor.is_none() {
                     unsafe {
                         let p = os::cursor();
                         let _ = PostMessageW(
@@ -587,36 +658,40 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 if self.ui.editor.is_none() {
+                    self.ui.stop_motion();
                     self.ui.wheel((w.0 >> 16) as i16 as f32 / 120.);
                     self.draw_settings()
                 }
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN if w.0 != VK_F4.0 as usize => {
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                if self.ui.typing() {
+                    self.ui.focus_changed(msg == WM_SETFOCUS);
+                    self.draw_settings()
+                }
+                return false;
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_NOTIFY => {
+                self.ui.ime(self.prefs, msg, w.0);
+                return false;
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN if w.0 != VK_F4.0 as usize && !self.ui.composing() => {
                 self.key(VIRTUAL_KEY(w.0 as u16))
             }
-            WM_CHAR => {
-                if let Some(ch) = char::from_u32(w.0 as u32)
-                    && !ch.is_control()
-                {
-                    self.input(Some(&ch.to_string()))
+            WM_CHAR | WM_IME_CHAR if self.ui.typing() => {
+                if self.ui.character(w.0 as u16) {
+                    self.draw_settings()
                 }
             }
             WM_DPICHANGED => unsafe {
+                self.prefs_motion = None;
+                self.ui.stop_motion();
                 let r = *(l.0 as *const RECT);
                 let dpi = (w.0 & 65535) as f32 / 96.;
-                let _ = SetWindowPos(
-                    self.prefs,
-                    None,
-                    r.left,
-                    r.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                self.view = Canvas::new((900. * dpi) as _, (642. * dpi) as _, dpi)
-                    .map_err(log)
-                    .ok();
+                if let Err(e) = self.settings_canvas(r, dpi, false) {
+                    log(e);
+                }
                 self.draw_settings();
+                self.schedule();
             },
             _ => return false,
         }

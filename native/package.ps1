@@ -63,13 +63,13 @@ try {
         }
     } finally { $reader.Dispose() }
 
-    & $Compiler /Qp "/DARCH=$Arch" "/DNativeExe=$($file.FullName)" 'installer.iss'
+    $releaseVersion = ([Version] $version).ToString(3)
+    & $Compiler /Qp "/DARCH=$Arch" "/DAppExe=$($file.FullName)" "/DReleaseVersion=$releaseVersion" 'installer.iss'
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
-    $name = "YukiDesk-Setup-$Arch-native-$version.exe"
+    $name = "YukiDesk-Setup-$Arch-$releaseVersion.exe"
     $path = Join-Path $PSScriptRoot "installers\$name"
     $sum = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    $tagVersion = ([Version] $version).ToString(3)
-    $manifest = Join-Path $PSScriptRoot "installers\SHA256SUMS-$tagVersion-$Arch.txt"
+    $manifest = Join-Path $PSScriptRoot "installers\SHA256SUMS-$releaseVersion-$Arch.txt"
     Set-Content -Encoding Ascii -LiteralPath $manifest -Value "$sum  $name"
     Write-Output "$sum  $name"
     Write-Output "Manifest: $manifest"

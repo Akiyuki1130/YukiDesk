@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Akiyuki1130.YukiDesk.Native" version="@VERSION@"/>
+  <assemblyIdentity type="win32" name="Akiyuki1130.YukiDesk" version="@VERSION@"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

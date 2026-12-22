@@ -8,6 +8,7 @@ mod config;
 mod diagnostics;
 mod draw;
 mod files;
+mod flyout;
 mod glass;
 mod jobs;
 mod manage;
@@ -15,8 +16,10 @@ mod metrics;
 mod os;
 mod panels;
 mod platform;
+mod quick;
 mod settings;
 mod updater;
+mod window_motion;
 use bar::Pill;
 use config::{Pref, Store};
 use draw::Canvas;
@@ -58,7 +61,7 @@ fn log(err: impl std::fmt::Display) {
         .unwrap_or_else(|| {
             std::path::PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("YukiDesk")
         });
-    let p = dir.join("native.log");
+    let p = dir.join("YukiDesk.log");
     let rotate = p.metadata().is_ok_and(|m| m.len() > 1048576);
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
@@ -72,9 +75,14 @@ fn log(err: impl std::fmt::Display) {
 }
 fn main() {
     std::panic::set_hook(Box::new(|info| log(info)));
-    if env::args().any(|s| s == "--tempslave") {
-        metrics::run_temp_slave();
-        return;
+    match env::args().nth(1).as_deref() {
+        Some("--temperature-session") => {
+            metrics::run_temp_slave();
+            return;
+        }
+        // 旧计划任务仍可能尝试调用这个入口。新版本按会话授权。
+        Some("--tempslave") => return,
+        _ => {}
     }
     let profile = env::var_os("YUKIDESK_PROFILE").is_some();
     unsafe {
@@ -91,10 +99,7 @@ fn main() {
             if let Ok(old) = FindWindowW(w!("YukiDesk.Native.3"), w!("YukiDesk")) {
                 let _ = PostMessageW(Some(old), TRIGGER, WPARAM(0), LPARAM(0));
             } else {
-                os::notice(
-                    HWND::default(),
-                    "YukiDesk 已在运行。请从托盘退出旧版后再打开原生版。",
-                )
+                os::notice(HWND::default(), "YukiDesk 已在运行，请从托盘打开设置。")
             }
             let _ = CloseHandle(mutex);
             return;
@@ -149,7 +154,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let bar = window(w!("YukiDesk"), WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)?;
         let panel = window(w!("YukiDesk · 面板"), WS_EX_TOOLWINDOW | WS_EX_TOPMOST)?;
         let prefs = window(w!("YukiDesk · 设置"), WS_EX_APPWINDOW)?;
-        let mut app = App::new(store, icon, bar, panel, prefs)?;
+        let menu = window(
+            w!("YukiDesk · 文件操作"),
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        )?;
+        // 分层窗口自行控制透明度，避免系统窗口过渡叠加。
+        {
+            use windows::Win32::Graphics::Dwm::{
+                DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+            };
+            let disable = 1i32;
+            for hwnd in [panel, prefs, menu] {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&raw const disable).cast(),
+                    4,
+                );
+            }
+        }
+        let mut app = App::new(store, icon, bar, panel, prefs, menu)?;
         let smoke = app.store.isolated && env::args().any(|s| s == "--smoke");
         app.changed(false);
         if smoke {
@@ -183,7 +207,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         APP.with(|slot| {
             slot.take();
         });
-        for hwnd in [panel, prefs, bar] {
+        for hwnd in [menu, panel, prefs, bar] {
             let _ = DestroyWindow(hwnd);
         }
         Ok(())
@@ -193,13 +217,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
-    let handled = APP.with(|slot| {
+    let (handled, drag) = APP.with(|slot| {
         let Ok(mut borrow) = slot.try_borrow_mut() else {
-            // Shell 菜单、文件选择和 OLE 拖放都有内层消息循环，禁止重入销毁窗口。
-            return msg == WM_CLOSE;
+            // 文件选择和 Shell 命令可能进入内层消息循环，等当前操作返回再关闭。
+            return (msg == WM_CLOSE, None);
         };
-        borrow.as_mut().is_some_and(|a| a.event(hwnd, msg, w, l))
+        let Some(app) = borrow.as_mut() else {
+            return (false, None);
+        };
+        let handled = app.event(hwnd, msg, w, l);
+        (handled, app.file.as_mut().and_then(files::Panel::take_drag))
     });
+    // OLE 拖放有独立消息循环，释放 App 借用后再开始，以便处理投放反馈和悬停。
+    if let Some(drag) = drag {
+        drag.run();
+    }
     if handled {
         LRESULT(0)
     } else {
@@ -213,19 +245,25 @@ struct App {
     bar: HWND,
     panel: HWND,
     prefs: HWND,
+    flyout: flyout::Layer,
     canvas: Canvas,
     popup: Option<Canvas>,
     view: Option<Canvas>,
-    previous: Option<Vec<u8>>,
+    prefs_motion: Option<window_motion::WindowMotion>,
+    hover_since: Option<Instant>,
+    panel_dirty: bool,
+    backdrop_since: Option<Instant>,
     ui: settings::Settings,
     target: files::DropTarget,
     panel_target: files::DropTarget,
     folders: Vec<String>,
+    preloader: files::Preloader,
     listing: Option<Receiver<Vec<String>>>,
     pills: Vec<Pill>,
     overflow: Vec<Pill>,
     hover: Option<usize>,
     opened: Option<Pill>,
+    quick: Option<quick::Sheet>,
     file: Option<files::Panel>,
     music: Option<audio::Panel>,
     audio: audio::Audio,
@@ -254,6 +292,7 @@ struct App {
     covered: bool,
     dirty: bool,
     save_later: bool,
+    save_retry: Option<Instant>,
 }
 impl Drop for App {
     fn drop(&mut self) {
@@ -262,8 +301,10 @@ impl Drop for App {
             os::awake(false);
         }
         os::tray(self.bar, self.icon, NIM_DELETE, "");
-        if self.save_later {
-            let _ = self.store.save();
+        if self.save_later
+            && let Err(e) = self.store.save()
+        {
+            log(e);
         }
     }
 }
@@ -274,6 +315,7 @@ impl App {
         bar: HWND,
         panel: HWND,
         prefs: HWND,
+        menu: HWND,
     ) -> windows_core::Result<Self> {
         let s = store.s.clone();
         let now = Instant::now();
@@ -286,19 +328,25 @@ impl App {
             bar,
             panel,
             prefs,
+            flyout: flyout::Layer::new(menu),
             canvas: Canvas::new(1, 1, 1.)?,
             popup: None,
             view: None,
-            previous: None,
+            prefs_motion: None,
+            hover_since: None,
+            panel_dirty: false,
+            backdrop_since: None,
             ui: Default::default(),
             target: files::DropTarget::register(bar)?,
             panel_target: files::DropTarget::register(panel)?,
             folders: vec![],
+            preloader: files::Preloader::default(),
             listing: None,
             pills: vec![],
             overflow: vec![],
             hover: None,
             opened: None,
+            quick: None,
             file: None,
             music: None,
             audio: audio::Audio::start(),
@@ -327,7 +375,17 @@ impl App {
             covered: false,
             dirty: true,
             save_later: false,
+            save_retry: None,
         })
+    }
+    fn preload_icons(&mut self) {
+        if self.hidden || !self.s.yes("ShowFolders") || self.folders.is_empty() {
+            self.preloader.cancel();
+            return;
+        }
+        let available = (self.screen.bottom - self.screen.top) as f32 / self.canvas.dpi;
+        self.preloader
+            .request(&self.folders, &self.store.s, available);
     }
     fn list(&mut self) {
         if self.listing.is_some() {
@@ -340,25 +398,55 @@ impl App {
             let _ = tx.send(files::folders(&s));
         });
     }
+    fn poll_folders(&mut self, now: Instant) {
+        if let Some(rx) = &self.listing
+            && let Ok(v) = rx.try_recv()
+        {
+            self.listing = None;
+            if v != self.folders {
+                self.folders = v;
+                self.preload_icons();
+                self.dirty = true;
+                self.draw_settings()
+            }
+        }
+        self.preloader.poll(now);
+    }
     fn save(&mut self) {
-        self.save_later = false;
-        if let Err(e) = self.store.save() {
-            os::notice(self.prefs, &format!("无法保存设置。\n{e}"))
+        match self.store.save() {
+            Ok(()) => {
+                self.save_later = false;
+                self.save_retry = None;
+            }
+            Err(e) => {
+                self.save_later = true;
+                let first_failure = self.save_retry.is_none();
+                self.save_retry = Some(Instant::now() + ms(10_000));
+                log(&e);
+                if first_failure {
+                    os::notice(self.prefs, &format!("暂时无法保存设置，稍后会重试。\n{e}"));
+                }
+            }
         }
     }
     fn changed(&mut self, save: bool) {
         if save {
             config::normalize(&mut self.store.s, &self.store.root);
-            self.save()
+            // 合并连续点击的保存，避免每次点击都同步刷两次磁盘。
+            if self.store.isolated {
+                self.save()
+            } else {
+                self.save_later = true
+            }
         }
-        if ["StorageRoot", "Folders", "LinkedFolders"]
+        let folders_changed = ["StorageRoot", "Folders", "LinkedFolders"]
             .iter()
-            .any(|k| self.s[*k] != self.store.s[*k])
-        {
+            .any(|k| self.s[*k] != self.store.s[*k]);
+        if folders_changed {
             self.listing = None;
             self.folders.clear();
         }
-        self.s = self.store.s.clone();
+        let old = std::mem::replace(&mut self.s, self.store.s.clone());
         if !self.scene.is_empty()
             && let Some(p) = self
                 .store
@@ -372,9 +460,20 @@ impl App {
         }
         self.dirty = true;
         self.close_panel();
-        self.list();
+        let initial = self.interval == 0;
+        let changed = |keys: &[&str]| initial || keys.iter().any(|k| old[*k] != self.s[*k]);
+        let resize = changed(&["Scale", "ReserveDesktopSpace", "DesktopSpaceHeight"]);
+        let hotkeys = changed(&[
+            "RevealWithHotkey",
+            "RevealHotkeyModifiers",
+            "RevealHotkeyKey",
+            "FolderShortcuts",
+        ]);
+        if initial || folders_changed {
+            self.list()
+        }
         self.configure();
-        if !os::hotkeys(self.bar, &self.s, !self.store.isolated) {
+        if hotkeys && !os::hotkeys(self.bar, &self.s, !self.store.isolated) {
             os::tray(
                 self.bar,
                 self.icon,
@@ -382,13 +481,18 @@ impl App {
                 "部分热键已被占用，请在设置中更换组合键。",
             )
         }
-        if self.s.num("PillMaterial") < 3 {
+        if self.s.num("PillMaterial") < 3 && old.num("PillMaterial") >= 3 {
             self.glass = Default::default();
             unsafe {
                 let _ = SetWindowDisplayAffinity(self.bar, WDA_NONE);
             }
         }
-        self.resize();
+        if resize {
+            self.resize()
+        }
+        if folders_changed || old["ShowFolders"] != self.s["ShowFolders"] {
+            self.preload_icons();
+        }
         self.render_bar();
         self.draw_settings();
         self.schedule()
@@ -398,6 +502,12 @@ impl App {
         let on = !self.hidden && !self.covered;
         if !on {
             self.glass = Default::default();
+            if !self.panel_open() {
+                self.popup = None;
+                self.pg = Default::default();
+                self.hover_since = None;
+                self.panel_dirty = false;
+            }
         }
         self.metrics.configure(
             on && s.yes("ShowMonitorCpu"),
@@ -453,6 +563,7 @@ impl App {
     }
     fn show_bar(&mut self, show: bool) {
         unsafe {
+            let visibility_changed = self.hidden == show;
             self.hidden = !show;
             self.covered = false;
             self.close_panel();
@@ -462,6 +573,9 @@ impl App {
             }
             self.configure();
             self.resize();
+            if visibility_changed {
+                self.preload_icons();
+            }
             if show {
                 self.render_bar()
             }
@@ -482,6 +596,19 @@ impl App {
                 .chain(&self.overflow)
                 .find(|v| v.id == "folders" && v.path.eq_ignore_ascii_case(path))
                 .cloned()
+                .or_else(|| {
+                    let path = self.folders.iter().find(|p| p.eq_ignore_ascii_case(path))?;
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(path);
+                    Some(Pill {
+                        id: "folders",
+                        name: name.into(),
+                        path: path.clone(),
+                        ..Default::default()
+                    })
+                })
         {
             self.show_panel(item);
         }
@@ -491,11 +618,18 @@ impl App {
             return;
         }
         let c = &self.canvas;
-        let a = self.audio.snapshot();
+        let a = self.audio.bar_snapshot();
         let m = self.metrics.snapshot();
-        let (pills, overflow) =
-            bar::arrange(bar::build(&self.s, &self.folders, &a, &m, &self.clock), c.w);
-        if pills != self.pills || self.dirty {
+        let (pills, overflow) = bar::arrange(
+            bar::build(c, &self.s, &self.folders, &a, &m, &self.clock),
+            c.w,
+        );
+        if self.dirty
+            || !pills
+                .iter()
+                .map(|p| (&p.path, p.x, p.width))
+                .eq(self.pills.iter().map(|p| (&p.path, p.x, p.width)))
+        {
             self.target.update(
                 pills
                     .iter()
@@ -520,28 +654,46 @@ impl App {
         }
     }
     fn schedule(&mut self) {
-        let audio = self.s.yes("ShowSpectrum") && self.audio.audible();
-        let dynamic = audio || bar::music_frame();
-        let glass = self.s.num("PillMaterial") >= 3;
-        let dt = if self.animating || self.ui.anim.is_some() {
-            16
-        } else if !self.hidden && !self.covered && (dynamic || glass) {
-            let mut interval = if dynamic { 33 } else { 100 };
-            if glass {
-                let hz = match self.s.num("GlassMaxFps") {
-                    0 => 48,
-                    v => v.max(1),
-                };
-                interval = interval.min((1000 / hz).max(10) as u32);
-            }
-            interval
-        } else if self.opened.is_some() || self.edge.is_some() || self.hover.is_some() {
-            64
-        } else if self.s.yes("RevealOnTopEdge") || self.reveal.is_some() || self.listing.is_some() {
+        let shown = !self.hidden && !self.covered;
+        let mut dt = if self.s.yes("RevealOnTopEdge")
+            || self.reveal.is_some()
+            || self.listing.is_some()
+            || self.preloader.pending()
+            || (self.ui.search || self.ui.editor.is_some()) && self.view.is_some()
+        {
             95
         } else {
             500
         };
+        if shown {
+            if self.panel_open() || self.edge.is_some() || self.hover.is_some() {
+                dt = dt.min(50);
+            }
+            if self.s.num("PillMaterial") >= 3 {
+                let hz = match self.s.num("GlassMaxFps") {
+                    0 => 48,
+                    v => v.max(1),
+                };
+                dt = dt.min((1000 / hz).max(10) as u32);
+            }
+            if self.s.yes("ShowSpectrum") {
+                dt = dt.min(self.audio.spectrum_interval().unwrap_or(95));
+            }
+            if bar::music_frame() {
+                dt = dt.min(24)
+            }
+        }
+        // Windows 的 SetTimer 在 15.6 ms 时钟上会把 16 ms 取整到两个时钟周期。
+        if self.animating
+            || self.flyout.animating
+            || self.file.as_ref().is_some_and(files::Panel::scrolling)
+            || self.hover_since.is_some()
+            || self.panel_dirty
+            || self.prefs_motion.is_some()
+            || self.view.is_some() && self.ui.animating()
+        {
+            dt = 10
+        }
         if dt != self.interval {
             self.interval = dt;
             unsafe {
@@ -565,7 +717,12 @@ impl App {
                     "倒计时已结束，打开时钟查看或开始下一轮。",
                 )
             }
-            if self.save_later {
+            if self.save_later
+                && self.save_retry.is_none_or(|retry| now >= retry)
+                && !self.ui.animating()
+                && self.prefs_motion.is_none()
+                && !self.animating
+            {
                 self.save()
             }
             if self.awake.is_some_and(|t| now >= t) {
@@ -587,10 +744,14 @@ impl App {
             {
                 self.draw_settings()
             }
-            if self.s.items("AppScenes").len() + self.s.items("EdgeExcludedApps").len() > 0 {
+            if !self.scene.is_empty()
+                || !self.s.items("AppScenes").is_empty()
+                || !self.s.items("EdgeExcludedApps").is_empty()
+            {
                 self.front = os::foreground();
-                if self.view.is_none() && self.opened.is_none() {
+                if self.view.is_none() && !self.panel_open() {
                     let name = self
+                        .store
                         .s
                         .items("AppScenes")
                         .iter()
@@ -610,24 +771,20 @@ impl App {
                 }
             }
         }
-        if let Some(rx) = &self.listing
-            && let Ok(v) = rx.try_recv()
-        {
-            self.listing = None;
-            if v != self.folders {
-                self.folders = v;
-                if self.s.yes("ShowFolders") && !self.hidden {
-                    files::preload(&self.folders);
-                }
-                self.dirty = true;
-                self.draw_settings()
-            }
+        self.poll_folders(now);
+        if self.view.is_some() && (self.prefs_motion.is_some() || self.ui.needs_frame()) {
+            self.animate_settings()
         }
-        if self.view.is_some() && self.ui.anim.is_some() {
-            self.draw_settings()
+        if self.flyout.animating {
+            self.step_file_menu(now);
+        }
+        // 托盘卡片不依赖顶栏的可见性。
+        if self.quick.is_some() && (self.hidden || self.covered) {
+            self.poll_panel(now)
         }
         if !self.hidden {
             if self.s.yes("RevealOnTopEdge")
+                && self.quick.is_none()
                 && self.reveal.is_none()
                 && {
                     let screen = os::reveal_screen(&self.s);
@@ -649,7 +806,7 @@ impl App {
             }
             if self.reveal.is_some_and(|t| now >= t)
                 && !os::contains(os::bounds(self.bar), p)
-                && self.opened.is_none()
+                && !self.panel_open()
             {
                 self.reveal = None;
                 self.screen = os::primary();
@@ -659,7 +816,7 @@ impl App {
             }
             if second {
                 let hidden = self.s.yes("EcoWhenCovered")
-                    && self.opened.is_none()
+                    && !self.panel_open()
                     && self.reveal.is_none()
                     && platform::covered(self.bar);
                 if hidden != self.covered {
@@ -681,8 +838,7 @@ impl App {
                         &self.s,
                         false,
                     );
-                let loud =
-                    self.s.yes("ShowSpectrum") && self.interval <= 33 && self.audio.audible();
+                let loud = self.s.yes("ShowSpectrum") && self.audio.spectrum_frame();
                 if self.dirty || second || gl || loud || bar::music_frame() {
                     self.render_bar()
                 }
@@ -694,8 +850,9 @@ impl App {
         unsafe {
             if msg == WM_PAINT {
                 let _ = ValidateRect(Some(hwnd), None);
-                if hwnd == self.panel {
-                    self.draw_panel()
+                if hwnd == self.panel && self.panel_open() {
+                    self.panel_dirty = true;
+                    self.schedule()
                 }
                 return true;
             }
@@ -705,9 +862,22 @@ impl App {
                 self.resize();
                 return true;
             }
+            if hwnd == self.flyout.hwnd {
+                if msg == WM_CLOSE {
+                    if self.flyout.canvas.is_some() {
+                        self.panel_event(WM_CANCELMODE, w, l);
+                    }
+                    return true;
+                }
+                return self.flyout.canvas.is_some() && self.panel_event(msg, w, l);
+            }
             if msg == WM_CLOSE {
                 if hwnd == self.prefs {
                     self.hide_settings()
+                } else if hwnd == self.panel && self.quick.is_some() {
+                    self.dismiss_quick()
+                } else if hwnd == self.panel && self.flyout.canvas.is_some() {
+                    self.panel_event(WM_CANCELMODE, w, l);
                 } else if hwnd == self.panel {
                     self.close_panel()
                 } else {
@@ -754,29 +924,6 @@ impl App {
         }
     }
     fn tray_menu(&mut self) {
-        unsafe {
-            match os::menu(
-                self.bar,
-                &[
-                    "打开设置",
-                    if self.hidden {
-                        "显示顶栏"
-                    } else {
-                        "隐藏顶栏"
-                    },
-                    "设置向导",
-                    "打开数据目录",
-                    "",
-                    "退出",
-                ],
-            ) {
-                1 => self.show_settings(false),
-                2 => self.show_bar(self.hidden),
-                3 => self.show_settings(true),
-                4 => os::open(&self.store.dir.to_string_lossy()),
-                6 => PostQuitMessage(0),
-                _ => {}
-            }
-        }
+        self.show_quick(quick::Sheet::tray(self.hidden), None);
     }
 }

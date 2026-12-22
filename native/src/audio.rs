@@ -17,6 +17,7 @@ use windows::Win32::{
         Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     },
+    UI::WindowsAndMessaging::WHEEL_DELTA,
 };
 use windows::core::{PWSTR, Result};
 
@@ -130,7 +131,7 @@ fn output(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, String)> {
 pub struct Audio {
     volume: Option<Worker<volume::Command, volume::State>>,
     music: Option<Worker<media::Command, media::State>>,
-    spectrum: Option<Worker<(), [f32; 16]>>,
+    spectrum: Option<Worker<(), spectrum::State>>,
     preferred: String,
     mixer: bool,
 }
@@ -183,29 +184,57 @@ impl Audio {
         }
     }
 
-    /// 定时器只需判断是否有可见频谱，无须克隆歌名、封面引用和应用列表。
-    pub fn audible(&self) -> bool {
-        self.spectrum
-            .as_ref()
-            .is_some_and(|spec| spec.state.lock().unwrap().iter().any(|&level| level > 0.01))
+    pub fn spectrum_interval(&self) -> Option<u32> {
+        self.spectrum.as_ref().and_then(|spec| {
+            spec.state
+                .lock()
+                .unwrap()
+                .interval(std::time::Instant::now())
+        })
+    }
+
+    pub fn spectrum_frame(&self) -> bool {
+        self.spectrum.as_ref().is_some_and(|spec| {
+            spec.state
+                .lock()
+                .unwrap()
+                .changed(std::time::Instant::now())
+        })
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.read(false)
+    }
+
+    /// 只有提交顶栏帧时才记录柱高。打开面板和滚动调音不能吞掉静音后的归零帧。
+    pub fn bar_snapshot(&self) -> Snapshot {
+        self.read(true)
+    }
+
+    fn read(&self, bar: bool) -> Snapshot {
         let mut out = Snapshot::default();
         if let Some(v) = &self.volume {
             let state = v.state.lock().unwrap();
             out.volume = state.volume;
             out.muted = state.muted;
-            out.output.clone_from(&state.output);
-            if self.mixer {
-                out.apps.clone_from(&state.apps)
+            if !bar {
+                out.output.clone_from(&state.output);
+                if self.mixer {
+                    out.apps.clone_from(&state.apps)
+                }
             }
         }
         if let Some(m) = &self.music {
-            m.state.lock().unwrap().fill(&mut out);
+            m.state.lock().unwrap().fill(&mut out, bar);
         }
         if let Some(spec) = &self.spectrum {
-            out.bands = *spec.state.lock().unwrap();
+            let mut state = spec.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            out.bands = if bar {
+                state.draw(now)
+            } else {
+                state.frame(now)
+            };
         }
         out
     }
@@ -216,6 +245,7 @@ impl Audio {
             if state.preview(pid, edit) {
                 v.send(volume::Command::Write {
                     epoch: state.epoch,
+                    revision: state.revision,
                     pid,
                     edit,
                 });
@@ -226,6 +256,15 @@ impl Audio {
     pub fn set_volume(&self, value: f32) {
         if value.is_finite() {
             self.change(None, volume::Edit::Level(value.clamp(0., 1.)))
+        }
+    }
+
+    pub fn wheel_volume(&self, delta: i16) {
+        let Some(v) = &self.volume else { return };
+        let level = v.state.lock().unwrap().volume;
+        if let Some(level) = level {
+            // 保留高精度滚轮的不足一格输入，也支持单条消息跨多格。
+            self.set_volume(level + 0.02 * delta as f32 / WHEEL_DELTA as f32);
         }
     }
 
@@ -261,6 +300,30 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_wheel_scales_each_notch_and_clamps() {
+        let (tx, _rx) = mpsc::channel();
+        let state = Shared::<volume::State>::default();
+        state.lock().unwrap().volume = Some(0.5);
+        let mut audio = Audio::start();
+        audio.volume = Some(Worker {
+            tx: Arc::new(tx),
+            state,
+        });
+        for (delta, expected) in [
+            (120, 0.52),
+            (-60, 0.51),
+            (360, 0.57),
+            (-120, 0.55),
+            (i16::MAX, 1.),
+            (i16::MIN, 0.),
+        ] {
+            audio.wheel_volume(delta);
+            assert!((audio.snapshot().volume.unwrap() - expected).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn disabled_services_hold_no_resources() {
         let mut a = Audio::start();

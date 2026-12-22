@@ -20,6 +20,7 @@ type Pixel = [u8; 4];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Screen,
+    Panel,
     Windows,
     Wallpaper,
 }
@@ -309,6 +310,7 @@ struct Tile {
 struct Request {
     spec: Spec,
     recycle: Frame,
+    refresh: bool,
 }
 struct Response {
     spec: Spec,
@@ -348,11 +350,15 @@ impl Worker {
                             }
                         }
                     };
-                    let Request { spec, mut recycle } = request;
+                    let Request {
+                        spec,
+                        mut recycle,
+                        refresh,
+                    } = request;
                     let mut changed = false;
                     let waiting = source.read(spec);
                     if source.pixels.len() == spec.width() * spec.height()
-                        && (last != Some(spec) || previous != source.pixels)
+                        && (refresh || last != Some(spec) || previous != source.pixels)
                     {
                         recycle.prepare(spec, &source.pixels, &mut scratch);
                         previous.clone_from(&source.pixels);
@@ -381,6 +387,7 @@ impl Worker {
 
 #[derive(Default)]
 pub struct Glass {
+    pub fade_in: f32,
     worker: Option<Worker>,
     pending: bool,
     frame: Frame,
@@ -394,16 +401,26 @@ pub struct Glass {
 }
 
 impl Glass {
+    // 切换面板保留采集线程和窗口属性，不跨位置复用旧画面。
+    pub fn reopen(&mut self) {
+        self.spec = None;
+        self.next = None;
+        self.idle = 0;
+        self.cache.get_mut().clear();
+    }
     /// 调用者隐藏窗口或停用玻璃时释放实例，并在切换回纯色时恢复 WDA_NONE。
     pub fn sample(&mut self, hwnd: HWND, p: POINT, c: &Canvas, s: &Value, panel: bool) -> bool {
-        let mut mode = if s["WallpaperOnlyCapture"] == true {
-            Mode::Wallpaper
-        } else if s["ShowInScreenCapture"] == true {
-            Mode::Windows
-        } else {
-            Mode::Screen
-        };
-        let key = (hwnd.0 as isize, mode == Mode::Screen);
+        let mut mode =
+            if s["WallpaperOnlyCapture"] == true || panel && num(s, "PillMaterial", 0.) < 3. {
+                Mode::Wallpaper
+            } else if s["ShowInScreenCapture"] == true {
+                Mode::Windows
+            } else if panel {
+                Mode::Panel
+            } else {
+                Mode::Screen
+            };
+        let key = (hwnd.0 as isize, matches!(mode, Mode::Screen | Mode::Panel));
         if self.affinity != Some(key) {
             let affinity = if key.1 {
                 WDA_EXCLUDEFROMCAPTURE
@@ -426,7 +443,8 @@ impl Glass {
             right: p.x + size.cx,
             bottom: p.y + size.cy,
         };
-        let blur = (Style::new(s).blur * c.dpi * 0.21).round().clamp(0., 80.) as usize;
+        let blur_radius = if panel { 34. } else { Style::new(s).blur };
+        let blur = (blur_radius * c.dpi * 0.21).round().clamp(0., 80.) as usize;
         let spec = Spec {
             hwnd: key.0,
             area,
@@ -482,6 +500,9 @@ impl Glass {
         } else {
             48.
         };
+        if mode == Mode::Panel {
+            hz = hz.min(20.);
+        }
         if !self.waiting {
             if mode == Mode::Wallpaper {
                 hz = hz.min(1.)
@@ -495,6 +516,7 @@ impl Glass {
         let req = Request {
             spec,
             recycle: std::mem::take(&mut self.recycle),
+            refresh: self.spec != Some(spec),
         };
         self.pending = worker.send.send(req).is_ok();
         changed
@@ -520,14 +542,31 @@ impl Glass {
         {
             return None;
         }
-        let mut style = Style::new(s);
+        let mut style = if c.acrylic {
+            Style {
+                blur: 34.,
+                tint: 0,
+                amount: 0.,
+                opacity: 0.88,
+                lens: 0.,
+                rim: 0.12,
+                chroma: 0.,
+                lift: 0.,
+            }
+        } else {
+            Style::new(s)
+        };
         if r <= 0. {
             style.opacity *= fraction(s, "GlassGapFill", 0.)
         }
         if style.opacity <= 0. {
             return None;
         }
-        let density = c.dpi.clamp(0.75, 1.5);
+        let density = if c.acrylic {
+            (c.dpi * 0.5).clamp(0.5, 1.)
+        } else {
+            c.dpi.clamp(0.75, 1.5)
+        };
         let width = (w * density).ceil() as u32;
         let height = (h * density).ceil() as u32;
         if u64::from(width) * u64::from(height) > 16_000_000 {
@@ -557,7 +596,16 @@ impl Glass {
             cache.len() - 1
         };
         let tile = &cache[index];
-        c.image(&tile.bytes, width, height, x, y, w, h);
+        c.composite(
+            &tile.bytes,
+            width,
+            height,
+            x,
+            y,
+            w,
+            h,
+            if c.acrylic { self.fade_in } else { 1. },
+        );
         Some(tile.dark)
     }
 }

@@ -6,7 +6,12 @@ use crate::{
     files, manage, os,
 };
 use serde_json::Value;
-use std::time::Instant;
+mod input;
+mod motion;
+mod picker;
+use input::TextInput;
+use motion::{Switches, Transition};
+pub use picker::Picker;
 pub const PAGES: [(&str, &str); 9] = [
     ("概览", "\u{e80f}"),
     ("通用", "\u{e713}"),
@@ -38,35 +43,33 @@ pub const PRESETS: [(&str, &str, &str); 4] = [
     ("影音", "音乐与频谱", "001110000111"),
     ("监测", "实时看负载", "111101111111"),
 ];
+const NETEASE_MEDIA_HINT: &str = "网易云音乐 → 设置 → 系统 → 开启 SMTC";
+
 const GUIDE: [(&str, &str, usize); 6] = [
     (
-        "从桌面开始",
-        "顶栏在普通窗口下方。点击雪花打开设置，悬停胶囊展开面板。",
+        "启动与唤出",
+        "点击顶栏雪花打开设置。用快捷键或鼠标触顶，可在其他窗口上方显示顶栏。",
         1,
     ),
+    ("外观与缩放", "设置顶栏材质、界面缩放和设置页主题。", 2),
     (
-        "挑一种质感",
-        "选择胶囊材质、缩放和明暗。透明的间隙仍能点击桌面。",
-        2,
-    ),
-    (
-        "把文件归好类",
-        "把文件拖进胶囊默认移动，按住 Ctrl 可复制。双击胶囊打开目录。",
+        "小文件夹",
+        "悬停查看图标，用滚轮上下浏览。双击小文件夹可在资源管理器中打开。",
         3,
     ),
     (
-        "留下常用的入口",
-        "开启常用项后可以固定文件、目录和网址。所有开关都能随时调整。",
+        "顶栏布局",
+        "点击模块名称调整位置，右侧开关控制显示。右键「此电脑」可选择「属性」。",
         5,
     ),
     (
-        "给时间留点空间",
-        "悬停时钟查看月历、农历和第二时区，或开始一轮专注。",
+        "时钟与计时",
+        "悬停时钟可查看月历、农历和第二时区，或使用专注计时和秒表。",
         6,
     ),
     (
-        "查看电脑状态",
-        "温度组件仅用于支持的 AMD 处理器。可以跳过，之后在时间与监测中配置。",
+        "监测与媒体",
+        "选择顶栏监测项目和音乐来源。支持的 AMD 处理器可通过 PawnIO 读取温度。",
         6,
     ),
 ];
@@ -78,7 +81,6 @@ pub struct Editor {
     pub id: String,
     pub title: String,
     pub value: String,
-    pub select: bool,
 }
 #[derive(Default)]
 pub struct Settings {
@@ -93,7 +95,10 @@ pub struct Settings {
     hits: Vec<Hit>,
     results: Vec<String>,
     pub editor: Option<Editor>,
-    pub anim: Option<Instant>,
+    pub picker: Option<Picker>,
+    pub anim: Option<Transition>,
+    switches: Switches,
+    input: TextInput,
     pub undo: Vec<Value>,
     pub redo: Vec<Value>,
     pub status: String,
@@ -113,11 +118,7 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
     }
     match page {
         1 => {
-            row!(
-                "登录后启动原生版",
-                "保留旧版启动项。启用前请先在旧版中关闭自启。",
-                "?AutoStart"
-            );
+            row!("开机自启", "登录 Windows 时自动启动 YukiDesk", "?AutoStart");
             row!(
                 "鼠标触顶唤出",
                 "在屏幕顶边停留，让顶栏暂时显示在窗口上方",
@@ -176,7 +177,7 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
             );
             row!(
                 "动画时长",
-                "面板与页面过渡毫秒数，0 关闭动画",
+                "设置窗口、页面和面板的过渡时长，单位为毫秒。0 关闭动画",
                 "#AnimationDurationMs"
             );
             row!(
@@ -246,6 +247,11 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 "drop"
             );
             row!(
+                "展开方式",
+                "竖向每排最多 4 个图标，滚轮上下浏览。分页每排 5 个。",
+                "folderView"
+            );
+            row!(
                 "显示小文件夹",
                 "悬停预览，双击在资源管理器中打开",
                 "?ShowFolders"
@@ -271,6 +277,10 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
             );
             for v in s.items("BarLayout") {
                 if let Some((id, title, key, _)) = MODULES.iter().find(|v2| v2.0 == v.str("Id")) {
+                    if *id == "clock" {
+                        clock_rows(&mut r);
+                        continue;
+                    }
                     let group = ["左侧", "中间", "右侧"][v.num("Zone") as usize];
                     row!(
                         title,
@@ -289,6 +299,7 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
             }
         }
         6 => {
+            clock_rows(&mut r);
             row!("显示秒数", "在时钟上显示秒", "?ShowSeconds");
             row!("日期", "在时钟上显示月日", "?ShowDate");
             row!("星期", "在时钟上显示星期", "?ShowWeekday");
@@ -303,11 +314,6 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 },
                 "zone"
             );
-            row!(
-                "调整时钟位置",
-                "可放在顶栏左侧、中间或右侧",
-                "layout:clock:ShowClock"
-            );
             row!("监测显卡", "多显卡设备可选择要显示的 GPU", "gpu");
             row!(
                 "原生 CPU 温度",
@@ -318,12 +324,17 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 },
                 "pawn"
             );
-            row!("音乐来源", "选择优先显示的 Windows 媒体会话", "source");
+            row!("音乐来源", NETEASE_MEDIA_HINT, "source");
+            row!(
+                "音频频谱",
+                "仅在顶栏显示。停止播放后归零，静音 30 秒后播放待机动画",
+                "?ShowSpectrum"
+            );
         }
         8 => {
             row!(
-                "YukiDesk   3.0.0",
-                "Windows 原生桌面顶栏   ·   Rust   /   DirectWrite",
+                concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),
+                "Windows 桌面顶栏   ·   Rust   /   DirectWrite",
                 "repo"
             );
             row!(
@@ -357,6 +368,18 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
     }
     r
 }
+fn clock_rows(rows: &mut Vec<Row>) {
+    rows.push((
+        "显示时钟".into(),
+        "在顶栏显示时间".into(),
+        "?ShowClock".into(),
+    ));
+    rows.push((
+        "时钟位置".into(),
+        "选择顶栏左侧、中间或右侧，调整顺序和显示优先级".into(),
+        "clockPosition".into(),
+    ));
+}
 fn value(s: &Value, id: &str) -> String {
     if let Some(k) = id.strip_prefix('#') {
         let n = s.dec(k);
@@ -369,6 +392,14 @@ fn value(s: &Value, id: &str) -> String {
         return s.str(k).into();
     }
     match id {
+        "clockPosition" => {
+            let zone = s
+                .items("BarLayout")
+                .iter()
+                .find(|v| v.str("Id") == "clock")
+                .map_or(1, |v| v.num("Zone"));
+            ["左侧", "中间", "右侧"][zone.clamp(0, 2) as usize]
+        }
         "drop" => {
             if s.yes("CopyOnFolderDrop") {
                 "复制"
@@ -412,8 +443,10 @@ fn value(s: &Value, id: &str) -> String {
 }
 impl Settings {
     pub fn go(&mut self, p: usize) {
+        self.picker = None;
         self.page = p;
-        self.anim = Some(Instant::now());
+        self.switches = Switches::default();
+        self.input.reset();
         self.scroll = 0.;
         self.index = 0;
         self.query.clear();
@@ -423,14 +456,15 @@ impl Settings {
         self.keys = false;
     }
     pub fn edit(&mut self, id: &str, title: &str, v: &str) {
+        self.input.focus(v.len(), true);
         self.editor = Some(Editor {
             id: id.into(),
             title: title.into(),
             value: v.into(),
-            select: true,
         });
     }
     pub fn hit(&self, x: f32, y: f32) -> String {
+        let x = self.anim.as_ref().map_or(x, |a| a.source_x(x, y));
         self.hits
             .iter()
             .rev()
@@ -449,7 +483,11 @@ impl Settings {
         self.hover == id
     }
     pub fn wheel(&mut self, d: f32) {
-        self.scroll = (self.scroll - d * 60.).clamp(0., self.max)
+        if let Some(picker) = &mut self.picker {
+            picker.wheel(d);
+        } else {
+            self.scroll = (self.scroll - d * 60.).clamp(0., self.max)
+        }
     }
     pub fn selected(&self) -> String {
         self.results.get(self.index).cloned().unwrap_or_default()
@@ -494,30 +532,7 @@ impl Settings {
     }
     fn toggle(&mut self, c: &Canvas, x: f32, y: f32, on: bool, id: &str) {
         let hover = self.add(x - 8., y - 9., 52., 38., id);
-        c.fill(
-            x,
-            y,
-            36.,
-            20.,
-            10.,
-            if on {
-                c.accent
-            } else {
-                mix(c.line, c.fg, if hover { 0.33 } else { 0.12 })
-            },
-        );
-        c.fill(
-            x + if on { 18. } else { 3. },
-            y + 3.,
-            15.,
-            14.,
-            7.,
-            if on && c.bg == 0x1d1d21 {
-                0x522811
-            } else {
-                0xffffff
-            },
-        )
+        self.switches.draw(c, x, y, on, id, hover)
     }
     pub fn draw(&mut self, c: &Canvas, s: &Value, folders: &[String]) {
         self.hits.clear();
@@ -576,21 +591,23 @@ impl Settings {
                 )
             }
             self.button(c, w - 140., 19., 110., "跳过向导", "skip", false);
-            self.button(
-                c,
-                w - 145.,
-                h - 58.,
-                114.,
-                if step == 5 {
-                    "完成设置"
-                } else {
-                    "下一步"
-                },
-                "next",
-                true,
-            );
-            if step > 0 {
-                self.button(c, w - 244., h - 58., 90., "上一步", "back", false)
+            if self.picker.is_none() {
+                self.button(
+                    c,
+                    w - 145.,
+                    h - 58.,
+                    114.,
+                    if step == 5 {
+                        "完成设置"
+                    } else {
+                        "下一步"
+                    },
+                    "next",
+                    true,
+                );
+                if step > 0 {
+                    self.button(c, w - 244., h - 58., 90., "上一步", "back", false)
+                }
             }
             c.text(
                 &format!("第 {} 步，共 6 步", step + 1),
@@ -609,24 +626,24 @@ impl Settings {
                 c.border(14., 76., 168., 37., 11., c.accent, 1., 1.)
             }
             c.icon("\u{e721}", 18., 76., 30., 37., 15., c.sub);
-            c.text(
-                if self.query.is_empty() {
-                    if self.search {
-                        "输入关键词…"
-                    } else {
+            if self.search && self.editor.is_none() && !self.keys {
+                self.input.draw(c, &self.query, [49., 76., 125., 37.], 13.);
+            } else {
+                c.text(
+                    if self.query.is_empty() {
                         "搜索设置     Ctrl F"
-                    }
-                } else {
-                    &self.query
-                },
-                49.,
-                76.,
-                126.,
-                37.,
-                13.,
-                if self.query.is_empty() { c.sub } else { c.fg },
-                false,
-            );
+                    } else {
+                        &self.query
+                    },
+                    49.,
+                    76.,
+                    126.,
+                    37.,
+                    13.,
+                    if self.query.is_empty() { c.sub } else { c.fg },
+                    false,
+                );
+            }
             for (i, (name, icon)) in PAGES.iter().enumerate() {
                 let y = 131. + i as f32 * 44.;
                 let chosen = i == self.page && self.query.is_empty();
@@ -650,7 +667,7 @@ impl Settings {
                 c.text(name, 60., y, 110., 39., 14., fg, chosen)
             }
             c.text(
-                "原生版   ·   3.0.0",
+                env!("CARGO_PKG_VERSION"),
                 27.,
                 h - 52.,
                 150.,
@@ -665,17 +682,10 @@ impl Settings {
             }
             c.icon("\u{e711}", w - 55., 18., 36., 36., 14., c.fg);
         }
-        let duration = s.num("AnimationDurationMs") as f32;
-        if let Some(a) = self.anim {
-            let t = if duration > 0. {
-                (a.elapsed().as_secs_f32() * 1000. / duration).min(1.)
-            } else {
-                1.
-            };
-            if t >= 1. {
-                self.anim = None
-            }
-            c.offset(19. * (1. - t).powi(3), 0.)
+        if let Some(mut picker) = self.picker.take() {
+            picker.draw(self, c, s);
+            self.picker = Some(picker);
+            return;
         }
         let heading = if let Some(step) = guide {
             GUIDE[step].0
@@ -705,7 +715,9 @@ impl Settings {
                         1 => ["theme", "material", "#Scale", "style"].contains(&item.2.as_str()),
                         2 => true,
                         3 => item.2.starts_with("layout:") && !item.2.ends_with(':'),
-                        4 => item.2 != "pawn" && item.2 != "gpu" && item.2 != "source",
+                        4 => {
+                            !matches!(item.2.as_str(), "pawn" | "gpu" | "source" | "?ShowSpectrum")
+                        }
                         _ => ["gpu", "pawn", "source"].contains(&item.2.as_str()),
                     };
                     if allow {
@@ -729,9 +741,14 @@ impl Settings {
             } else if !self.query.is_empty() {
                 for (page, section) in PAGES.iter().enumerate().skip(1) {
                     for (t, desc, id) in rows(page, s, folders, &self.status, &self.note) {
+                        if page == 5 && matches!(id.as_str(), "?ShowClock" | "clockPosition") {
+                            continue;
+                        }
                         let alias = match id.as_str() {
                             "drop" => "拖放 复制 移动 剪切",
+                            "folderView" => "小文件夹 竖向 网格 分页 图标 滚动",
                             "pawn" => "CPU 温度 传感器 驱动",
+                            "source" => "播放器 歌名 封面 媒体控制 Windows 媒体会话",
                             "material" => "液态玻璃 模糊 毛玻璃",
                             "?AutoStart" => "开机自启 启动项",
                             "hotkey" => "热键 唤出",
@@ -773,11 +790,13 @@ impl Settings {
                 )
             }
             c.clip(x - 1., y, width + 2., height);
+            self.switches.clip = Some((y, height));
+            let first_hit = self.hits.len();
             let top = y;
             y -= self.scroll;
             for (i, (t, d, id)) in list.into_iter().enumerate() {
                 if y + 57. >= top && y < end {
-                    let hot = self.add(x, y.max(top), width, (y + 57.).min(end) - y.max(top), &id);
+                    let hot = self.add(x, y, width, 57., &id);
                     let focus = !self.query.is_empty() && self.index == i;
                     c.fill(
                         x,
@@ -806,11 +825,16 @@ impl Settings {
                             if !k.is_empty() {
                                 self.toggle(c, right - 85., y + 18., s.yes(k), &format!("?{k}"))
                             }
-                        } else if id == "drop" {
-                            for (j, text) in ["移动", "复制"].iter().enumerate() {
+                        } else if matches!(id.as_str(), "drop" | "folderView") {
+                            let (choices, key) = if id == "drop" {
+                                (["移动", "复制"], "CopyOnFolderDrop")
+                            } else {
+                                (["竖向", "分页"], "FolderCompact")
+                            };
+                            for (j, text) in choices.iter().enumerate() {
                                 let l = right - 142. + 63. * j as f32;
-                                let selected = s.yes("CopyOnFolderDrop") == (j == 1);
-                                let hot = self.add(l, y + 12., 62., 33., &format!("drop:{j}"));
+                                let selected = s.yes(key) == (j == 1);
+                                let hot = self.add(l, y + 12., 62., 33., &format!("{id}:{j}"));
                                 c.fill(
                                     l,
                                     y + 12.,
@@ -842,7 +866,7 @@ impl Settings {
                                 c.fill(right - 155., y + 20., 16., 16., 8., s.rgb(k))
                             }
                         }
-                        if id != "drop" {
+                        if !matches!(id.as_str(), "drop" | "folderView") {
                             c.icon("\u{e76c}", right - 37., y, 25., 57., 12., c.sub)
                         }
                     }
@@ -850,6 +874,12 @@ impl Settings {
                 y += 60.;
             }
             c.unclip();
+            // 整行和其中的开关、选项都只在可见范围内响应，避免截走向导按钮的点击。
+            for hit in &mut self.hits[first_hit..] {
+                let [_, y, _, h] = hit.r;
+                hit.r[1] = y.max(top);
+                hit.r[3] = ((y + h).min(end) - hit.r[1]).max(0.);
+            }
         }
         c.offset(0., 0.);
         if self.editor.is_some() || self.keys {
@@ -857,34 +887,19 @@ impl Settings {
             c.tint(0., 0., w, h, 18., 0x0a0708, 0.55);
             let (x, y) = (w * 0.5 - 239., h * 0.5 - 95.);
             c.fill(x, y, 478., 190., 18., c.bg);
-            let (title, v, select) = if let Some(e) = &self.editor {
-                (e.title.as_str(), e.value.as_str(), e.select)
+            let (title, v) = if let Some(e) = &self.editor {
+                (e.title.as_str(), e.value.as_str())
             } else {
-                ("按下新的快捷键", "例如 Ctrl + Alt + Y，按 Esc 取消", false)
+                ("按下新的快捷键", "例如 Ctrl + Alt + Y，按 Esc 取消")
             };
             c.text(title, x + 24., y + 13., 425., 44., 16., c.fg, true);
-            c.fill(
-                x + 24.,
-                y + 63.,
-                430.,
-                44.,
-                9.,
-                if select {
-                    mix(c.card, c.accent, 0.15)
-                } else {
-                    c.card
-                },
-            );
-            c.text(
-                &format!("{v}│"),
-                x + 37.,
-                y + 63.,
-                403.,
-                44.,
-                14.,
-                c.fg,
-                false,
-            );
+            c.fill(x + 24., y + 63., 430., 44., 9., c.card);
+            if self.keys {
+                c.text(v, x + 37., y + 63., 403., 44., 14., c.sub, false);
+            } else {
+                self.input.draw(c, v, [x + 37., y + 63., 403., 44.], 14.);
+                self.add(x + 24., y + 63., 430., 44., "edit");
+            }
             self.button(c, x + 252., y + 131., 94., "取消", "cancel", false);
             if !self.keys {
                 self.button(c, x + 358., y + 131., 94., "保存", "accept", true)
@@ -1000,7 +1015,9 @@ impl Settings {
 }
 impl Settings {
     fn landscape(&mut self, c: &Canvas, x: f32, y: f32, w: f32, h: f32, s: &Value) {
-        let dark = c.bg == 0x1d1d21;
+        self.bar_preview(c, [x, y, w, h], s, None);
+    }
+    fn scenery(c: &Canvas, [x, y, w, h]: [f32; 4], dark: bool) {
         let (sky, low, far, near, front, sun) = if dark {
             (0x2f304c, 0xf2a778, 0x9b646f, 0x573f5c, 0x302a40, 0xffdfb2)
         } else {
@@ -1082,10 +1099,26 @@ impl Settings {
             c.stroke(u - size, v, u, v + 2., 1., near);
             c.stroke(u, v + 2., u + size, v - 1., 1., near);
         }
-        let live = self.guide.is_none();
+    }
+    fn bar_preview(
+        &mut self,
+        c: &Canvas,
+        bounds: [f32; 4],
+        s: &Value,
+        position: Option<(&str, usize)>,
+    ) {
+        let [x, y, w, h] = bounds;
+        Self::scenery(c, bounds, c.bg == 0x1d1d21);
+        let live = self.guide.is_none() && position.is_none();
         let mut zones = [vec![], vec![], vec![]];
         for row in s.items("BarLayout") {
             if let Some(&(id, _, key, _)) = MODULES.iter().find(|a| a.0 == row.str("Id")) {
+                if let Some((module, zone)) = position
+                    && id == module
+                {
+                    zones[zone].push(id);
+                    continue;
+                }
                 if !key.is_empty() && !s.yes(key) {
                     continue;
                 }
@@ -1124,6 +1157,18 @@ impl Settings {
                 };
                 let hot =
                     live && self.add(left, y + 14., width, 29., &format!("preview:{target}:{id}"));
+                if position.is_some_and(|(key, _)| key == *id) {
+                    c.border(
+                        left - 2.,
+                        y + 12.,
+                        width + 4.,
+                        33.,
+                        16.5,
+                        0xffffff,
+                        0.95,
+                        2.,
+                    );
+                }
                 c.tint(
                     left,
                     y + 14.,
@@ -1166,6 +1211,9 @@ impl Settings {
                 left += width + 5.;
             }
             offset = left;
+        }
+        if position.is_some() {
+            return;
         }
         let count = MODS.iter().filter(|k| s.yes(k)).count();
         let hot = live && self.add(x + 17., y + h - 43., 181., 28., "page:2");

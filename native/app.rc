@@ -5,7 +5,7 @@
  FILEVERSION @FIELDS@
  PRODUCTVERSION @FIELDS@
  FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x02L
+ FILEFLAGS 0x00L
  FILEOS 0x40004L
  FILETYPE 1
  FILESUBTYPE 0
@@ -15,12 +15,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Akiyuki1130\0"
-            VALUE "FileDescription", "YukiDesk Native Preview\0"
+            VALUE "FileDescription", "YukiDesk\0"
             VALUE "FileVersion", "@VERSION@\0"
             VALUE "InternalName", "YukiDesk\0"
             VALUE "OriginalFilename", "YukiDesk.exe\0"
             VALUE "ProductName", "YukiDesk\0"
-            VALUE "ProductVersion", "@VERSION@\0"
+            VALUE "ProductVersion", "@PRODUCT_VERSION@\0"
         END
     END
     BLOCK "VarFileInfo"

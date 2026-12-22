@@ -129,18 +129,21 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn fill(&self, out: &mut Snapshot) {
+    pub fn fill(&self, out: &mut Snapshot, bar: bool) {
         out.has_session = !self.source.is_empty();
-        out.source.clone_from(&self.source);
-        out.sources.clone_from(&self.sources);
         out.title.clone_from(&self.title);
-        out.artist.clone_from(&self.artist);
         out.track = self.track;
         out.playing = self.timeline.playing;
+        out.cover = self.cover.clone();
+        if bar {
+            return;
+        }
+        out.source.clone_from(&self.source);
+        out.sources.clone_from(&self.sources);
+        out.artist.clone_from(&self.artist);
         out.position = self.timeline.position();
         out.duration = self.timeline.duration;
         out.seekable = self.timeline.seekable && self.track != 0;
-        out.cover = self.cover.clone();
     }
 }
 
@@ -438,6 +441,7 @@ pub(super) fn run(
 ) {
     let mut manager = None;
     let mut watch: Option<SessionWatch> = None;
+    let mut metadata_pending = false;
     let mut probe = Instant::now();
     loop {
         let cmd = match rx.recv_timeout(probe.saturating_duration_since(Instant::now())) {
@@ -462,9 +466,8 @@ pub(super) fn run(
                 }
             }
             Command::Metadata => {
-                if let Some(w) = &watch
-                    && w.read_meta(&state).is_err()
-                {
+                metadata_pending = watch.as_ref().is_some_and(|w| w.read_meta(&state).is_err());
+                if metadata_pending {
                     probe = Instant::now() + Duration::from_secs(4);
                 }
             }
@@ -491,6 +494,7 @@ pub(super) fn run(
                 };
                 if watch.as_ref().map(|w| &w.session) != selected.as_ref() {
                     watch = selected.map(|s| SessionWatch::new(s, &target));
+                    metadata_pending = watch.is_some();
                     let source = watch
                         .as_ref()
                         .and_then(|w| w.session.SourceAppUserModelId().ok())
@@ -505,9 +509,12 @@ pub(super) fn run(
                 }
                 let mut next = 30;
                 if let Some(w) = &watch {
-                    let retry = w.metadata.is_none() || state.lock().unwrap().track == 0;
-                    if retry && w.read_meta(&state).is_err() {
-                        next = 4
+                    if metadata_pending || w.metadata.is_none() || state.lock().unwrap().track == 0
+                    {
+                        metadata_pending = w.read_meta(&state).is_err();
+                        if metadata_pending {
+                            next = 4;
+                        }
                     }
                     if w.metadata.is_none() || w.playback.is_none() || w.timeline.is_none() {
                         next = 4

@@ -13,15 +13,17 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
-    let version = format!(
-        "{}.{}.{}.0",
+    let product_version = format!(
+        "{}.{}.{}",
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
         env!("CARGO_PKG_VERSION_PATCH")
     );
+    let version = format!("{product_version}.0");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let manifest = include_str!("app.manifest").replace("@VERSION@", &version);
     let script = include_str!("app.rc")
+        .replace("@PRODUCT_VERSION@", &product_version)
         .replace("@VERSION@", &version)
         .replace("@FIELDS@", &version.replace('.', ","));
     // 只把简单相对文件名传给资源编译器，兼容含空格或非 ASCII 的工作区路径。

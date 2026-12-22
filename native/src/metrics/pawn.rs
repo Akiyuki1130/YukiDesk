@@ -175,17 +175,7 @@ fn running() -> bool {
 }
 
 pub fn run_temp_slave() {
-    if !super::cpu_is_amd() {
-        return;
-    }
-    // 允许登录时的旧任务先于主程序启动。主程序退出后不再长期占用驱动。
-    for _ in 0..60 {
-        if running() {
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-    if !running() {
+    if !super::cpu_is_amd() || !running() {
         return;
     }
     let Ok(h) = (unsafe {

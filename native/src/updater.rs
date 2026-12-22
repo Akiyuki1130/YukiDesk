@@ -1,4 +1,4 @@
-//! 原生版只接受同架构的 -native- 正式安装包。网络使用 WinHTTP 系统代理和证书策略。
+//! 更新只接受同架构的正式安装包。网络使用 WinHTTP 系统代理和证书策略。
 //! 界面负责定时检查、通知和确认；下载和最终启动均应放到后台调用。
 use serde_json::Value;
 use std::{
@@ -120,8 +120,15 @@ fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, St
             .iter()
             .find(|a| a["name"] == name && a["browser_download_url"] == url)
     };
-    let installer = |v: &str| format!("YukiDesk-Setup-{arch}-native-{v}.exe");
-    let Some(asset) = find(&installer(&long)).or_else(|| find(&installer(version))) else {
+    let Some(asset) = [
+        format!("YukiDesk-Setup-{arch}-{short}.exe"),
+        format!("YukiDesk-Setup-{arch}-{long}.exe"),
+        // 旧发行版使用带 native 的名称。
+        format!("YukiDesk-Setup-{arch}-native-{long}.exe"),
+        format!("YukiDesk-Setup-{arch}-native-{version}.exe"),
+    ]
+    .iter()
+    .find_map(|name| find(name)) else {
         // 仓库还会发布旧版运行时包；它们不属于此更新通道。
         return Ok(None);
     };
@@ -478,14 +485,22 @@ mod tests {
         let asset = |name: &str| json!({"name":name,"size":22,"browser_download_url":format!("https://github.com/{REPO}/releases/download/v3.1.0/{name}")});
         json!({"tag_name":"v3.1.0","draft":false,"prerelease":false,"assets":[
             asset("YukiDesk-Setup-x64-full-3.1.0.0.exe"),asset("YukiDesk-Setup-x64-native-3.1.0.0.exe"),
-            asset("SHA256SUMS-3.1.0.txt")
+            asset("SHA256SUMS-3.1.0.txt"), asset("YukiDesk-Setup-x64-3.1.0.exe")
         ]})
     }
     #[test]
-    fn only_newer_official_native_packages() {
+    fn only_newer_official_packages_with_legacy_name_compatibility() {
         let mut v = mock();
         let r = select(&v, "3.0.9", "x64").unwrap().unwrap();
-        assert_eq!(r.name, "YukiDesk-Setup-x64-native-3.1.0.0.exe");
+        assert_eq!(r.name, "YukiDesk-Setup-x64-3.1.0.exe");
+        v["assets"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            select(&v, "3.0.9", "x64").unwrap().unwrap().name,
+            "YukiDesk-Setup-x64-native-3.1.0.0.exe"
+        );
+        let mut previous_runtime = v.clone();
+        previous_runtime["assets"].as_array_mut().unwrap().remove(1);
+        assert!(select(&previous_runtime, "3.0.0", "x64").unwrap().is_none());
         assert!(select(&v, "3.1.0.0", "x64").unwrap().is_none());
         assert!(select(&v, "3.0.0", "arm64").unwrap().is_none());
         v["prerelease"] = json!(true);
@@ -499,6 +514,7 @@ mod tests {
     #[test]
     fn reject_unbound_assets_and_missing_digest() {
         let mut v = mock();
+        v["assets"].as_array_mut().unwrap().pop();
         v["assets"][2]["browser_download_url"] = json!("https://example.org/manifest");
         assert!(select(&v, "3.0.0", "x64").is_err());
         v["assets"][1]["digest"] = json!(format!("sha256:{}", "a".repeat(64)));

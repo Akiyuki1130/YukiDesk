@@ -1,6 +1,7 @@
 //! 只在界面线程切换状态。网络、SHA-256、驱动检查、UAC、安装器等待均在后台进行。
 use crate::{
     metrics, os,
+    settings::Picker,
     updater::{self, Release},
 };
 use std::{
@@ -84,7 +85,7 @@ impl Jobs {
     fn check(&mut self, automatic: bool) {
         self.phase = Phase::Checking;
         self.automatic = automatic;
-        self.note = "正在检查原生版更新…".into();
+        self.note = "正在检查更新…".into();
         self.update_rx = Some(background("YukiDesk Check", |tx| {
             let _ = tx.send(UpdateEvent::Checked(updater::check()));
         }));
@@ -126,7 +127,9 @@ impl Jobs {
                 }
             }
             UpdateEvent::Checked(Ok(None)) => {
-                self.note = format!("v{} 已是最新原生版", env!("CARGO_PKG_VERSION"));
+                self.release = None;
+                self.downloaded = None;
+                self.note = format!("v{} 已是最新版本", env!("CARGO_PKG_VERSION"));
                 if self.automatic {
                     return;
                 }
@@ -211,12 +214,70 @@ impl Jobs {
         self.notices.pop_front()
     }
 
+    pub fn picker(&self, id: &str) -> Option<Picker> {
+        match id {
+            "pawn" if self.pawn_rx.is_none() => {
+                let mut p = Picker::new(id, "原生 CPU 温度");
+                p.add(
+                    "check",
+                    "检查安装状态",
+                    "检测 AMD 处理器和 PawnIO 组件",
+                    false,
+                );
+                p.add(
+                    "download",
+                    "下载并配置 PawnIO",
+                    "安装前核验数字签名，配置时可能需要管理员权限",
+                    false,
+                );
+                p.add(
+                    "local",
+                    "选择本地安装包",
+                    "使用已下载的 PawnIO_setup.exe",
+                    false,
+                );
+                if let Some(error) = &self.last_error {
+                    p.add("error", "查看上次错误", compact(error), false);
+                }
+                Some(p)
+            }
+            "update" if !self.exit && self.phase == Phase::Idle => {
+                let r = self.release.as_ref()?;
+                let mut p = Picker::new(id, &format!("YukiDesk v{}", r.version));
+                let action = |name: &str| format!("{name}:{}", r.version);
+                if self.downloaded.is_some() {
+                    p.add(
+                        action("install"),
+                        "安装更新",
+                        "确认后重新校验安装包，启动安装程序时退出 YukiDesk",
+                        false,
+                    );
+                } else {
+                    p.add(
+                        action("download"),
+                        "下载安装包",
+                        "下载完成后自动校验",
+                        false,
+                    );
+                }
+                p.add(action("notes"), "查看发行说明", "查看此版本的改动", false);
+                if self.downloaded.is_some() {
+                    p.add(action("later"), "稍后安装", "保留已下载的安装包", false);
+                } else {
+                    p.add(action("check"), "重新检查", "再次检查可用的正式版本", false);
+                }
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
     /// 启动任务后，调用方每次 poll 后也检查 should_exit。
-    pub fn update(&mut self, hwnd: HWND) -> bool {
+    pub fn update(&mut self, hwnd: HWND, choice: Option<&str>) -> bool {
         if self.exit {
             return true;
         }
-        if self.phase == Phase::Downloading {
+        if self.phase == Phase::Downloading && choice.is_none() {
             if let Some(r) = &self.release {
                 r.cancel();
                 self.phase = Phase::Cancelling;
@@ -224,20 +285,16 @@ impl Jobs {
             }
         } else if self.phase == Phase::Idle {
             if let Some(r) = &self.release {
+                // 选择页停留期间可能已完成自动检查或下载，旧选项不能触发新任务。
+                let Some((action, version)) = choice.and_then(|v| v.split_once(':')) else {
+                    return false;
+                };
+                if version != r.version {
+                    return false;
+                }
                 let ready = self.downloaded.is_some();
-                let action = if ready {
-                    "安装更新"
-                } else {
-                    "下载安装包"
-                };
-                let label = format!("{action} · v{}", r.version);
-                let options = if ready {
-                    vec![label.as_str(), "查看发行说明", "稍后安装"]
-                } else {
-                    vec![label.as_str(), "查看发行说明", "重新检查"]
-                };
-                match os::menu(hwnd, &options) {
-                    1 if ready => {
+                match action {
+                    "install" if ready => {
                         if os::confirm(
                             hwnd,
                             &format!("现在安装 v{}？安装器启动后 YukiDesk 将退出。", r.version),
@@ -245,8 +302,8 @@ impl Jobs {
                             self.install();
                         }
                     }
-                    1 => self.download(),
-                    2 => {
+                    "download" if !ready => self.download(),
+                    "notes" => {
                         let text = if r.notes.is_empty() {
                             "此版本未提供发行说明。".into()
                         } else {
@@ -254,31 +311,27 @@ impl Jobs {
                         };
                         os::notice(hwnd, &format!("YukiDesk v{}\n\n{text}", r.version))
                     }
-                    3 if !ready => {
+                    "check" if !ready => {
                         self.release = None;
                         self.check(false)
                     }
                     _ => (),
                 }
-            } else {
+            } else if choice.is_none() {
                 self.check(false)
             }
         }
         false
     }
 
-    pub fn pawn(&mut self, hwnd: HWND) {
+    pub fn pawn(&mut self, hwnd: HWND, choice: Option<&str>) {
         if self.pawn_rx.is_some() {
             return;
         }
-        let mut items = vec!["检查安装状态", "下载并配置 PawnIO", "选择本地安装包…"];
-        if self.last_error.is_some() {
-            items.push("查看上次错误")
-        }
-        let selection = os::menu(hwnd, &items);
-        let local = match selection {
-            1 | 2 => None,
-            3 => {
+        let check_only = choice == Some("check");
+        let local = match choice {
+            Some("check" | "download") => None,
+            Some("local") => {
                 let Some(path) = os::select(hwnd, false, false) else {
                     return;
                 };
@@ -291,7 +344,7 @@ impl Jobs {
                 }
                 Some(path)
             }
-            4 => {
+            Some("error") => {
                 if let Some(e) = &self.last_error {
                     os::notice(hwnd, e)
                 }
@@ -299,7 +352,7 @@ impl Jobs {
             }
             _ => return,
         };
-        if selection != 1
+        if !check_only
             && !os::confirm(
                 hwnd,
                 "配置 AMD 原生温度监测？如需安装 PawnIO 或启动本次温度读取，Windows 会请求管理员授权。",
@@ -310,7 +363,7 @@ impl Jobs {
         self.status = "正在检查温度组件…".into();
         self.last_error = None;
         self.pawn_rx = Some(background("YukiDesk PawnIO", move |tx| {
-            let result = if selection == 1 {
+            let result = if check_only {
                 Ok(if !metrics::cpu_is_amd() {
                     "此功能仅支持部分 AMD 处理器"
                 } else if metrics::pawn_installed() {
@@ -349,6 +402,14 @@ impl Drop for Jobs {
 mod tests {
     use super::*;
     #[test]
+    fn stale_update_choices_do_not_start_a_new_check() {
+        let mut jobs = Jobs::default();
+        assert!(jobs.picker("update").is_none());
+        assert!(!jobs.update(HWND::default(), Some("download:3.1.0")));
+        assert_eq!(jobs.phase, Phase::Idle);
+        assert!(jobs.update_rx.is_none());
+    }
+    #[test]
     fn automatic_check_is_delayed_and_opt_out_prevents_network() {
         let mut jobs = Jobs::default();
         let start = Instant::now();
@@ -369,8 +430,10 @@ mod tests {
     #[test]
     fn progress_does_not_mask_final_error() {
         let mut jobs = Jobs::default();
+        assert_eq!(jobs.picker("pawn").unwrap().items.len(), 3);
         let (tx, rx) = mpsc::channel();
         jobs.pawn_rx = Some(rx);
+        assert!(jobs.picker("pawn").is_none());
         tx.send(PawnEvent::Progress("检查".into())).unwrap();
         tx.send(PawnEvent::Finished(Err("组件异常".repeat(12))))
             .unwrap();
@@ -378,5 +441,9 @@ mod tests {
         assert!(jobs.pawn_rx.is_none());
         assert!(jobs.status.chars().count() <= 29);
         assert_eq!(jobs.last_error, Some("组件异常".repeat(12)));
+        assert_eq!(
+            jobs.picker("pawn").unwrap().items.last().unwrap().value,
+            "error"
+        );
     }
 }

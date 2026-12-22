@@ -11,7 +11,8 @@ pub use drop_target::DropTarget;
 mod panel;
 mod shell;
 pub use panel::Panel;
-pub use shell::preload;
+pub use shell::Preloader;
+pub(super) const PRELOAD_SCAN: usize = 96;
 
 pub const BIN: &str = "shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
 pub const WM_DRAG: u32 = WM_APP + 120;
