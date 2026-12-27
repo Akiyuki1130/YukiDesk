@@ -25,17 +25,105 @@ pub(crate) fn paste(hwnd: HWND) -> String {
     }
 }
 fn group(s: &Value) -> Value {
-    Value::Array(MODS.iter().map(|k| s[*k].clone()).collect())
+    let mut obj = serde_json::Map::new();
+    for k in MODS {
+        obj.insert(k.into(), s[k].clone());
+    }
+    for k in [
+        "BarLayout",
+        "CombinePerfModules",
+        "ShowClock",
+        "ShowSeconds",
+        "ShowDate",
+        "ShowWeekday",
+        "ShowClockHolidays",
+        "AmbientVolume",
+        "SecondTimeZoneId",
+        "ShowSpectrum",
+        "SpectrumStyle",
+        "SpectrumIdleAnimation",
+        "ShowBattery",
+        "PreferredMediaSource",
+        "ClipboardHistoryEnabled",
+        "CpuAlertTemp",
+        "MonitorGpuLuid",
+        "CopyOnFolderDrop",
+        "FolderCompact",
+        "SingleClickSelect",
+        "TrackRecentDesktopTargets",
+        "RevealOnTopEdge",
+        "RevealEdgeDwellMs",
+        "RevealWithHotkey",
+        "RevealHotkeyKey",
+        "RevealHotkeyModifiers",
+        "RevealDurationSeconds",
+        "RevealOnPointerScreen",
+        "RevealDisplayName",
+        "EdgeExcludedApps",
+        "ReserveDesktopSpace",
+        "DesktopSpaceHeight",
+        "EcoWhenCovered",
+        "HoverCloseDelayMs",
+        "AnimationDurationMs",
+        "WallpaperFadeDurationMs",
+        "GlassMaxFps",
+        "ShowInScreenCapture",
+        "WallpaperOnlyCapture",
+        "FreezePanelGlass",
+        "BarDisplayMode",
+        "SyncDirectory",
+        "SpotlightEnabled",
+        "MicMuteHotkeyEnabled",
+        "GpuAccel",
+        "SettingsThemeMode",
+        "ThemePreset",
+        "AccentSource",
+        "BarStyle",
+        "CapsuleRadius",
+        "BarDensity",
+        "UiFontFamily",
+        "PillMaterial",
+        "GlassStyle",
+        "GlassFrost",
+        "Scale",
+        "ThemeColor",
+        "ThemeTextColor",
+        "ThemeOpacity",
+        "BorderEnabled",
+        "BorderColor",
+        "BorderThickness",
+        "BorderOpacity",
+        "BarBgColor",
+        "BarBgOpacity",
+        "GlassBlurRadius",
+        "GlassOpacity",
+        "GlassTintOpacity",
+        "GlassGapFill",
+        "GlassRim",
+        "GlassRefraction",
+        "GlassChroma",
+        "GlassTint",
+        "FollowCapsuleBackground",
+    ] {
+        obj.insert(k.into(), s[k].clone());
+    }
+    Value::Object(obj)
 }
 fn restore(s: &mut Value, v: &Value) {
-    for (i, k) in MODS.iter().enumerate() {
-        s[*k] = v[i].clone()
+    if let Some(map) = v.as_object() {
+        for (k, val) in map {
+            s[k] = val.clone();
+        }
+    } else {
+        for (i, k) in MODS.iter().enumerate() {
+            s[*k] = v[i].clone()
+        }
     }
 }
 fn limits(k: &str) -> (f64, f64, bool) {
     match k {
-        "FocusMinutes" => (1., 120., true),
-        "BreakMinutes" => (1., 60., true),
+        "AmbientVolume" => (0., 100., true),
+        "CpuAlertTemp" => (50., 105., true),
         "DesktopSpaceHeight" => (32., 200., true),
         "RevealEdgeDwellMs" => (0., 1500., true),
         "RevealDurationSeconds" => (1., 30., true),
@@ -48,6 +136,106 @@ fn limits(k: &str) -> (f64, f64, bool) {
         "GlassOpacity" | "ThemeOpacity" => (0.05, 1., false),
         _ => (0., 1., false),
     }
+}
+/// 在保持原色相的前提下，沿着更亮或更暗两个方向微调明度/饱和度，使与 `pair_rgb` 的对比度达到 `target`（默认 4.5:1）。
+fn calibrate_against(cur: u32, pair_rgb: u32, target: f32) -> u32 {
+    if draw::wcag_contrast(cur, pair_rgb) >= target {
+        return cur;
+    }
+    let (h, s, v) = draw::rgb_to_hsv(cur);
+    let search_dir = |brighter: bool| -> Option<(u32, f32)> {
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        let sample = |t: f32| -> u32 {
+            if brighter {
+                // 先提明度至 1.0，再适度降饱和趋向白
+                let nv = v + (1. - v) * (t * 1.4).min(1.);
+                let ns = s * (1. - ((t - 0.55).max(0.) / 0.45));
+                draw::hsv_to_rgb(h, ns.clamp(0., 1.), nv.clamp(0., 1.))
+            } else {
+                let nv = v * (1. - t);
+                let ns = (s + (1. - s) * 0.25 * t).clamp(0., 1.);
+                draw::hsv_to_rgb(h, ns, nv.clamp(0., 1.))
+            }
+        };
+        let end_rgb = sample(1.0);
+        if draw::wcag_contrast(end_rgb, pair_rgb) < target {
+            return None;
+        }
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            if draw::wcag_contrast(sample(mid), pair_rgb) >= target {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some((sample(hi), hi))
+    };
+    match (search_dir(true), search_dir(false)) {
+        (Some((c1, d1)), Some((c2, d2))) => {
+            if d1 <= d2 {
+                c1
+            } else {
+                c2
+            }
+        }
+        (Some((c1, _)), None) => c1,
+        (None, Some((c2, _))) => c2,
+        (None, None) => {
+            if draw::wcag_contrast(0xffffff, pair_rgb) >= draw::wcag_contrast(0x000000, pair_rgb) {
+                0xffffff
+            } else {
+                0x000000
+            }
+        }
+    }
+}
+/// 大小写不敏感地对敏感环境变量（含 JSON 双反斜杠转义形式）做脱敏替换。
+fn replace_ascii_ci(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle.len() > input.len() {
+        return input.to_owned();
+    }
+    let hay_lower = input.to_lowercase();
+    let needle_lower = needle.to_lowercase();
+    if hay_lower.len() != input.len() {
+        return input.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = hay_lower[cursor..].find(&needle_lower) {
+        let abs = cursor + pos;
+        if input.is_char_boundary(abs) && input.is_char_boundary(abs + needle.len()) {
+            out.push_str(&input[cursor..abs]);
+            out.push_str(replacement);
+            cursor = abs + needle.len();
+        } else {
+            break;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+fn redact_env_tokens(mut text: String) -> String {
+    for (var, placeholder) in [
+        ("OneDriveCommercial", "%OneDriveCommercial%"),
+        ("OneDriveConsumer", "%OneDrive%"),
+        ("OneDrive", "%OneDrive%"),
+        ("USERPROFILE", "%USERPROFILE%"),
+        ("COMPUTERNAME", "%COMPUTERNAME%"),
+        ("USERNAME", "%USERNAME%"),
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && val.len() >= 2
+        {
+            let escaped = val.replace('\\', "\\\\");
+            if escaped != val {
+                text = replace_ascii_ci(&text, &escaped, placeholder);
+            }
+            text = replace_ascii_ci(&text, &val, placeholder);
+        }
+    }
+    text
 }
 impl App {
     fn settings_canvas(
@@ -63,11 +251,13 @@ impl App {
         let (area, _) = self.menu_screen(anchor);
         let available_w = area.right - area.left;
         let available_h = area.bottom - area.top;
+        let base_w = self.store.s.dec("SettingsWidth").clamp(780., 1600.);
+        let base_h = self.store.s.dec("SettingsHeight").clamp(560., 1100.);
         let dpi = dpi
-            .min((available_w - 12).max(1) as f32 / 900.)
-            .min((available_h - 12).max(1) as f32 / 642.);
-        let w = (900. * dpi).round() as i32;
-        let h = (642. * dpi).round() as i32;
+            .min((available_w - 12).max(1) as f32 / base_w)
+            .min((available_h - 12).max(1) as f32 / base_h);
+        let w = (base_w * dpi).round() as i32;
+        let h = (base_h * dpi).round() as i32;
         let point = if center {
             POINT {
                 x: area.left + (available_w - w) / 2,
@@ -180,7 +370,7 @@ impl App {
         self.ui.keys = false;
         self.begin_settings_motion(true);
         if self.prefs_motion.is_some() {
-            self.present_settings();
+            self.present_settings(false);
         } else {
             self.finish_hide_settings();
         }
@@ -192,6 +382,8 @@ impl App {
         }
         self.prefs_motion = None;
         self.view = None;
+        self.ui.clear_preview_cache();
+        settings::clear_scenery_cache();
         self.configure();
     }
     pub fn draw_settings(&mut self) {
@@ -201,20 +393,20 @@ impl App {
         if let Some(c) = &mut self.view {
             self.ui.status.clone_from(&self.jobs.status);
             self.ui.note.clone_from(&self.jobs.note);
-            c.theme(os::dark(self.store.s.num("SettingsThemeMode")));
+            apply_canvas_theme(c, &self.store.s);
             if let Err(e) = self.ui.render(c, &self.store.s, &self.folders) {
                 log(e);
                 self.ui.stop_motion();
                 return;
             }
             self.ui.sync_input(self.prefs, false);
-            self.present_settings()
+            self.present_settings(true)
         }
     }
     pub fn animate_settings(&mut self) {
         let Some(c) = &self.view else { return };
         if self.settings_closing() || !self.ui.needs_frame() {
-            self.present_settings();
+            self.present_settings(false);
             return;
         }
         if !self.ui.animating() {
@@ -227,9 +419,9 @@ impl App {
             self.draw_settings();
             return;
         }
-        self.present_settings()
+        self.present_settings(true)
     }
-    fn present_settings(&mut self) {
+    fn present_settings(&mut self, pixels_changed: bool) {
         let Some(c) = &self.view else { return };
         let (position, alpha) = if let Some(motion) = &mut self.prefs_motion {
             let (position, alpha, done) = motion.frame(Instant::now(), c.dpi);
@@ -251,7 +443,12 @@ impl App {
                 255,
             )
         };
-        if let Err(e) = c.present(self.prefs, position, alpha) {
+        let res = if pixels_changed {
+            c.present(self.prefs, position, alpha)
+        } else {
+            c.reposition(self.prefs, position, alpha)
+        };
+        if let Err(e) = res {
             log(e)
         }
     }
@@ -275,13 +472,10 @@ impl App {
                 return;
             };
             if !(min..=max).contains(&n) || (int && n.fract() != 0.) {
-                os::notice(
-                    self.prefs,
-                    &format!(
-                        "请输入 {min} 到 {max} 之间的{}。",
-                        if int { "整数" } else { "数值" }
-                    ),
-                );
+                self.ui.notify(format!(
+                    "请输入 {min} 到 {max} 之间的{}",
+                    if int { "整数" } else { "数值" }
+                ));
                 self.ui.editor = Some(e);
                 return;
             }
@@ -293,11 +487,23 @@ impl App {
         } else if let Some(k) = id.strip_prefix('$') {
             let t = val.trim_start_matches('#');
             if t.len() != 6 || !t.bytes().all(|c| c.is_ascii_hexdigit()) {
-                os::notice(self.prefs, "请输入六位颜色值，例如 #F5A57B。");
+                self.ui.notify("请输入六位颜色值，例如 #F5A57B");
                 self.ui.editor = Some(e);
                 return;
             }
             self.store.s[k] = format!("#{}", t.to_uppercase()).into()
+        } else if id == "syncDir" {
+            if !val.is_empty() && !std::path::Path::new(val).is_dir() {
+                self.ui.notify("该目录不存在，请先创建或选择现有目录");
+                self.ui.editor = Some(e);
+                return;
+            }
+            self.store.s["SyncDirectory"] = val.into();
+            self.ui.notify(if val.is_empty() {
+                "已关闭配置云同步目录"
+            } else {
+                "已设置云同步目录，保存配置时将自动镜像"
+            });
         } else if id == "exclude" {
             self.store.s["EdgeExcludedApps"] = Value::Array(
                 val.split([',', '，', ';', '；'])
@@ -377,6 +583,41 @@ impl App {
             )
         } else if let Some(k) = id.strip_prefix('$') {
             self.ui.edit(id, "颜色    #RRGGBB", s.str(k))
+        } else if let Some(swatch) = id.strip_prefix("swatch:") {
+            let mut msg = None;
+            if let Some(e) = self.ui.editor.as_mut() {
+                if swatch == "wallpaper" {
+                    if let Some(rgb) = crate::glass::wallpaper_dominant_color() {
+                        e.value = format!("#{:06X}", rgb & 0xffffff);
+                        msg = Some(format!("已吸取桌面壁纸主色 {}", e.value));
+                    } else {
+                        msg = Some("当前未检测到桌面壁纸".into());
+                    }
+                } else if swatch == "calibrate" {
+                    let cur = u32::from_str_radix(e.value.trim().trim_start_matches('#'), 16)
+                        .unwrap_or(0xffb995);
+                    let pair_rgb = if e.id == "$ThemeTextColor" {
+                        s.rgb("ThemeColor")
+                    } else {
+                        s.rgb("ThemeTextColor")
+                    };
+                    let calibrated = calibrate_against(cur, pair_rgb, 4.5);
+                    e.value = format!("#{:06X}", calibrated & 0xffffff);
+                    let ratio = draw::wcag_contrast(calibrated, pair_rgb);
+                    msg = Some(format!("已按 WCAG 对比度校准为 {} ({ratio:.1}:1)", e.value));
+                } else {
+                    e.value = swatch.to_owned();
+                }
+            }
+            self.ui.focus_editor_end();
+            if let Some(m) = msg {
+                self.ui.notify(m);
+            }
+        } else if let Some(rest) = id.strip_prefix("qlayout:") {
+            if let Some((mod_id, op)) = rest.split_once(':') {
+                settings::Picker::apply(&format!("layout:{mod_id}:"), op, s);
+                self.ui.notify("已更新顶栏布局");
+            }
         } else if let Some(t) = id.strip_prefix("preview:") {
             if let Some((page, _)) = t.split_once(':') {
                 self.ui.go(page.parse().unwrap_or(0));
@@ -401,6 +642,109 @@ impl App {
         } else {
             match id {
                 "search" => self.ui.focus_search(),
+                "clearSearch" => {
+                    self.ui.query.clear();
+                    self.ui.scroll = 0.;
+                    self.ui.index = 0;
+                }
+                "previewBg" => {
+                    self.ui.preview_real_wp = !self.ui.preview_real_wp;
+                }
+                "toggleAdvancedGlass" => {
+                    self.ui.advanced_glass = !self.ui.advanced_glass;
+                }
+                "resetPage" => {
+                    let def = config::defaults(&self.store.root);
+                    let keys: &[&str] = match self.ui.page {
+                        1 => &[
+                            "RevealOnTopEdge",
+                            "RevealEdgeDwellMs",
+                            "EdgeExcludedApps",
+                            "RevealWithHotkey",
+                            "RevealHotkeyKey",
+                            "RevealHotkeyModifiers",
+                            "RevealDurationSeconds",
+                            "RevealOnPointerScreen",
+                            "RevealDisplayName",
+                            "ReserveDesktopSpace",
+                            "DesktopSpaceHeight",
+                            "EcoWhenCovered",
+                            "HoverCloseDelayMs",
+                            "AnimationDurationMs",
+                            "ShowInScreenCapture",
+                            "WallpaperOnlyCapture",
+                            "FreezePanelGlass",
+                            "BarDisplayMode",
+                            "SyncDirectory",
+                            "SpotlightEnabled",
+                            "MicMuteHotkeyEnabled",
+                            "GpuAccel",
+                        ],
+                        2 => &[
+                            "SettingsThemeMode",
+                            "ThemePreset",
+                            "AccentSource",
+                            "BarStyle",
+                            "CapsuleRadius",
+                            "BarDensity",
+                            "UiFontFamily",
+                            "PillMaterial",
+                            "Scale",
+                            "FollowCapsuleBackground",
+                            "GlassStyle",
+                            "GlassFrost",
+                            "ThemeTextColor",
+                            "ThemeColor",
+                            "ThemeOpacity",
+                            "BorderEnabled",
+                            "BorderColor",
+                            "BorderThickness",
+                            "BorderOpacity",
+                            "BarBgColor",
+                            "BarBgOpacity",
+                            "GlassBlurRadius",
+                            "GlassOpacity",
+                            "GlassTintOpacity",
+                            "GlassGapFill",
+                            "GlassRim",
+                            "GlassRefraction",
+                            "GlassChroma",
+                            "GlassMaxFps",
+                            "WallpaperFadeDurationMs",
+                            "GlassTint",
+                        ],
+                        3 => &[
+                            "CopyOnFolderDrop",
+                            "FolderCompact",
+                            "ShowFolders",
+                            "SingleClickSelect",
+                        ],
+                        4 => &["ShowFavorites", "TrackRecentDesktopTargets"],
+                        5 => &["BarLayout", "CombinePerfModules", "ShowClock"],
+                        6 => &[
+                            "ShowSeconds",
+                            "ShowDate",
+                            "ShowWeekday",
+                            "ShowClockHolidays",
+                            "AmbientVolume",
+                            "SecondTimeZoneId",
+                            "MonitorGpuLuid",
+                            "ShowSpectrum",
+                            "SpectrumStyle",
+                            "SpectrumIdleAnimation",
+                            "ShowBattery",
+                            "PreferredMediaSource",
+                            "ClipboardHistoryEnabled",
+                            "CpuAlertTemp",
+                        ],
+                        _ => &[],
+                    };
+                    for k in keys {
+                        s[*k] = def[*k].clone();
+                    }
+                    config::normalize(s, &self.store.root);
+                    self.ui.notify("已恢复本页默认设置（Ctrl+Z 可撤销）");
+                }
                 "cancel" => {
                     self.ui.editor = None;
                     self.ui.keys = false
@@ -450,6 +794,89 @@ impl App {
                         restore(s, &v)
                     }
                 }
+                "syncDir" => {
+                    if let Some(dir) = os::select(h, true, false) {
+                        let path = dir.to_string_lossy().into_owned();
+                        s["SyncDirectory"] = path.into();
+                        self.ui.notify("已绑定配置云同步目录，保存时自动镜像");
+                    } else if !s.str("SyncDirectory").is_empty() {
+                        self.ui.edit(
+                            id,
+                            "配置云同步目录    清空内容并保存可关闭同步",
+                            s.str("SyncDirectory"),
+                        );
+                    }
+                }
+                "exportDiag" => {
+                    if let Some(mut dst) =
+                        os::select_with_name(h, false, true, "YukiDesk-diagnostics.json")
+                    {
+                        if dst.extension().is_none() {
+                            dst.set_extension("json");
+                        }
+                        let mut redacted = config::export(&self.store.s, false);
+                        if let Some(map) = redacted.as_object_mut() {
+                            for key in ["SyncDirectory", "WeatherCity"] {
+                                if map.get(key).and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+                                {
+                                    map.insert(key.into(), json!("<redacted>"));
+                                }
+                            }
+                            for key in [
+                                "EdgeExcludedApps",
+                                "AppScenes",
+                                "Todos",
+                                "Countdowns",
+                                "PluginSettings",
+                            ] {
+                                if let Some(v) = map.get(key) {
+                                    let count = v
+                                        .as_array()
+                                        .map(|a| a.len())
+                                        .or_else(|| v.as_object().map(|o| o.len()))
+                                        .unwrap_or(0);
+                                    map.insert(key.into(), json!(format!("<redacted:{count}>")));
+                                }
+                            }
+                        }
+                        let mons: Vec<Value> = os::monitors()
+                            .into_iter()
+                            .map(|(name, r)| {
+                                json!({
+                                    "device": name,
+                                    "rect": [r.left, r.top, r.right, r.bottom],
+                                    "dpi": os::dpi_for_rect(r),
+                                })
+                            })
+                            .collect();
+                        let report = json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "arch": std::env::consts::ARCH,
+                            "gpuBackend": render_gpu::backend_status(),
+                            "dcompActive": self.bar_dcomp.is_some(),
+                            "monitors": mons,
+                            "perf": {
+                                "barPaints": draw::perf::BAR_PAINTS.load(std::sync::atomic::Ordering::Relaxed),
+                                "bitmapCreates": draw::perf::BITMAP_CREATES.load(std::sync::atomic::Ordering::Relaxed),
+                                "bitmapHits": draw::perf::BITMAP_HITS.load(std::sync::atomic::Ordering::Relaxed),
+                                "ulwFull": draw::perf::ULW_FULL.load(std::sync::atomic::Ordering::Relaxed),
+                                "ulwRepos": draw::perf::ULW_REPOS.load(std::sync::atomic::Ordering::Relaxed),
+                            },
+                            "settings": redacted,
+                        });
+                        let body = redact_env_tokens(
+                            serde_json::to_string_pretty(&report).unwrap_or_default(),
+                        );
+                        match fs::write(&dst, body) {
+                            Ok(()) => self.ui.notify("已导出脱敏诊断报告"),
+                            Err(e) => os::notice(h, &format!("导出诊断报告失败：\n{e}")),
+                        }
+                    }
+                }
+                "gpuInfo" => {
+                    os::copy_text(h, &render_gpu::backend_status());
+                    self.ui.notify("已复制图形渲染后端信息");
+                }
                 "exclude" => {
                     let val = s
                         .items("EdgeExcludedApps")
@@ -466,12 +893,18 @@ impl App {
                         unsafe { PostQuitMessage(0) }
                     }
                 }
-                "data" => os::open(&self.store.dir.to_string_lossy()),
-                "repo" => os::open("https://github.com/Akiyuki1130/YukiDesk"),
-                "site" => os::open("https://akiyuki.cn/post/yukidesk-desktop-bar"),
+                "data" => {
+                    let _ = self.open_target(self.store.dir.to_string_lossy().into_owned(), false);
+                }
+                "repo" => {
+                    let _ = self.open_target("https://github.com/Akiyuki1130/YukiDesk".into(), false);
+                }
+                "site" => {
+                    let _ = self.open_target("https://akiyuki.cn/post/yukidesk-desktop-bar".into(), false);
+                }
                 "license" => os::notice(
                     h,
-                    "YukiDesk\n\n拼音数据来自 Unicode Unihan 17.0.0。\nAMDFamily17 来自 PawnIO.Modules，适用 LGPL-2.1。\n使用 windows-rs、serde_json 等开源库。详见安装目录的第三方声明。",
+                    "YukiDesk\n\n拼音数据来自 Unicode Unihan 17.0.0。\nAMDFamily17 来自 PawnIO.Modules，适用 LGPL-2.1。\n环境音素材来自 Blanket / Freesound / SoundBible（CC BY 4.0 / Public Domain / CC0）。\n使用 windows-rs、serde_json 等开源库。详见安装目录的第三方声明。",
                 ),
                 _ => {}
             }
@@ -479,7 +912,7 @@ impl App {
         if self.store.s != before {
             self.ui.track_switches(&before, &self.store.s);
             if !matches!(id, "undo" | "redo") && group(&before) != group(&self.store.s) {
-                if self.ui.page == 0 && self.ui.guide.is_none() {
+                if self.ui.guide.is_none() {
                     self.ui.undo.push(group(&before));
                     if self.ui.undo.len() > 30 {
                         self.ui.undo.remove(0);
@@ -547,10 +980,13 @@ impl App {
         }
         if self.ui.editor.is_some() || self.ui.search {
             if v == VK_ESCAPE {
-                self.ui.editor = None;
-                self.ui.search = false;
-                self.ui.query.clear();
-                self.ui.scroll = 0.;
+                if self.ui.editor.is_some() {
+                    self.ui.editor = None;
+                } else {
+                    self.ui.search = false;
+                    self.ui.query.clear();
+                    self.ui.scroll = 0.;
+                }
                 self.draw_settings();
                 return;
             }
@@ -561,6 +997,19 @@ impl App {
                     self.ui.selected()
                 };
                 self.action(&id);
+                return;
+            }
+            if ctrl && v == VK_C {
+                if let Some(text) = self.ui.selected_text() {
+                    os::copy_text(self.prefs, &text);
+                }
+                return;
+            }
+            if ctrl && v == VK_X {
+                if let Some(text) = self.ui.cut_selected() {
+                    os::copy_text(self.prefs, &text);
+                    self.draw_settings();
+                }
                 return;
             }
             if ctrl && v == VK_V {
@@ -604,6 +1053,77 @@ impl App {
             }
         }
     }
+    fn preview_slider_at(
+        &mut self,
+        key: &str,
+        track_x: f32,
+        track_w: f32,
+        start_val: f64,
+        start_x: f32,
+        mouse_x: f32,
+    ) {
+        let Some((min, max, is_int)) = settings::slider_spec(key) else {
+            return;
+        };
+        let mut raw = if down(VK_SHIFT) {
+            // Shift 5x 精细微调模式
+            let delta = ((mouse_x - start_x) / track_w.max(1.)) as f64 * (max - min) * 0.2;
+            (start_val + delta).clamp(min, max)
+        } else {
+            let frac = ((mouse_x - track_x) / track_w.max(1.)).clamp(0., 1.) as f64;
+            min + (max - min) * frac
+        };
+        // Scale 滑块在 1.00 / 1.25 常用档位提供轻微磁吸停靠
+        if key == "Scale" && !down(VK_SHIFT) {
+            for snap in [1.0, 1.25] {
+                if (raw - snap).abs() <= 0.015 {
+                    raw = snap;
+                }
+            }
+        }
+        let next = if is_int {
+            Value::from(raw.round() as i64)
+        } else {
+            Value::from((raw * 100.).round() / 100.)
+        };
+        if self.store.s[key] != next {
+            self.store.s[key] = next.clone();
+            self.s[key] = next;
+            self.dirty = true;
+            self.multi.mark_all_dirty();
+            if matches!(key, "Scale" | "DesktopSpaceHeight") {
+                self.resize();
+            }
+            self.render_bar();
+            self.draw_settings();
+        }
+    }
+
+    fn update_color_picker_drag(&mut self, kind: u8, x: f32, y: f32) {
+        let rect_id = if kind == 1 { "colorSV" } else { "colorHue" };
+        let Some([rx, ry, rw, rh]) = self.ui.hit_rect(rect_id) else {
+            return;
+        };
+        let Some(cur_str) = self.ui.editor.as_ref().map(|e| e.value.clone()) else {
+            return;
+        };
+        let cur = u32::from_str_radix(cur_str.trim().trim_start_matches('#'), 16).unwrap_or(0xffb995);
+        let (_, cur_s, cur_v) = draw::rgb_to_hsv(cur);
+        let rgb = if kind == 1 {
+            let s = ((x - rx) / rw.max(1.)).clamp(0., 1.);
+            let v = (1. - (y - ry) / rh.max(1.)).clamp(0., 1.);
+            draw::hsv_to_rgb(self.ui.hsv_hue, s, v)
+        } else {
+            let h = (((y - ry) / rh.max(1.)).clamp(0., 1.) * 359.5).clamp(0., 359.5);
+            self.ui.hsv_hue = h;
+            draw::hsv_to_rgb(h, cur_s.max(0.05), cur_v.max(0.1))
+        };
+        if let Some(e) = self.ui.editor.as_mut() {
+            e.value = format!("#{:06X}", rgb & 0xffffff);
+        }
+        self.ui.focus_editor_end();
+        self.draw_settings();
+    }
     pub fn setting_event(&mut self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         if self.settings_closing() {
             return matches!(msg,
@@ -613,17 +1133,67 @@ impl App {
         let Some(c) = &self.view else {
             return msg == WM_NCLBUTTONDOWN;
         };
+        let dpi = c.dpi;
         match msg {
             WM_NCLBUTTONDOWN | WM_ENTERSIZEMOVE => {
                 // 从当前屏幕位置开始系统拖动，后续帧不再将窗口拉回原点。
                 if self.prefs_motion.take().is_some() {
-                    self.present_settings();
+                    self.present_settings(false);
                     self.schedule();
                 }
                 return false;
             }
             WM_MOUSEMOVE => {
-                let (x, y) = pos(self.prefs, c.dpi);
+                let (x, y) = pos(self.prefs, dpi);
+                if let Some((start_pt, start_w, start_h)) = self.ui.resize_drag {
+                    let cur = os::cursor();
+                    let nw = (start_w + (cur.x - start_pt.x) as f32 / dpi.max(0.5))
+                        .clamp(780., 1600.)
+                        .round();
+                    let nh = (start_h + (cur.y - start_pt.y) as f32 / dpi.max(0.5))
+                        .clamp(560., 1100.)
+                        .round();
+                    if (self.store.s.dec("SettingsWidth") - nw).abs() >= 2.
+                        || (self.store.s.dec("SettingsHeight") - nh).abs() >= 2.
+                    {
+                        self.store.s["SettingsWidth"] = nw.into();
+                        self.store.s["SettingsHeight"] = nh.into();
+                        self.s["SettingsWidth"] = nw.into();
+                        self.s["SettingsHeight"] = nh.into();
+                        let r = os::bounds(self.prefs);
+                        let sys_dpi = unsafe { GetDpiForWindow(self.prefs).max(96) as f32 / 96. };
+                        let _ = self.settings_canvas(r, sys_dpi, false);
+                        self.draw_settings();
+                    }
+                    return true;
+                }
+                if let Some(kind) = self.ui.color_drag {
+                    self.update_color_picker_drag(kind, x, y);
+                    return true;
+                }
+                if let Some((key, tx, tw, before, mut start_val, mut start_x, prev_shift)) =
+                    self.ui.slider_drag.clone()
+                {
+                    let shift_now = down(VK_SHIFT);
+                    if shift_now != prev_shift {
+                        start_val = self.store.s.dec(&key) as f64;
+                        start_x = x;
+                        self.ui.slider_drag =
+                            Some((key.clone(), tx, tw, before, start_val, start_x, shift_now));
+                    }
+                    self.preview_slider_at(&key, tx, tw, start_val, start_x, x);
+                    return true;
+                }
+                if let Some((_sy, _sh, start_y, start_scroll)) = self.ui.scroll_drag {
+                    let travel = self.ui.scroll_travel.max(1.);
+                    let delta = (y - start_y) / travel * self.ui.max_scroll();
+                    let next = (start_scroll + delta).clamp(0., self.ui.max_scroll());
+                    if (next - self.ui.scroll).abs() > 0.25 {
+                        self.ui.scroll = next;
+                        self.draw_settings();
+                    }
+                    return true;
+                }
                 let id = self.ui.hit(x, y);
                 if self.ui.hover != id {
                     if let Some(picker) = &mut self.ui.picker {
@@ -633,13 +1203,130 @@ impl App {
                     self.draw_settings()
                 }
             }
-            WM_LBUTTONDOWN => {
-                let (x, y) = pos(self.prefs, c.dpi);
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let slider_end = self.ui.slider_drag.take();
+                let had_scroll = self.ui.scroll_drag.take().is_some();
+                let had_resize = self.ui.resize_drag.take().is_some();
+                let had_color = self.ui.color_drag.take().is_some();
+                if slider_end.is_some() || had_scroll || had_resize || had_color {
+                    unsafe {
+                        if GetCapture() == self.prefs {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    if had_resize {
+                        self.save_later = true;
+                        self.schedule();
+                        self.draw_settings();
+                    } else if let Some((key, _, _, before, _, _, _)) = slider_end {
+                        if before != self.store.s {
+                            if group(&before) != group(&self.store.s) {
+                                if self.ui.guide.is_none() {
+                                    self.ui.undo.push(group(&before));
+                                    if self.ui.undo.len() > 30 {
+                                        self.ui.undo.remove(0);
+                                    }
+                                    self.ui.last_slider_click = Some((key, Instant::now()));
+                                } else {
+                                    self.ui.undo.clear();
+                                }
+                                self.ui.redo.clear();
+                            }
+                            self.changed(true);
+                        } else {
+                            self.draw_settings();
+                        }
+                    } else {
+                        self.draw_settings();
+                    }
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = pos(self.prefs, dpi);
                 let id = self.ui.hit(x, y);
+                if let Some(key) = id.strip_prefix("slider:") {
+                    let def = config::defaults(&self.store.root);
+                    let merged_recent = self
+                        .ui
+                        .last_slider_click
+                        .take()
+                        .is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_millis(600));
+                    if self.store.s[key] != def[key] {
+                        let before = self.store.s.clone();
+                        self.store.s[key] = def[key].clone();
+                        if self.ui.guide.is_none() && group(&before) != group(&self.store.s) {
+                            if !merged_recent || self.ui.undo.is_empty() {
+                                self.ui.undo.push(group(&before));
+                                if self.ui.undo.len() > 30 {
+                                    self.ui.undo.remove(0);
+                                }
+                            }
+                            self.ui.redo.clear();
+                        }
+                        self.ui.notify("已将该参数双击复位为默认值");
+                        self.changed(true);
+                    }
+                    return true;
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = pos(self.prefs, dpi);
+                let id = self.ui.hit(x, y);
+                if matches!(id.as_str(), "colorSV" | "colorHue") {
+                    let kind = if id == "colorSV" { 1 } else { 2 };
+                    self.ui.color_drag = Some(kind);
+                    unsafe {
+                        let _ = SetCapture(self.prefs);
+                    }
+                    self.update_color_picker_drag(kind, x, y);
+                    return true;
+                }
+                if let Some(key) = id.strip_prefix("slider:") {
+                    if let Some(rect) = self.ui.hit_rect(&id) {
+                        let tx = rect[0] + 8.;
+                        let tw = (rect[2] - 16.).max(20.);
+                        let start_val = self.store.s.dec(key) as f64;
+                        self.ui.slider_drag = Some((
+                            key.to_owned(),
+                            tx,
+                            tw,
+                            self.store.s.clone(),
+                            start_val,
+                            x,
+                            down(VK_SHIFT),
+                        ));
+                        unsafe {
+                            let _ = SetCapture(self.prefs);
+                        }
+                        self.preview_slider_at(key, tx, tw, start_val, x, x);
+                    }
+                    return true;
+                }
+                if id == "scrollbar" {
+                    if let Some(rect) = self.ui.hit_rect("scrollbar") {
+                        self.ui.scroll_drag = Some((rect[1], rect[3], y, self.ui.scroll));
+                        unsafe {
+                            let _ = SetCapture(self.prefs);
+                        }
+                    }
+                    return true;
+                }
+                if id == "resizeCorner" {
+                    // 自主鼠标捕获无冻结缩放，拖动期间顶栏频谱、时钟与动效全程保持 60fps 运转。
+                    let start_w = self.store.s.dec("SettingsWidth").clamp(780., 1600.);
+                    let start_h = self.store.s.dec("SettingsHeight").clamp(560., 1100.);
+                    self.ui.resize_drag = Some((os::cursor(), start_w, start_h));
+                    unsafe {
+                        let _ = SetCapture(self.prefs);
+                    }
+                    return true;
+                }
                 if matches!(id.as_str(), "search" | "edit") {
                     self.ui.close_picker(0);
                     self.ui.stop_motion();
-                    self.ui.click_text(c, x);
+                    if let Some(c) = &self.view {
+                        self.ui.click_text(c, x);
+                    }
                     self.draw_settings();
                     self.schedule();
                 } else if id.is_empty() && y < 60. && self.ui.editor.is_none() {
@@ -658,8 +1345,39 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 if self.ui.editor.is_none() {
+                    let delta = (w.0 >> 16) as i16 as f32 / 120.;
+                    let (x, y) = pos(self.prefs, dpi);
+                    let id = self.ui.hit(x, y);
+                    if let Some(key) = id.strip_prefix("slider:")
+                        && let Some((min, max, is_int)) = settings::slider_spec(key)
+                    {
+                        let step = if is_int {
+                            ((max - min) / 40.).round().max(1.)
+                        } else {
+                            ((max - min) / 40.).max(0.01)
+                        };
+                        let before = self.store.s.clone();
+                        let cur = self.store.s.dec(key) as f64;
+                        let v = (cur + delta as f64 * step).clamp(min, max);
+                        self.store.s[key] = if is_int {
+                            Value::from(v.round() as i64)
+                        } else {
+                            Value::from((v * 100.).round() / 100.)
+                        };
+                        if self.store.s != before {
+                            if self.ui.guide.is_none() && group(&before) != group(&self.store.s) {
+                                self.ui.undo.push(group(&before));
+                                if self.ui.undo.len() > 30 {
+                                    self.ui.undo.remove(0);
+                                }
+                                self.ui.redo.clear();
+                            }
+                            self.changed(true);
+                        }
+                        return true;
+                    }
                     self.ui.stop_motion();
-                    self.ui.wheel((w.0 >> 16) as i16 as f32 / 120.);
+                    self.ui.wheel(delta);
                     self.draw_settings()
                 }
             }

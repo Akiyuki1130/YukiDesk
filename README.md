@@ -1,12 +1,12 @@
 # YukiDesk
 
-[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1)
+[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.0)
 
 ## 中文
 
-YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒体控制和性能监测。顶栏位于普通窗口下方，可通过全局快捷键或鼠标触顶临时唤出。
+YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒体控制、性能监测与轻量生产力套件（Spotlight 全局搜索、QuickLook 快速预览、原生剪贴板历史、Drop Shelf 虚拟暂存架）。顶栏位于普通窗口下方，可通过全局快捷键或鼠标触顶临时唤出。
 
-**[下载 YukiDesk 3.0.1 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe)** · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[下载 YukiDesk 3.1.0 x64 安装包](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Setup-x64-3.1.0.exe)** · [绿色便携版 (ZIP)](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Portable-x64-3.1.0.zip) · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.0) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 ![YukiDesk 3.0.0 顶栏。左侧是设置和小文件夹，中间是时钟，右侧是性能、音乐和音量](docs/screenshots/topbar.png)
 
@@ -17,11 +17,11 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 | 项目 | 说明 |
 | --- | --- |
 | 系统 | Windows 10 1809 及以上版本，或 Windows 11 |
-| 安装包 | 3.0.1 正式包为 x64，按当前用户安装 |
+| 安装包 | 3.1.0 正式版提供 x64 安装包与免安装绿色便携包，按当前用户安装 |
 | 运行环境 | 安装后可以直接启动，无需另装 .NET Desktop Runtime 或 WebView |
-| 从旧版升级 | 2.x 和 3.0.0 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
+| 从旧版升级 | 2.x 和 3.0.x 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
 
-1. 下载 `YukiDesk-Setup-x64-3.0.1.exe`，双击并按提示完成安装。
+1. 下载 `YukiDesk-Setup-x64-3.1.0.exe`，双击并按提示完成安装（或解压便携版 `YukiDesk-Portable-x64-3.1.0.zip` 直接运行）。
 2. 安装完成后，YukiDesk 自动启动。点击桌面顶栏左侧的雪花打开设置。
 3. 设置向导包含主题、文件夹展开方式和顶栏模块。右上角可跳过向导，也可从设置页重新打开。
 
@@ -43,7 +43,7 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 
 | 时钟 | 处理器监测 |
 | --- | --- |
-| ![月历、专注计时和秒表在同一个时钟面板](docs/screenshots/clock.png) | ![处理器占用趋势、温度和当前频率](docs/screenshots/performance.png) |
+| ![月历、快捷倒计时与环境音在同一个时钟面板](docs/screenshots/clock.png) | ![处理器占用趋势、温度和当前频率](docs/screenshots/performance.png) |
 
 [设置向导](docs/screenshots/setup-guide.png) · [音乐来源](docs/screenshots/music-source.png)
 
@@ -63,7 +63,7 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 
 #### 时钟与性能监测
 
-时钟面板包含月历、农历、第二时区、专注计时和支持记次的秒表。CPU、GPU、内存和网络速率可单独显示或合并显示。性能面板显示最近 60 秒的趋势。「监测显卡」可选择要显示的 GPU。
+时钟面板包含月历（支持切日滑行与翻月动画）、农历、法定节假日休/班徽章与假期倒计时、第二时区、快捷倒计时（3/5/10/20/30 分钟及自定义）与真实环境音（雨声、暖炉、溪流、棕噪，附独立音量条）。CPU、GPU、内存和网络速率可单独显示或合并显示，支持 Top 进程、磁盘占用、CPU 高温预警与电池电源计划切换。性能面板显示最近 60 秒的趋势，「监测显卡」可选择要显示的 GPU。
 
 #### 电源、此电脑与回收站
 
@@ -104,10 +104,13 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 | 按键 | 用法 |
 | --- | --- |
 | `Ctrl + Alt + Y` | 开启全局快捷键后临时唤出顶栏。可在「通用」更换组合键 |
+| `Alt + Space` | 打开 Yuki Spotlight 全局命令面板（搜应用/文件/窗口/计算器/换算/剪贴板） |
+| `Alt + V` | 打开原生剪贴板历史面板，支持文本、图片、文件与一键自动粘贴 |
+| `Ctrl + Shift + M` | 全局一键静音/取消静音麦克风（可在「通用」开关） |
 | `Ctrl + Alt + 1` / `2` / `3` | 打开已绑定的三个小文件夹 |
 | `Ctrl + F` | 在设置页搜索选项，或在取得焦点的小文件夹里搜索文件 |
-| `Ctrl + Z` / `Ctrl + Y` | 在设置概览撤销或重做模块开关的修改 |
-| `Enter` / `Esc` | 在设置选择页确认或返回。Esc 也可关闭文件菜单 |
+| `Ctrl + Z` / `Ctrl + Y` | 在设置页撤销或重做修改 |
+| `Enter` / `Esc` | 在设置选择页确认或返回。Esc 也可关闭弹窗与文件菜单 |
 
 ### 常见问题
 
@@ -133,7 +136,7 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 
 YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls, and system monitoring. It sits behind regular windows. Use a global shortcut or the top edge of the screen to reveal it.
 
-**[Download YukiDesk 3.0.1 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe)** · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.0.1) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[Download YukiDesk 3.1.0 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Setup-x64-3.1.0.exe)** · [Portable ZIP](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Portable-x64-3.1.0.zip) · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.0) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 [Install and upgrade](#install-and-upgrade) · [Appearance](#appearance) · [Features](#features) · [User guide](#user-guide) · [Troubleshooting](#troubleshooting)
 
@@ -142,11 +145,11 @@ YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls
 | Item | Details |
 | --- | --- |
 | Windows version | Windows 10 version 1809 or later, or Windows 11 |
-| Installer | The 3.0.1 release installer is x64 and installs for the current Windows user |
+| Installer | The 3.1.0 release offers an x64 installer and a portable ZIP archive |
 | Runtime | No separate .NET Desktop Runtime or WebView installation required |
-| Upgrade | Installs over 2.x and 3.0.0 in the existing location, keeping folder paths and the startup preference |
+| Upgrade | Installs over 2.x and 3.0.x in the existing location, keeping folder paths and the startup preference |
 
-1. Run `YukiDesk-Setup-x64-3.0.1.exe`. YukiDesk opens when the installer finishes.
+1. Run `YukiDesk-Setup-x64-3.1.0.exe` (or extract `YukiDesk-Portable-x64-3.1.0.zip`). YukiDesk opens when the installer finishes.
 2. Click the snowflake on the desktop bar to open Settings.
 3. The setup wizard covers the theme, folder view, and enabled modules. Use the top-right button to skip it or to reopen it from Settings.
 
@@ -174,7 +177,7 @@ The capsule width follows the title up to its width limit. Longer titles scroll.
 
 #### Clock and monitoring
 
-The clock panel includes a calendar, lunar dates, a second time zone, a focus timer, and a stopwatch with lap timing. CPU, GPU, memory, and network readings can appear separately or in one capsule. The monitoring panels show the last 60 seconds. Select the GPU under 「监测显卡」.
+The clock panel includes an animated calendar, lunar dates, public holiday badges, a second time zone, quick countdown presets (3/5/10/20/30 min & custom), and real ambient sounds (rain, fireplace, stream, brown noise) with a dedicated volume bar. CPU, GPU, memory, and network readings can appear separately or in one capsule with 60-second charts, top processes, disk usage, CPU temperature alerts, and battery power-plan switching. Select the GPU under 「监测显卡」.
 
 #### Power, This PC, and Recycle Bin
 
@@ -215,10 +218,13 @@ The export stores settings and paths. Back up file contents separately.
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl + Alt + Y` | Reveal the bar once the global shortcut is enabled. The binding can be changed in General |
+| `Alt + Space` | Open Yuki Spotlight global launcher (apps, files, windows, math, conversions, clipboard) |
+| `Alt + V` | Open the native clipboard history panel with auto-paste |
+| `Ctrl + Shift + M` | Toggle global microphone mute |
 | `Ctrl + Alt + 1` / `2` / `3` | Open an assigned mini folder |
 | `Ctrl + F` | Search Settings or search within the focused folder panel |
-| `Ctrl + Z` / `Ctrl + Y` | Undo or redo module toggles on the Settings overview |
-| `Enter` / `Esc` | Confirm or go back in settings pickers. Esc also closes an open file menu |
+| `Ctrl + Z` / `Ctrl + Y` | Undo or redo changes in Settings |
+| `Enter` / `Esc` | Confirm or go back in settings pickers. Esc also closes popups and file menus |
 
 ### Troubleshooting
 

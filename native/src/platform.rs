@@ -1,8 +1,8 @@
 //! 桌面 Z 序和遮挡检测。只移动自身，从不重排 Explorer 或其他应用的窗口。
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
-        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Foundation::{COLORREF, HWND, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
@@ -38,8 +38,8 @@ fn decoration(class: &[u16], ex: u32) -> bool {
 
 fn desktop(hwnd: HWND, ex: u32) -> bool {
     let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    decoration(&buf[..n as usize], ex)
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.clamp(0, buf.len() as i32) as usize;
+    decoration(&buf[..n], ex)
 }
 fn exstyle(hwnd: HWND) -> u32 {
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
@@ -131,7 +131,9 @@ pub fn pin(hwnd: HWND, top: bool) {
     }
 }
 
-fn probes(r: RECT) -> [POINT; 7] {
+#[cfg(test)]
+fn probes(r: RECT) -> [windows::Win32::Foundation::POINT; 7] {
+    use windows::Win32::Foundation::POINT;
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
     let edge = (h / 2).min(w / 2);
@@ -150,6 +152,63 @@ fn probes(r: RECT) -> [POINT; 7] {
     ]
 }
 
+fn intervals_cover(span: (i32, i32), segments: &mut [(i32, i32)]) -> bool {
+    let (start, end) = span;
+    if start >= end || segments.is_empty() {
+        return false;
+    }
+    segments.sort_unstable_by_key(|&(l, _)| l);
+    let mut reached = start;
+    for &(l, r) in segments.iter() {
+        if l > reached {
+            return false;
+        }
+        if r > reached {
+            reached = r;
+            if reached >= end {
+                return true;
+            }
+        }
+    }
+    reached >= end
+}
+
+fn frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+    }
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+fn translucent(hwnd: HWND, ex: u32) -> bool {
+    if has(ex, WS_EX_TRANSPARENT | WS_EX_LAYERED) {
+        return true;
+    }
+    if has(ex, WS_EX_LAYERED) {
+        let mut key = COLORREF(0);
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if unsafe { GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags)) }
+            .is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha < 220
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn covered(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -159,28 +218,41 @@ pub fn covered(hwnd: HWND) -> bool {
         if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
             return false;
         }
-        // 优先检查左右胶囊和中心，任意位置仍能操作即保持采样。
-        // 常见的全屏场景只查一次类名和 DWM 属性，避免枚举所有应用。
-        let mut previous = HWND::default();
-        for pt in probes(r) {
-            let hit = WindowFromPoint(pt);
-            if hit == hwnd || hit.is_invalid() {
-                return false;
-            }
-            let root = GetAncestor(hit, GA_ROOT);
-            if root.is_invalid() || root == hwnd {
-                return false;
-            }
-            if root == previous {
+        let h = (r.bottom - r.top).max(1);
+        let band_top = r.top + h / 4;
+        let band_bottom = r.bottom - h / 4;
+        let mut segments: Vec<(i32, i32)> = Vec::with_capacity(8);
+        let mut cur = hwnd;
+        // 从顶栏沿 Z 序向上遍历，跳过透明穿透叠层（如 RTSS/游戏浮层/桌面歌词）和隐身窗，
+        // 用一维区间合并判断是否被上方一个或多个不透明窗口完全遮挡。
+        for _ in 0..256 {
+            let Ok(next) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            cur = next;
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
                 continue;
             }
-            let ex = exstyle(root);
-            if desktop(root, ex) || has(ex, WS_EX_TRANSPARENT | WS_EX_LAYERED) || cloaked(root) {
-                return false;
+            let ex = exstyle(cur);
+            if translucent(cur, ex) || desktop(cur, ex) || cloaked(cur) {
+                continue;
             }
-            previous = root;
+            let Some(wr) = frame_rect(cur) else {
+                continue;
+            };
+            if wr.top <= band_top
+                && wr.bottom >= band_bottom
+                && wr.right > r.left
+                && wr.left < r.right
+            {
+                let seg = (wr.left.max(r.left), wr.right.min(r.right));
+                if seg.0 == r.left && seg.1 == r.right {
+                    return true;
+                }
+                segments.push(seg);
+            }
         }
-        true
+        intervals_cover((r.left, r.right), &mut segments)
     }
 }
 
@@ -227,5 +299,16 @@ mod tests {
                 assert!((r.top..r.bottom).contains(&p.y));
             }
         }
+    }
+    #[test]
+    fn interval_union_detects_single_tiled_and_gapped_occlusion() {
+        assert!(intervals_cover((0, 1920), &mut [(0, 1920)]));
+        assert!(intervals_cover(
+            (-2560, 0),
+            &mut [(-1280, 0), (-2560, -1200)]
+        ));
+        assert!(!intervals_cover((0, 1920), &mut [(0, 959), (960, 1920)]));
+        assert!(!intervals_cover((0, 1920), &mut [(10, 1920)]));
+        assert!(!intervals_cover((0, 1920), &mut []));
     }
 }

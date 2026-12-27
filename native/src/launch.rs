@@ -2,7 +2,7 @@
 use super::*;
 use std::sync::mpsc::TryRecvError;
 
-const MAX_OPEN_TASKS: usize = 4;
+const MAX_OPEN_TASKS: usize = 16;
 
 struct Task {
     target: String,
@@ -18,6 +18,7 @@ impl Launches {
         &mut self,
         target: String,
         remember: bool,
+        wake: HWND,
         execute: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         if self.0.len() >= MAX_OPEN_TASKS {
@@ -25,10 +26,21 @@ impl Launches {
         }
         let (send, result) = mpsc::channel();
         let path = target.clone();
+        let wake_raw = wake.0 as isize;
         std::thread::Builder::new()
             .name("YukiDesk Open".into())
             .spawn(move || {
                 let _ = send.send(execute(&path));
+                if wake_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(wake_raw as _)),
+                            WM_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             })
             .map_err(|e| format!("无法启动打开任务。{e}"))?;
         self.0.push(Task {
@@ -82,7 +94,7 @@ impl App {
             return false;
         }
         self.poll_launches();
-        match self.launches.start(target, remember, shell_open) {
+        match self.launches.start(target, remember, self.bar, shell_open) {
             Ok(()) => {
                 self.schedule();
                 true
@@ -165,13 +177,15 @@ mod tests {
         let mut launches = Launches::default();
         let (release, wait) = mpsc::channel();
         launches
-            .start("slow".into(), true, move |_| {
+            .start("slow".into(), true, HWND::default(), move |_| {
                 wait.recv_timeout(Duration::from_secs(5))
                     .map_err(|e| e.to_string())
             })
             .unwrap();
         assert!(launches.finished().is_empty());
-        launches.start("fast".into(), false, |_| Ok(())).unwrap();
+        launches
+            .start("fast".into(), false, HWND::default(), |_| Ok(()))
+            .unwrap();
         let done = |launches: &mut Launches| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {

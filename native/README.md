@@ -1,14 +1,14 @@
-# YukiDesk 3.0.1
+# YukiDesk 3.1.0
 
-使用 Rust、Win32、Direct2D 和 DirectWrite 开发的 Windows 桌面顶栏。安装包内置程序本体，无需 .NET Desktop Runtime 或 WebView。设置和面板按显示器 DPI 重新绘制。
+使用 Rust、Win32、Direct2D、DirectWrite 与 DirectComposition / D3D11 HLSL 开发的 Windows 桌面顶栏。安装包内置程序本体，无需 .NET Desktop Runtime 或 WebView。设置和面板按显示器 DPI 重新绘制。
 
-[下载 3.0.1 x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.0.1/YukiDesk-Setup-x64-3.0.1.exe) · [中英文项目介绍](../README.md) · [发行记录](https://github.com/Akiyuki1130/YukiDesk/releases)
+[下载 3.1.0 x64 安装包](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Setup-x64-3.1.0.exe) · [绿色便携版](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.0/YukiDesk-Portable-x64-3.1.0.zip) · [中英文项目介绍](../README.md) · [发行记录](https://github.com/Akiyuki1130/YukiDesk/releases)
 
 ![深色设置概览](../docs/native-dark.png)
 
 ## 安装和升级
 
-1. 3.0.1 x64 安装包可直接覆盖 2.x 和 3.0.0。首次安装的默认路径为 `%LocalAppData%\Programs\YukiDesk`。
+1. 3.1.0 x64 安装包可直接覆盖 2.x 和 3.0.x。首次安装的默认路径为 `%LocalAppData%\Programs\YukiDesk`。同时提供解压即用的绿色便携包 `YukiDesk-Portable-x64-3.1.0.zip`。
 2. 安装完成后自动启动 YukiDesk。升级沿用原来的开机自启和小文件夹路径。已有 3.x 设置时优先读取 `%AppData%\YukiDesk\settings-v3.json`，否则从 2.x 导入。旧版的 `settings.json` 保留。默认目录下的独立预览版会在升级成功后卸载。静默部署如需暂缓启动，可加 `/NOLAUNCH`。
 3. 小文件夹默认显示可滚动的竖向图标网格，每排最多 4 个。面板高度跟随文件和搜索结果的行数。面板右上角可切换到详细列表。网格和列表默认每格滚轮移动两行。可在设置或向导的「小文件夹 → 展开方式」改为每排 5 个的分页网格，每格翻一页。动画时长设为 0 时立即滚动。
 4. **拖入默认移动原件**。按住 Ctrl 可复制，按住 Shift 可移动，也可以在「小文件夹 → 默认拖入操作」中改为复制。
@@ -20,7 +20,7 @@
 | 概览与设置向导 | 从山景预览跳转，切换四组模块组合，用 Ctrl+Z 和 Ctrl+Y 撤销或重做。Ctrl+F 支持名称和拼音首字母。右上角可跳过或重新打开向导。 |
 | 通用与外观 | 触顶、全局快捷键、屏幕选择、桌面空间预留、遮挡节能、纯色、模糊与液态玻璃。打开选择页后可以按方向键选择、回车确认、Esc 返回。动画时长设为 0 可关闭设置窗口、页面及右键菜单的过渡。 |
 | 小文件夹和回收站 | 悬停查看、搜索、排序、固定、筛选、预览和拖放，支持子目录、直连、收件箱、Ctrl+Alt+1 至 3 直达、还原与清空。 |
-| 时钟 | 在「时间与监测」或「顶栏布局」中分别设置「显示时钟」和「时钟位置」。隐藏时钟会保留位置。展开后可查看月历、农历、节气、第二时区，使用专注计时和秒表。 |
+| 时钟 | 在「时间与监测」或「顶栏布局」中分别设置「显示时钟」和「时钟位置」。隐藏时钟会保留位置。展开后可查看月历（含切日/翻月动画）、农历、节气、法定节假日徽章、第二时区，使用 3/5/10/20/30 分与自定义倒计时以及真实环境音（附独立音量条）。 |
 | 性能与电池 | CPU、GPU、内存和网络速率、近一分钟趋势、多显卡选择、合并显示。电池面板仅在有电池时出现。 |
 | 音乐与声音 | 在音量胶囊或主音量区域滚动，每格调节 2 个百分点。应用混音列表可独立滚动。支持选择系统媒体会话、播放控制、封面和进度。顶栏频谱静音归零，连续无声 30 秒后显示待机动画。 |
 | 常用项与预设 | 固定本地路径和网址，按前台应用套用不同布局，导出与导入配置。 |
@@ -47,7 +47,7 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 .\native\target\release\YukiDesk.exe --settings
 ```
 
-安装 Inno Setup 6 后运行 `.\native\package.ps1 -Arch x64`。可通过 `-Compiler` 指定 ISCC.exe。输出目录为 `native\installers`，安装包文件名为 `YukiDesk-Setup-x64-3.0.1.exe`。
+安装 Inno Setup 6 后运行 `.\native\package.ps1 -Arch x64`。可通过 `-Compiler` 指定 ISCC.exe（亦自动识别仓库内 `.local-tools\inno-*\ISCC.exe`）。输出目录为 `native\installers`，同步产出安装包 `YukiDesk-Setup-x64-3.1.0.exe`、便携版 `YukiDesk-Portable-x64-3.1.0.zip` 与 `SHA256SUMS-3.1.0-x64.txt`。如仅需绿色便携版，可追加 `-PortableOnly`。
 
 ### 隔离检查
 

@@ -1,7 +1,11 @@
-YukiDesk 3.0.0 — bundled components
+YukiDesk 3.1.0 — bundled components
 
 Unihan: see Unihan-LICENSE.txt.
 AMDFamily17.bin: PawnIO.Modules (https://github.com/namazso/PawnIO.Modules), distributed as provided by LibreHardwareMonitor (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor). LGPL-2.1, see LGPL-2.1.txt. PawnIO itself is an optional separate download.
+Ambient audio assets (Assets/Ambient/*.mp3), derived from Blanket (https://github.com/rafaelmardojai/blanket):
+- rain.mp3: Rain by alex36917 (https://freesound.org/people/alex36917/sounds/524605/), edited by Porrumentzio, trimmed & looped for YukiDesk — CC BY (https://creativecommons.org/licenses/by/4.0/).
+- fireplace.mp3: Fireplace by ezwa (https://soundbible.com/1543-Fireplace.html) — Public Domain.
+- stream.mp3: Stream by gluckose (https://freesound.org/people/gluckose/sounds/333987/) — CC0 1.0 Public Domain.
 
 ------------------------------------------------------------
 

@@ -3,6 +3,7 @@ mod counters;
 mod gpu;
 mod panel;
 mod pawn;
+mod processes;
 mod setup;
 
 use std::{
@@ -43,8 +44,9 @@ pub struct Battery {
     pub percent: u8,
     pub remaining_minutes: Option<u32>,
     charging: bool,
-    plugged: bool,
+    pub plugged: bool,
     saver: bool,
+    pub active_scheme: Option<usize>,
 }
 
 impl Battery {
@@ -84,8 +86,11 @@ pub struct Snapshot {
     /// 所有接口的实时字节速率。
     pub down: Option<f64>,
     pub up: Option<f64>,
+    pub nic: Option<String>,
     pub gpus: Vec<Gpu>,
     pub battery: Option<Battery>,
+    pub top_procs: Vec<processes::ProcEntry>,
+    pub disk: Option<processes::DiskUsage>,
 }
 
 impl Snapshot {
@@ -132,13 +137,35 @@ const RECENT: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Samples {
     enabled: Enabled,
+    detailed: bool,
+    paused: bool,
     history: VecDeque<(Instant, Arc<Snapshot>)>,
 }
 
 impl Samples {
+    #[cfg(test)]
     fn publish(&mut self, enabled: Enabled, sample: Snapshot, now: Instant) {
+        self.publish_mode(enabled, sample, now, false);
+    }
+
+    fn publish_mode(
+        &mut self,
+        enabled: Enabled,
+        sample: Snapshot,
+        now: Instant,
+        coalesce_recent: bool,
+    ) {
         // 设置变化时正在进行的采样可能已经过期。
         if enabled != self.enabled {
+            return;
+        }
+        // 运行时若距离上次采样不足 750ms（例如展开详细面板触发的补采），原地刷新最新快照，
+        // 保持趋势图 1Hz 时间轴稳定且不把快速悬停切屏塞满 60 点历史队列。
+        if coalesce_recent
+            && let Some((last_t, last_snap)) = self.history.back_mut()
+            && now.duration_since(*last_t) < Duration::from_millis(750)
+        {
+            *last_snap = Arc::new(sample);
             return;
         }
         while self.history.len() >= 60
@@ -195,6 +222,34 @@ impl Metrics {
         }
     }
 
+    pub fn set_detailed(&self, detailed: bool) {
+        let mut samples = self.samples.lock().unwrap();
+        if samples.detailed != detailed {
+            samples.detailed = detailed;
+            // 仅在展开详细面板时唤醒补采温度/频率/进程；收起面板时无需提前唤醒，
+            // 防止快速进出 CPU/GPU 胶囊打乱 1Hz 采样周期。
+            if detailed {
+                let _ = self.wake.try_send(());
+            }
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut samples = self.samples.lock().unwrap();
+        if samples.paused != paused {
+            samples.paused = paused;
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    pub fn refresh_now(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    pub fn clone_wake(&self) -> mpsc::SyncSender<()> {
+        self.wake.clone()
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.samples
             .lock()
@@ -223,8 +278,11 @@ impl Metrics {
 fn sample_loop(samples: Arc<Mutex<Samples>>, wake: mpsc::Receiver<()>) {
     let _com = counters::Com::init();
     loop {
-        let enabled = samples.lock().unwrap().enabled;
-        if enabled == Enabled::default() {
+        let (enabled, paused) = {
+            let s = samples.lock().unwrap();
+            (s.enabled, s.paused)
+        };
+        if paused || enabled == Enabled::default() {
             if wake.recv().is_err() {
                 return;
             }
@@ -233,21 +291,52 @@ fn sample_loop(samples: Arc<Mutex<Samples>>, wake: mpsc::Receiver<()>) {
         let mut counters = counters::Counters::new(enabled);
         let mut sensors = gpu::Sensors::default();
         let mut pawn = pawn::Probe::default();
+        let mut last_extra = Instant::now() - Duration::from_secs(10);
+        let mut last_bg_temp = Instant::now() - Duration::from_secs(10);
+        let mut cached_bg_temp: Option<f64> = None;
+        let mut cached_procs: Vec<processes::ProcEntry> = Vec::new();
+        let mut cached_disk: Option<processes::DiskUsage> = None;
         loop {
+            let (cur_enabled, detailed, cur_paused) = {
+                let s = samples.lock().unwrap();
+                (s.enabled, s.detailed, s.paused)
+            };
+            if cur_paused || cur_enabled != enabled {
+                break;
+            }
             let start = Instant::now();
             let mut sample = Snapshot::default();
-            if enabled.cpu && cpu_is_amd() {
-                sample.cpu_temp = pawn.temperature().or_else(pawn::shared_temperature);
+            // 折叠态每 5s 做一次不唤醒独显的低频 CPU 温度巡检，使后台高温预警 Toast 真正生效。
+            if enabled.cpu && cpu_is_amd() && (detailed || last_bg_temp.elapsed() >= Duration::from_secs(5)) {
+                sample.cpu_temp = pawn.temperature().or_else(|| pawn.shared_temperature());
                 sample.native_temp = sample.cpu_temp.is_some();
+                if !detailed {
+                    cached_bg_temp = sample.cpu_temp;
+                    last_bg_temp = Instant::now();
+                }
+            } else if !detailed && enabled.cpu {
+                sample.cpu_temp = cached_bg_temp;
             }
-            if enabled.gpu || (enabled.cpu && cpu_is_amd() && !sample.native_temp) {
-                sensors.poll(enabled, &mut sample);
+            if enabled.gpu || (detailed && enabled.cpu && cpu_is_amd() && !sample.native_temp) {
+                sensors.poll(enabled, detailed, &mut sample);
             }
-            counters.poll(&mut sample);
+            counters.poll(detailed, &mut sample);
+            if !detailed && sample.cpu_temp.is_some() {
+                cached_bg_temp = sample.cpu_temp;
+            }
+            if detailed {
+                if last_extra.elapsed() >= Duration::from_secs(2) {
+                    cached_procs = processes::top_memory_processes(3);
+                    cached_disk = processes::system_disk_usage();
+                    last_extra = Instant::now();
+                }
+                sample.top_procs = cached_procs.clone();
+                sample.disk = cached_disk;
+            }
             samples
                 .lock()
                 .unwrap()
-                .publish(enabled, sample, Instant::now());
+                .publish_mode(enabled, sample, Instant::now(), true);
             let interval = if enabled
                 == (Enabled {
                     battery: true,
@@ -261,7 +350,12 @@ fn sample_loop(samples: Arc<Mutex<Samples>>, wake: mpsc::Receiver<()>) {
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_millis(100));
             match wake.recv_timeout(delay) {
-                Ok(()) => break,
+                Ok(()) => {
+                    let s = samples.lock().unwrap();
+                    if s.paused || s.enabled != enabled {
+                        break;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }

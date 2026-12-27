@@ -84,8 +84,7 @@ impl Drop for Com {
     }
 }
 
-// 避免在主线程调用 WMI；限定行数，单个 Next 设超时，关闭温度面板无需阻塞退出。
-fn wmi_max(ns: &str, query: &str, value: impl Fn(&IWbemClassObject) -> Option<f64>) -> Option<f64> {
+fn connect_wmi(ns: &str) -> Option<IWbemServices> {
     unsafe {
         let empty = BSTR::new();
         let locator: IWbemLocator =
@@ -109,6 +108,16 @@ fn wmi_max(ns: &str, query: &str, value: impl Fn(&IWbemClassObject) -> Option<f6
             EOAC_NONE,
         )
         .ok()?;
+        Some(services)
+    }
+}
+
+fn wmi_query_max(
+    services: &IWbemServices,
+    query: &str,
+    value: impl Fn(&IWbemClassObject) -> Option<f64>,
+) -> Option<f64> {
+    unsafe {
         let data = services
             .ExecQuery(
                 &"WQL".into(),
@@ -130,6 +139,12 @@ fn wmi_max(ns: &str, query: &str, value: impl Fn(&IWbemClassObject) -> Option<f6
         }
         best
     }
+}
+
+// 避免在主线程调用 WMI；限定行数，单个 Next 设超时，关闭温度面板无需阻塞退出。
+fn wmi_max(ns: &str, query: &str, value: impl Fn(&IWbemClassObject) -> Option<f64>) -> Option<f64> {
+    let services = connect_wmi(ns)?;
+    wmi_query_max(&services, query, value)
 }
 fn number(row: &IWbemClassObject, key: PCWSTR) -> Option<f64> {
     let mut val = VARIANT::default();
@@ -153,16 +168,12 @@ fn ram_speed() -> Option<f64> {
         )
     })
 }
-fn thermal_zone() -> Option<f64> {
-    wmi_max(
-        r"ROOT\WMI",
-        "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
-        |row| {
-            let c = number(row, w!("CurrentTemperature"))? / 10.0 - 273.15;
-            (0.0..150.0).contains(&c).then_some(c)
-        },
-    )
-}
+
+/// CPU/PDH 差分计数器最小有效窗口（避免鼠标快速悬停唤醒在 0~1 个 15.6ms Windows tick 内采样
+/// 导致 `total == 0` 显示横杠，或单 tick 忙碌量化成 100% 假峰值）。
+const MIN_RATE_INTERVAL: Duration = Duration::from_millis(450);
+/// `GetSystemTimes` 最小累计 tick（100ns 单位，2_500_000 = 250ms 逻辑核心总时间），过滤极短量化噪声。
+const MIN_CPU_TOTAL_TICKS: u64 = 2_500_000;
 
 #[derive(Clone, Copy)]
 struct Ticks {
@@ -185,14 +196,19 @@ impl Ticks {
             user: ticks(user),
         })
     }
-    fn usage(self, before: Self) -> Option<f64> {
+    fn delta(self, before: Self) -> Option<(u64, u64)> {
         // GetSystemTimes 的内核时间已含系统空闲时间。
         let idle = self.idle.checked_sub(before.idle)?;
         let total = self
             .kernel
             .checked_sub(before.kernel)?
             .checked_add(self.user.checked_sub(before.user)?)?;
-        (total != 0).then(|| 100.0 * total.saturating_sub(idle) as f64 / total as f64)
+        (total != 0).then_some((idle, total))
+    }
+    #[cfg(test)]
+    fn usage(self, before: Self) -> Option<f64> {
+        let (idle, total) = self.delta(before)?;
+        Some(100.0 * total.saturating_sub(idle) as f64 / total as f64)
     }
 }
 
@@ -209,35 +225,103 @@ fn battery(status: SYSTEM_POWER_STATUS) -> Option<Battery> {
         saver: status.SystemStatusFlag == 1,
         remaining_minutes: (!plugged && !charging && status.BatteryLifeTime != u32::MAX)
             .then_some(status.BatteryLifeTime / 60),
+        active_scheme: None,
     })
 }
 
 pub(super) struct Counters {
     flags: Enabled,
     ticks: Option<Ticks>,
+    last_cpu_at: Option<Instant>,
+    last_cpu: Option<f64>,
+    last_pdh_at: Option<Instant>,
+    last_cpu_mhz: Option<f64>,
+    last_up: Option<f64>,
+    last_down: Option<f64>,
+    last_gpu_usage: Vec<(u64, f64)>,
     query: Option<Query>,
     base_mhz: Option<f64>,
+    wmi_thermal: Option<IWbemServices>,
     thermal: Option<(Instant, Option<f64>)>,
+    nic: Option<(Instant, Option<String>)>,
 }
 impl Counters {
     pub(super) fn new(flags: Enabled) -> Self {
         Self {
             flags,
             ticks: None,
+            last_cpu_at: None,
+            last_cpu: None,
+            last_pdh_at: None,
+            last_cpu_mhz: None,
+            last_up: None,
+            last_down: None,
+            last_gpu_usage: Vec::new(),
             query: Query::new(flags),
             base_mhz: flags.cpu.then(base_mhz).flatten(),
+            wmi_thermal: None,
             thermal: None,
+            nic: None,
         }
     }
-    pub(super) fn poll(&mut self, s: &mut Snapshot) {
+    /// 仅在经过足够时间窗口与总 tick 后推进 CPU 基准，否则保留上一次有效读数，
+    /// 彻底杜绝高频唤醒引起的 `None`（横杠）或单 tick `100%` 尖峰。
+    fn update_cpu(&mut self, now_ticks: Ticks, now: Instant) -> Option<f64> {
+        match (self.ticks, self.last_cpu_at) {
+            (None, _) => {
+                self.ticks = Some(now_ticks);
+                self.last_cpu_at = Some(now);
+            }
+            (Some(old), Some(prev_at)) if now.duration_since(prev_at) >= MIN_RATE_INTERVAL => {
+                if let Some((idle, total)) = now_ticks.delta(old) {
+                    if total >= MIN_CPU_TOTAL_TICKS {
+                        let pct = (100.0 * total.saturating_sub(idle) as f64 / total as f64)
+                            .clamp(0.0, 100.0);
+                        self.ticks = Some(now_ticks);
+                        self.last_cpu_at = Some(now);
+                        self.last_cpu = Some(pct);
+                    }
+                } else {
+                    // 系统时间回拨或计数器回绕时仅重置基准，保留已有读数等待下一有效周期
+                    self.ticks = Some(now_ticks);
+                    self.last_cpu_at = Some(now);
+                }
+            }
+            _ => {}
+        }
+        self.last_cpu
+    }
+    fn poll_thermal(&mut self) -> Option<f64> {
+        if self.wmi_thermal.is_none() {
+            self.wmi_thermal = connect_wmi(r"ROOT\WMI");
+        }
+        let services = self.wmi_thermal.as_ref()?;
+        let val = wmi_query_max(
+            services,
+            "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
+            |row| {
+                let c = number(row, w!("CurrentTemperature"))? / 10.0 - 273.15;
+                (0.0..150.0).contains(&c).then_some(c)
+            },
+        );
+        if val.is_none() {
+            // 连接失效或不支持时释放代理，退避后按需重连。
+            self.wmi_thermal = None;
+        }
+        val
+    }
+    pub(super) fn poll(&mut self, detailed: bool, s: &mut Snapshot) {
+        let now_instant = Instant::now();
         if self.flags.cpu {
             if let Some(now) = Ticks::read() {
-                s.cpu = self.ticks.replace(now).and_then(|old| now.usage(old));
+                s.cpu = self.update_cpu(now, now_instant);
+            } else {
+                s.cpu = self.last_cpu;
             }
             if s.cpu_temp.is_none() {
                 let now = Instant::now();
                 if self.thermal.is_none_or(|(due, _)| now >= due) {
-                    let zone = thermal_zone();
+                    let zone = self.poll_thermal();
                     // 台式机通常无此传感器。失败时降低查询频率。
                     self.thermal = Some((
                         now + Duration::from_secs(if zone.is_some() { 5 } else { 60 }),
@@ -256,16 +340,87 @@ impl Counters {
                 s.mem_total = mem.ullTotalPhys;
                 s.mem_used = s.mem_total.saturating_sub(mem.ullAvailPhys);
             }
-            s.mem_speed = ram_speed();
+            if detailed {
+                s.mem_speed = ram_speed();
+            }
         }
         if self.flags.battery {
             let mut p = SYSTEM_POWER_STATUS::default();
             if unsafe { GetSystemPowerStatus(&mut p) }.is_ok() {
-                s.battery = battery(p);
+                s.battery = battery(p).map(|mut b| {
+                    if detailed {
+                        b.active_scheme = crate::os::active_power_scheme();
+                    }
+                    b
+                });
             }
         }
+        if self.flags.network && detailed {
+            let now = Instant::now();
+            if self.nic.as_ref().is_none_or(|(due, _)| now >= *due) {
+                self.nic = Some((now + Duration::from_secs(15), crate::os::active_nic_name()));
+            }
+            s.nic = self.nic.as_ref().and_then(|(_, name)| name.clone());
+        }
         if let Some(query) = self.query.as_mut() {
-            query.collect(self.base_mhz, s);
+            let should_collect = !query.primed
+                || self
+                    .last_pdh_at
+                    .is_none_or(|t| now_instant.duration_since(t) >= MIN_RATE_INTERVAL);
+            if should_collect {
+                let was_primed = query.primed;
+                query.collect(if detailed { self.base_mhz } else { None }, detailed, s);
+                self.last_pdh_at = Some(now_instant);
+                if was_primed {
+                    if s.cpu_mhz.is_some() {
+                        self.last_cpu_mhz = s.cpu_mhz;
+                    } else if detailed {
+                        s.cpu_mhz = self.last_cpu_mhz;
+                    }
+                    if s.up.is_some() {
+                        self.last_up = s.up;
+                    } else {
+                        s.up = self.last_up;
+                    }
+                    if s.down.is_some() {
+                        self.last_down = s.down;
+                    } else {
+                        s.down = self.last_down;
+                    }
+                    if s.gpus.iter().any(|g| g.usage.is_some()) {
+                        self.last_gpu_usage.clear();
+                        for g in &s.gpus {
+                            if let Some(u) = g.usage {
+                                self.last_gpu_usage.push((g.id, u));
+                            }
+                        }
+                    } else {
+                        for g in &mut s.gpus {
+                            if g.usage.is_none()
+                                && let Some((_, u)) =
+                                    self.last_gpu_usage.iter().find(|(id, _)| *id == g.id)
+                            {
+                                g.usage = Some(*u);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 短于最小差分窗口的补采直接复用上一次有效 PDH 读数；首次展开详情时可安全直读已 primed 的 CPU 频率。
+                if detailed {
+                    if self.last_cpu_mhz.is_none() && query.primed {
+                        self.last_cpu_mhz = query.read_cpu_mhz(self.base_mhz);
+                    }
+                    s.cpu_mhz = self.last_cpu_mhz;
+                }
+                s.up = self.last_up;
+                s.down = self.last_down;
+                for g in &mut s.gpus {
+                    if let Some((_, u)) = self.last_gpu_usage.iter().find(|(id, _)| *id == g.id) {
+                        g.usage = Some(*u);
+                    }
+                }
+            }
         }
     }
 }
@@ -322,22 +477,29 @@ impl Query {
         }
         Some(q)
     }
-    fn collect(&mut self, mhz: Option<f64>, s: &mut Snapshot) {
+    fn read_cpu_mhz(&self, mhz: Option<f64>) -> Option<f64> {
+        if self.cpu.is_invalid() {
+            return None;
+        }
+        let mut v = PDH_FMT_COUNTERVALUE::default();
+        // PDH_FMT_NOCAP100 允许睿频超过标称频率。
+        let format = PDH_FMT(PDH_FMT_DOUBLE.0 | 0x8000);
+        if unsafe { PdhGetFormattedCounterValue(self.cpu, format, None, &mut v) } == 0 {
+            mhz.zip(valid_value(&v))
+                .map(|(base, pct)| base * pct / 100.)
+                .filter(|v| *v > 0. && *v < 20000.)
+        } else {
+            None
+        }
+    }
+    fn collect(&mut self, mhz: Option<f64>, detailed: bool, s: &mut Snapshot) {
         if unsafe { PdhCollectQueryData(self.handle) } != 0
             || !std::mem::replace(&mut self.primed, true)
         {
             return;
         }
-        if !self.cpu.is_invalid() {
-            let mut v = PDH_FMT_COUNTERVALUE::default();
-            // PDH_FMT_NOCAP100 允许睿频超过标称频率。
-            let format = PDH_FMT(PDH_FMT_DOUBLE.0 | 0x8000);
-            if unsafe { PdhGetFormattedCounterValue(self.cpu, format, None, &mut v) } == 0 {
-                s.cpu_mhz = mhz
-                    .zip(valid_value(&v))
-                    .map(|(base, pct)| base * pct / 100.)
-                    .filter(|v| *v > 0. && *v < 20000.);
-            }
+        if detailed {
+            s.cpu_mhz = self.read_cpu_mhz(mhz);
         }
         let (send, recv) = (self.send, self.recv);
         let mut sum = |counter| {
@@ -472,6 +634,58 @@ mod tests {
         assert_eq!(after.usage(before), Some(40.));
         assert_eq!(before.usage(after), None);
         assert_eq!(before.usage(before), None);
+    }
+    #[test]
+    fn rapid_polls_keep_previous_cpu_without_dash_or_100_spike() {
+        let mut c = Counters {
+            flags: Enabled {
+                cpu: true,
+                ..Default::default()
+            },
+            ticks: None,
+            last_cpu_at: None,
+            last_cpu: None,
+            last_pdh_at: None,
+            last_cpu_mhz: None,
+            last_up: None,
+            last_down: None,
+            last_gpu_usage: Vec::new(),
+            query: None,
+            base_mhz: None,
+            wmi_thermal: None,
+            thermal: None,
+            nic: None,
+        };
+        let t0 = Instant::now();
+        let b0 = Ticks {
+            idle: 10_000_000,
+            kernel: 20_000_000,
+            user: 5_000_000,
+        };
+        assert_eq!(c.update_cpu(b0, t0), None);
+        // 1 秒后正常采样（30% CPU）
+        let b1 = Ticks {
+            idle: 17_000_000,
+            kernel: 28_000_000,
+            user: 7_000_000,
+        };
+        let v1 = c.update_cpu(b1, t0 + Duration::from_secs(1)).unwrap();
+        assert!((v1 - 30.0).abs() < 0.01);
+        // 模拟鼠标快速在 CPU/GPU 间来回移动：10ms 后 0 tick 变化（绝不可变成 None 横杠）
+        let v_same = c
+            .update_cpu(b1, t0 + Duration::from_millis(1010))
+            .unwrap();
+        assert!((v_same - 30.0).abs() < 0.01);
+        // 模拟 20ms 后恰好跨 1 个忙碌 tick（绝不可跳成 100%）
+        let b_spike = Ticks {
+            idle: b1.idle,
+            kernel: b1.kernel + 156_250,
+            user: b1.user,
+        };
+        let v_spike = c
+            .update_cpu(b_spike, t0 + Duration::from_millis(1020))
+            .unwrap();
+        assert!((v_spike - 30.0).abs() < 0.01);
     }
     #[test]
     fn battery_filters_unknown_times_and_absent_cells() {

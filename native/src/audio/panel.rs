@@ -44,6 +44,7 @@ const REWIND: Rect = Rect(22., 239., 46., 44.);
 const FORWARD: Rect = Rect(332., 239., 46., 44.);
 const BACK: Rect = Rect(313., 14., 32., 32.);
 const MORE: Rect = Rect(351., 14., 32., 32.);
+const MIC_BTN: Rect = Rect(216., 14., 76., 30.);
 const APP_UP: Rect = Rect(313., 149., 32., 32.);
 const APP_DOWN: Rect = Rect(351., 149., 32., 32.);
 
@@ -110,9 +111,11 @@ pub struct Panel {
     drag: Option<Drag>,
     offset: usize,
     source_list: bool,
+    device_list: bool,
     preferred: String,
     track: u64,
     since: Instant,
+    cover_glow: (u64, u32),
 }
 
 impl Panel {
@@ -127,10 +130,16 @@ impl Panel {
             drag: None,
             offset: 0,
             source_list: false,
+            device_list: false,
             preferred: String::new(),
             track: 0,
             since: Instant::now(),
+            cover_glow: (0, 0),
         }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.kind == Kind::Music && self.since.elapsed() < std::time::Duration::from_millis(260)
     }
 
     fn icon(&self, c: &Canvas, rect: Rect, glyph: &str, size: f32, emphasis: bool) {
@@ -189,8 +198,45 @@ impl Panel {
         match self.kind {
             Kind::Music if self.source_list => self.draw_sources(c, s),
             Kind::Music => self.draw_music(c, s),
+            Kind::Volume if self.device_list => self.draw_devices(c, s),
             Kind::Volume => self.draw_volume(c, s),
         }
+    }
+
+    fn draw_devices(&mut self, c: &Canvas, s: &Snapshot) {
+        c.text("切换输出设备", 21., 12., 210., 38., 19., c.fg, true);
+        if self.offset > 0 {
+            self.icon(c, BACK, "\u{e70e}", 12., false)
+        }
+        if self.offset + 6 < s.devices.len() {
+            self.icon(c, MORE, "\u{e70d}", 12., false)
+        }
+        self.offset = self.offset.min(s.devices.len().saturating_sub(6));
+        if s.devices.is_empty() {
+            c.center("正在检测活跃播放设备…", 20., 140., 360., 36., 14., c.sub, false);
+        }
+        for (i, dev) in s.devices.iter().skip(self.offset).take(6).enumerate() {
+            let r = source_row(i);
+            let y = r.1;
+            let active = dev.is_default || r.contains(self.pointer);
+            c.fill(
+                20.,
+                y,
+                360.,
+                41.,
+                12.,
+                if active {
+                    mix(c.card, c.accent, 0.14)
+                } else {
+                    c.card
+                },
+            );
+            c.text(&dev.name, 38., y, 290., 41., 13.5, c.fg, dev.is_default);
+            if dev.is_default {
+                c.icon("\u{e73e}", 336., y, 28., 41., 14., c.accent);
+            }
+        }
+        self.button(c, RETURN_TO_MUSIC, "返回音量面板", false);
     }
 
     fn draw_music(&mut self, c: &Canvas, s: &Snapshot) {
@@ -217,20 +263,48 @@ impl Panel {
         } else {
             "打开播放器后在这里控制"
         };
+        // 根据专辑封面主色绘制顶部柔和径向氛围光晕
+        if let Some(cover) = &s.cover {
+            if self.cover_glow.0 != cover.id {
+                self.cover_glow = (
+                    cover.id,
+                    crate::draw::dominant_color(&cover.bgra, cover.width, cover.height),
+                );
+            }
+            c.fill_radial_gradient(
+                0.,
+                0.,
+                c.w,
+                210.,
+                19.,
+                (96., 86.),
+                (230., 165.),
+                &[(0., self.cover_glow.1, 0.22), (1., self.cover_glow.1, 0.)],
+            );
+        }
         c.fill(20., 20., 360., 132., 20., c.card);
+        c.border(20.5, 20.5, 359., 131., 19.5, c.fg, 0.08, 1.);
         c.fill(34., 34., 104., 104., 14., mix(c.card, c.accent, 0.15));
         if let Some(cover) = &s.cover {
             let scale = 104. / cover.width.max(cover.height) as f32;
             let (w, h) = (cover.width as f32 * scale, cover.height as f32 * scale);
-            c.image(
+            let cx = 86. - w * 0.5;
+            let cy = 86. - h * 0.5;
+            let clipped = c.push_rounded_clip(cx, cy, w, h, 12.);
+            c.image_cached(
+                cover.id,
                 &cover.bgra,
                 cover.width,
                 cover.height,
-                86. - w * 0.5,
-                86. - h * 0.5,
+                cx,
+                cy,
                 w,
                 h,
             );
+            if clipped {
+                c.pop_rounded_clip();
+            }
+            c.border(cx + 0.5, cy + 0.5, w - 1., h - 1., 11.5, c.fg, 0.14, 1.);
         } else {
             c.icon("\u{e8d6}", 34., 34., 104., 104., 38., c.accent)
         }
@@ -280,8 +354,8 @@ impl Panel {
             SEEK.contains(self.pointer) || self.drag.is_some(),
             s.seekable,
         );
-        c.text(&clock(time), 32., 192., 112., 22., 12., c.sub, false);
-        c.center(
+        c.text_num(&clock(time), 32., 192., 112., 22., 12., c.sub, false);
+        c.center_num(
             &if s.duration > 0. {
                 clock(s.duration)
             } else {
@@ -393,7 +467,45 @@ impl Panel {
 
     fn draw_volume(&mut self, c: &Canvas, s: &Snapshot) {
         let level = s.volume.unwrap_or_default();
-        c.text("音量", 22., 11., 180., 36., 19., c.fg, true);
+        c.text("音量", 22., 11., 60., 36., 19., c.fg, true);
+        // 蓝牙外设电量徽章独立置于标题栏中段，绝不与下方应用混音器分页计数重叠
+        if let Some(bt0) = s.bt_batteries.first() {
+            let short_name: String = bt0.name.chars().take(7).collect();
+            let badge = format!("🎧 {short_name} {}%", bt0.percent);
+            c.tint(76., 16., 134., 26., 10., c.card, 0.85);
+            c.center(&badge, 80., 16., 126., 26., 11., c.accent, false);
+        }
+        // 全局麦克风一键闭麦/开麦徽章按钮
+        if let Some(muted) = s.mic_muted {
+            let hot = MIC_BTN.contains(self.pointer);
+            let bg = if muted {
+                mix(c.card, 0xe66d53, 0.25)
+            } else if hot {
+                mix(c.card, c.accent, 0.16)
+            } else {
+                c.card
+            };
+            c.fill(MIC_BTN.0, MIC_BTN.1, MIC_BTN.2, MIC_BTN.3, 12., bg);
+            c.icon(
+                if muted { "\u{ec54}" } else { "\u{e720}" },
+                MIC_BTN.0 + 6.,
+                MIC_BTN.1,
+                20.,
+                MIC_BTN.3,
+                13.,
+                if muted { 0xe66d53 } else { c.accent },
+            );
+            c.text(
+                if muted { "已闭麦" } else { "麦克风" },
+                MIC_BTN.0 + 27.,
+                MIC_BTN.1,
+                46.,
+                MIC_BTN.3,
+                11.5,
+                if muted { 0xe66d53 } else { c.fg },
+                muted,
+            );
+        }
         let current = if s.volume.is_none() {
             "—".into()
         } else if s.muted {
@@ -401,7 +513,7 @@ impl Panel {
         } else {
             format!("{:.0}%", level * 100.)
         };
-        c.center(&current, 298., 11., 88., 36., 17., c.accent, true);
+        c.center_num(&current, 298., 11., 88., 36., 17., c.accent, true);
         c.fill(20., 51., 360., 91., 18., c.card);
         let hot = DEVICE.contains(self.pointer);
         if hot {
@@ -422,7 +534,7 @@ impl Panel {
             c.fg,
             true,
         );
-        c.center("声音设置", 235., 62., 57., 32., 12., c.accent, false);
+        c.center("切换设备", 235., 62., 57., 32., 12., c.accent, false);
         c.icon("\u{e76c}", 291., 62., 17., 32., 11., c.accent);
         self.icon(
             c,
@@ -441,7 +553,7 @@ impl Panel {
         );
 
         self.offset = self.offset.min(s.apps.len().saturating_sub(4));
-        c.text("应用混音器", 22., 147., 115., 36., 15., c.fg, true);
+        c.text("应用混音器", 22., 147., 102., 36., 15., c.fg, true);
         if s.apps.len() > 4 {
             c.text(
                 &format!("{}–{} / {}", self.offset + 1, self.offset + 4, s.apps.len()),
@@ -491,6 +603,16 @@ impl Panel {
                 grabbed,
                 true,
             );
+            // 实时音频电平峰表微条（IAudioMeterInformation 峰值动态着色）
+            if !app.muted && app.peak > 0.01 {
+                let pw = (r.2 * app.peak.clamp(0., 1.)).max(3.);
+                let pcol = if app.peak > 0.85 {
+                    0xe66d53
+                } else {
+                    mix(0x22c55e, c.accent, app.peak)
+                };
+                c.tint(r.0, r.1 + r.3 - 5.5, pw, 2.5, 1.25, pcol, 0.85);
+            }
             c.center(
                 &format!("{:.0}", app.volume * 100.),
                 291.,
@@ -538,8 +660,12 @@ impl Panel {
             Kind::Music => [SEEK, SOURCE, PLAY, PREV, NEXT, REWIND, FORWARD]
                 .into_iter()
                 .any(crossed),
+            Kind::Volume if self.device_list => {
+                [BACK, MORE, RETURN_TO_MUSIC].into_iter().any(crossed)
+                    || (0..6).any(|i| crossed(source_row(i)))
+            }
             Kind::Volume => {
-                [OUTPUT, DEVICE, MUTE, APP_UP, APP_DOWN]
+                [OUTPUT, DEVICE, MUTE, MIC_BTN, APP_UP, APP_DOWN]
                     .into_iter()
                     .any(crossed)
                     || (0..4).any(|i| crossed(app_slider(i)) || crossed(app_mute(i)))
@@ -586,8 +712,9 @@ impl Panel {
         }
         if msg == WM_KEYDOWN {
             match VIRTUAL_KEY(w.0 as u16) {
-                VK_ESCAPE if self.source_list => {
+                VK_ESCAPE if self.source_list || self.device_list => {
                     self.source_list = false;
+                    self.device_list = false;
                     self.offset = 0;
                 }
                 VK_ESCAPE => return true,
@@ -600,7 +727,7 @@ impl Panel {
                         s.position + if w.0 == VK_LEFT.0 as usize { -5. } else { 5. },
                     )
                 }
-                VK_UP | VK_DOWN if self.kind == Kind::Volume => a.set_volume(
+                VK_UP | VK_DOWN if self.kind == Kind::Volume && !self.device_list => a.set_volume(
                     s.volume.unwrap_or_default()
                         + if w.0 == VK_UP.0 as usize { 0.04 } else { -0.04 },
                 ),
@@ -613,6 +740,8 @@ impl Panel {
             let up = delta > 0;
             if self.source_list {
                 self.scroll(up, s.sources.len() + 1, 6)
+            } else if self.device_list {
+                self.scroll(up, s.devices.len(), 6)
             } else if self.kind == Kind::Volume {
                 if y >= 149. {
                     self.scroll(up, s.apps.len(), 4)
@@ -675,10 +804,32 @@ impl Panel {
                         .to_owned();
                 }
             }
+            Kind::Volume if self.device_list => {
+                if BACK.contains(p) || MORE.contains(p) {
+                    self.scroll(BACK.contains(p), s.devices.len(), 6);
+                } else if RETURN_TO_MUSIC.contains(p) {
+                    self.device_list = false;
+                    self.offset = 0;
+                } else if let Some(row) = (0..6).find(|&i| source_row(i).contains(p))
+                    && let Some(dev) = s.devices.get(self.offset + row)
+                {
+                    a.set_output_device(dev.id.clone());
+                    self.device_list = false;
+                    self.offset = 0;
+                }
+            }
             Kind::Volume => {
+                if let Some(cur) = s.mic_muted
+                    && MIC_BTN.contains(p)
+                {
+                    a.set_mic_muted(!cur);
+                    return false;
+                }
                 if DEVICE.contains(p) {
-                    crate::os::open("ms-settings:sound");
-                    return true;
+                    a.refresh_devices();
+                    self.device_list = true;
+                    self.offset = 0;
+                    return false;
                 } else if MUTE.contains(p) {
                     a.set_mute(!s.muted)
                 } else if OUTPUT.contains(p) && s.volume.is_some() {

@@ -34,6 +34,9 @@ pub(super) enum Command {
     Device,
     Volume,
     Mixer(bool),
+    RefreshDevices,
+    SetOutputDevice(String),
+    SetMicMuted(bool),
     Write {
         epoch: u64,
         revision: u64,
@@ -46,10 +49,15 @@ pub(super) enum Command {
 pub(super) struct State {
     pub epoch: u64,
     pub revision: u64,
+    pub panel_rev: u64,
+    pub wake_hwnd: isize,
     pub volume: Option<f32>,
     pub muted: bool,
     pub output: String,
     pub apps: Vec<AppVolume>,
+    pub devices: Vec<super::devices::AudioDevice>,
+    pub mic_muted: Option<bool>,
+    pub bt_batteries: Vec<super::devices::BluetoothBattery>,
 }
 
 impl State {
@@ -71,19 +79,81 @@ impl State {
             _ => return false,
         }
         self.revision = self.revision.wrapping_add(1);
+        self.panel_rev = self.panel_rev.wrapping_add(1);
         true
     }
 
     // COM 回读期间滑块可能已再次移动，旧回调不能把新位置拉回去。
     fn update_master(&mut self, revision: u64, (level, muted): (f32, bool)) {
-        if self.revision == revision {
+        if self.revision == revision
+            && (self.volume != Some(level) || self.muted != muted)
+        {
             self.volume = Some(level);
             self.muted = muted;
+            self.panel_rev = self.panel_rev.wrapping_add(1);
+            super::wake_ui(self.wake_hwnd);
         }
     }
-    fn refresh(&mut self, next: Self) {
+    fn refresh(&mut self, mut next: Self) {
         if self.epoch != next.epoch || self.revision == next.revision {
+            // 保留由后台异步维护的扩展设备/麦克风/蓝牙快照（避免被默认快照覆盖清空）
+            if next.devices.is_empty() && !self.devices.is_empty() {
+                next.devices = std::mem::take(&mut self.devices);
+            }
+            if next.mic_muted.is_none() && self.mic_muted.is_some() {
+                next.mic_muted = self.mic_muted;
+            }
+            if next.bt_batteries.is_empty() && !self.bt_batteries.is_empty() {
+                next.bt_batteries = std::mem::take(&mut self.bt_batteries);
+            }
+            let changed = self.volume != next.volume
+                || self.muted != next.muted
+                || self.output != next.output
+                || self.apps != next.apps
+                || self.devices != next.devices
+                || self.mic_muted != next.mic_muted
+                || self.bt_batteries != next.bt_batteries;
+            next.wake_hwnd = self.wake_hwnd;
+            next.panel_rev = if changed {
+                self.panel_rev.wrapping_add(1)
+            } else {
+                self.panel_rev
+            };
             *self = next;
+            if changed {
+                super::wake_ui(self.wake_hwnd);
+            }
+        }
+    }
+
+    fn update_extras(
+        &mut self,
+        devices: Option<Vec<super::devices::AudioDevice>>,
+        mic_muted: Option<Option<bool>>,
+        bt: Option<Vec<super::devices::BluetoothBattery>>,
+    ) {
+        let mut changed = false;
+        if let Some(d) = devices
+            && self.devices != d
+        {
+            self.devices = d;
+            changed = true;
+        }
+        if let Some(m) = mic_muted
+            && self.mic_muted != m
+        {
+            self.mic_muted = m;
+            changed = true;
+        }
+        if let Some(b) = bt
+            && self.bt_batteries != b
+        {
+            self.bt_batteries = b;
+            changed = true;
+        }
+        if changed {
+            self.panel_rev = self.panel_rev.wrapping_add(1);
+            super::wake_ui(self.wake_hwnd);
         }
     }
 }
@@ -199,6 +269,12 @@ fn groups(device: &IMMDevice) -> Result<BTreeMap<u32, Group>> {
             let (Ok(level), Ok(muted)) = (volume.GetMasterVolume(), volume.GetMute()) else {
                 continue;
             };
+            let peak = session
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.)
+                .clamp(0., 1.);
             let group = groups.entry(pid).or_insert_with(|| Group {
                 row: AppVolume {
                     pid,
@@ -212,6 +288,7 @@ fn groups(device: &IMMDevice) -> Result<BTreeMap<u32, Group>> {
             if group.sessions.is_empty() || (active && !group.active) {
                 group.row.volume = level.clamp(0., 1.);
             }
+            group.row.peak = group.row.peak.max(peak);
             group.row.muted &= muted.as_bool();
             group.active |= active;
             group.sessions.push(volume);
@@ -274,10 +351,15 @@ impl Endpoint {
         Ok(State {
             epoch,
             revision,
+            panel_rev: 0,
+            wake_hwnd: 0,
             volume: Some(volume),
             muted,
             apps,
             output: friendly_name(&self.device).unwrap_or_else(|_| "默认输出".into()),
+            devices: Vec::new(),
+            mic_muted: None,
+            bt_batteries: Vec::new(),
         })
     }
 
@@ -333,6 +415,8 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
     let mut mixer = false;
     let mut refresh = Instant::now();
     let mut flush = refresh;
+    let mut bt_last = Instant::now() - Duration::from_secs(60);
+    let mut need_extras = false;
     let mut stop = false;
     loop {
         let deadline = if pending.is_empty() {
@@ -345,9 +429,32 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
             match rx.recv_timeout(deadline - now) {
                 Ok(Command::Mixer(open)) => {
                     mixer = open;
+                    if open {
+                        need_extras = true;
+                    }
                     refresh = Instant::now();
                 }
-                Ok(Command::Device) => refresh = Instant::now(),
+                Ok(Command::RefreshDevices) => {
+                    need_extras = true;
+                    refresh = Instant::now();
+                }
+                Ok(Command::SetOutputDevice(id)) => {
+                    let _ = super::devices::set_default_output(&id);
+                    let devs = super::devices::list_output_devices();
+                    out.lock().unwrap().update_extras(Some(devs), None, None);
+                    refresh = Instant::now();
+                }
+                Ok(Command::SetMicMuted(muted)) => {
+                    let actual =
+                        super::devices::set_mic_muted(muted).or_else(super::devices::mic_muted);
+                    out.lock().unwrap().update_extras(None, Some(actual), None);
+                }
+                Ok(Command::Device) => {
+                    if mixer {
+                        need_extras = true;
+                    }
+                    refresh = Instant::now();
+                }
                 Ok(Command::Write {
                     epoch: expected,
                     revision: latest,
@@ -384,9 +491,11 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
         }
         if devices.is_none() {
             devices = enumerator().ok();
-            if let Some(d) = &devices {
-                registered = unsafe { d.RegisterEndpointNotificationCallback(&watch) }.is_ok();
-            }
+            registered = false;
+        }
+        if !registered && let Some(d) = &devices {
+            // 首次注册失败后允许后续周期自愈重挂回调，避免永久退化为 3s 轮询。
+            registered = unsafe { d.RegisterEndpointNotificationCallback(&watch) }.is_ok();
         }
         // 写之前重新确认 ID。设备切换后丢弃旧端点的队列，不把音量意外写到新设备。
         let current = devices.as_ref().and_then(|d| output(d).ok());
@@ -430,11 +539,26 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
         if state.is_none() {
             endpoint = None
         }
-        out.lock().unwrap().refresh(state.unwrap_or_default());
+        out.lock().unwrap().refresh(state.unwrap_or(State {
+            epoch,
+            ..Default::default()
+        }));
+        if need_extras || (mixer && bt_last.elapsed() >= Duration::from_secs(1)) {
+            let devs = need_extras.then(super::devices::list_output_devices);
+            let mic = Some(super::devices::mic_muted());
+            let bt = if need_extras || bt_last.elapsed() >= Duration::from_secs(15) {
+                bt_last = Instant::now();
+                Some(super::devices::bluetooth_batteries())
+            } else {
+                None
+            };
+            need_extras = false;
+            out.lock().unwrap().update_extras(devs, mic, bt);
+        }
         let watching = registered && endpoint.as_ref().is_some_and(|e| e.watch.is_some());
         refresh = Instant::now()
             + Duration::from_millis(if mixer {
-                1800
+                180
             } else if watching {
                 30000
             } else {

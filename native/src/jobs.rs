@@ -41,6 +41,7 @@ enum Phase {
 pub struct Jobs {
     pub note: String,
     pub status: String,
+    pub beta: bool,
     phase: Phase,
     next: Option<Instant>,
     automatic: bool,
@@ -85,9 +86,14 @@ impl Jobs {
     fn check(&mut self, automatic: bool) {
         self.phase = Phase::Checking;
         self.automatic = automatic;
-        self.note = "正在检查更新…".into();
-        self.update_rx = Some(background("YukiDesk Check", |tx| {
-            let _ = tx.send(UpdateEvent::Checked(updater::check()));
+        let beta = self.beta;
+        self.note = if beta {
+            "正在检查 Beta / 正式更新…".into()
+        } else {
+            "正在检查更新…".into()
+        };
+        self.update_rx = Some(background("YukiDesk Check", move |tx| {
+            let _ = tx.send(UpdateEvent::Checked(updater::check_with_channel(beta)));
         }));
         self.next = Some(Instant::now() + Duration::from_secs(24 * 3600));
     }
@@ -115,6 +121,7 @@ impl Jobs {
     }
 
     fn update_result(&mut self, result: UpdateEvent, auto_download: bool) {
+        let was_cancelling = self.phase == Phase::Cancelling;
         self.update_rx = None;
         self.phase = Phase::Idle;
         match result {
@@ -141,8 +148,13 @@ impl Jobs {
                 }
             }
             UpdateEvent::Downloaded(Ok(path)) => {
-                self.downloaded = Some(path);
-                self.note = "安装包已校验，点击安装或稍后再试".into();
+                if was_cancelling {
+                    let _ = std::fs::remove_file(path);
+                    self.note = "下载已取消，点击重试".into();
+                } else {
+                    self.downloaded = Some(path);
+                    self.note = "安装包已校验，点击安装或稍后再试".into();
+                }
             }
             UpdateEvent::Downloaded(Err(e)) => {
                 self.note = compact(&format!("{e}，点击重试"));

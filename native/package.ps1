@@ -1,25 +1,39 @@
-# Windows PowerShell 5.1 or PowerShell 7. Run from any directory.
-# .\package.ps1 [-Arch x64|arm64] [-Compiler <path to ISCC.exe>]
+﻿# Windows PowerShell 5.1 or PowerShell 7. Run from any directory.
+# .\package.ps1 [-Arch x64|arm64] [-Compiler <path to ISCC.exe>] [-PortableOnly]
 [CmdletBinding()]
 param(
     [ValidateSet('x64', 'arm64')]
     [string] $Arch = 'x64',
-    [string] $Compiler = $env:ISCC
+    [string] $Compiler = $env:ISCC,
+    [switch] $PortableOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if (-not $Compiler) {
-    $command = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($command) { $Compiler = $command.Source }
-    foreach ($root in @("$env:LOCALAPPDATA\Programs", $env:ProgramFiles, [Environment]::GetFolderPath('ProgramFilesX86'))) {
-        if ($Compiler -or -not $root) { continue }
-        $candidate = Join-Path $root 'Inno Setup 6\ISCC.exe'
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $Compiler = $candidate }
+if (-not $PortableOnly) {
+    if (-not $Compiler) {
+        $command = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) { $Compiler = $command.Source }
+        foreach ($root in @("$env:LOCALAPPDATA\Programs", $env:ProgramFiles, [Environment]::GetFolderPath('ProgramFilesX86'))) {
+            if ($Compiler -or -not $root) { continue }
+            $candidate = Join-Path $root 'Inno Setup 6\ISCC.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $Compiler = $candidate }
+        }
+        if (-not $Compiler) {
+            $repoRootProbe = Split-Path $PSScriptRoot -Parent
+            $localTools = Join-Path $repoRootProbe '.local-tools'
+            if (Test-Path -LiteralPath $localTools -PathType Container) {
+                $hit = Get-ChildItem -LiteralPath $localTools -Directory -Filter 'inno-*' -ErrorAction SilentlyContinue |
+                    ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } |
+                    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                    Select-Object -First 1
+                if ($hit) { $Compiler = $hit }
+            }
+        }
     }
+    if (-not $Compiler) { throw 'Install Inno Setup 6, specify -Compiler <path to ISCC.exe>, or pass -PortableOnly.' }
+    $Compiler = (Resolve-Path -LiteralPath $Compiler).ProviderPath
 }
-if (-not $Compiler) { throw 'Install Inno Setup 6 or specify -Compiler <path to ISCC.exe>.' }
-$Compiler = (Resolve-Path -LiteralPath $Compiler).ProviderPath
 $Arch = $Arch.ToLowerInvariant()
 Push-Location -LiteralPath $PSScriptRoot
 try {
@@ -64,14 +78,64 @@ try {
     } finally { $reader.Dispose() }
 
     $releaseVersion = ([Version] $version).ToString(3)
-    & $Compiler /Qp "/DARCH=$Arch" "/DAppExe=$($file.FullName)" "/DReleaseVersion=$releaseVersion" 'installer.iss'
-    if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
-    $name = "YukiDesk-Setup-$Arch-$releaseVersion.exe"
-    $path = Join-Path $PSScriptRoot "installers\$name"
-    $sum = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    $manifest = Join-Path $PSScriptRoot "installers\SHA256SUMS-$releaseVersion-$Arch.txt"
-    Set-Content -Encoding Ascii -LiteralPath $manifest -Value "$sum  $name"
-    Write-Output "$sum  $name"
+    $installersDir = Join-Path $PSScriptRoot 'installers'
+    if (-not (Test-Path -LiteralPath $installersDir)) {
+        New-Item -ItemType Directory -Path $installersDir | Out-Null
+    }
+    # 可选代码签名钩子：设置 $env:SIGNTOOL 与 $env:SIGN_CERT_SHA1 时自动签名二进制与安装包
+    if ($env:SIGNTOOL -and $env:SIGN_CERT_SHA1 -and (Test-Path -LiteralPath $env:SIGNTOOL)) {
+        & $env:SIGNTOOL sign /sha1 $env:SIGN_CERT_SHA1 /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $file.FullName
+        if ($LASTEXITCODE -ne 0) { throw 'Code signing binary failed.' }
+    }
+    $sums = @()
+    if (-not $PortableOnly) {
+        & $Compiler /Qp "/DARCH=$Arch" "/DAppExe=$($file.FullName)" "/DReleaseVersion=$releaseVersion" 'installer.iss'
+        if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+        $name = "YukiDesk-Setup-$Arch-$releaseVersion.exe"
+        $path = Join-Path $installersDir $name
+        if ($env:SIGNTOOL -and $env:SIGN_CERT_SHA1 -and (Test-Path -LiteralPath $env:SIGNTOOL)) {
+            & $env:SIGNTOOL sign /sha1 $env:SIGN_CERT_SHA1 /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $path
+            if ($LASTEXITCODE -ne 0) { throw 'Code signing installer failed.' }
+        }
+        $sum = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sums += "$sum  $name"
+    }
+    # 同步产出免安装绿色便携版压缩包（含 portable 标记与完整 Licenses/ 开源与 LGPL 合规声明）
+    $portableStage = Join-Path $installersDir "portable-$Arch-$releaseVersion"
+    if (Test-Path -LiteralPath $portableStage) { Remove-Item -Recurse -Force $portableStage }
+    New-Item -ItemType Directory -Path $portableStage | Out-Null
+    Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $portableStage 'YukiDesk.exe')
+    Set-Content -Encoding Ascii -LiteralPath (Join-Path $portableStage 'portable') -Value 'YukiDesk Portable Mode'
+    $licensesDest = Join-Path $portableStage 'Licenses'
+    New-Item -ItemType Directory -Path $licensesDest -Force | Out-Null
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $licensesSrc = Join-Path $repoRoot 'Licenses'
+    if (Test-Path -LiteralPath $licensesSrc -PathType Container) {
+        Get-ChildItem -LiteralPath $licensesSrc | Copy-Item -Recurse -Force -Destination $licensesDest
+    }
+    foreach ($lic in @(
+        (Join-Path $PSScriptRoot 'THIRD-PARTY.txt'),
+        (Join-Path $PSScriptRoot 'LGPL-2.1.txt'),
+        (Join-Path $repoRoot 'Assets\Search\Unihan-LICENSE.txt')
+    )) {
+        if (-not (Test-Path -LiteralPath $lic -PathType Leaf)) {
+            throw "Required license file missing: $lic"
+        }
+        Copy-Item -LiteralPath $lic -Destination $licensesDest -Force
+    }
+    $noticeSrc = Join-Path (Split-Path $PSScriptRoot -Parent) 'THIRD-PARTY-NOTICES.txt'
+    if (Test-Path -LiteralPath $noticeSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $noticeSrc -Destination (Join-Path $portableStage 'THIRD-PARTY-NOTICES.txt')
+    }
+    $portableZip = Join-Path $installersDir "YukiDesk-Portable-$Arch-$releaseVersion.zip"
+    if (Test-Path -LiteralPath $portableZip) { Remove-Item -Force $portableZip }
+    Compress-Archive -Path (Join-Path $portableStage '*') -DestinationPath $portableZip -CompressionLevel Optimal
+    Remove-Item -Recurse -Force $portableStage
+    $pSum = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sums += "$pSum  YukiDesk-Portable-$Arch-$releaseVersion.zip"
+    $manifest = Join-Path $installersDir "SHA256SUMS-$releaseVersion-$Arch.txt"
+    Set-Content -Encoding Ascii -LiteralPath $manifest -Value $sums
+    foreach ($line in $sums) { Write-Output $line }
     Write-Output "Manifest: $manifest"
 } finally {
     Pop-Location

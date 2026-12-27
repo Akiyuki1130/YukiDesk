@@ -3,9 +3,11 @@
 mod actions;
 mod audio;
 mod bar;
+mod clipboard;
 mod clock;
 mod config;
 mod diagnostics;
+mod dialog;
 mod draw;
 mod files;
 mod flyout;
@@ -14,11 +16,17 @@ mod jobs;
 mod launch;
 mod manage;
 mod metrics;
+mod modules;
+mod multibar;
 mod os;
 mod panels;
 mod platform;
 mod quick;
+mod render_gpu;
+mod scenes;
 mod settings;
+mod shelf;
+mod spotlight;
 mod updater;
 mod window_motion;
 use bar::Pill;
@@ -27,7 +35,9 @@ use draw::Canvas;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
+    collections::hash_map::DefaultHasher,
     env, fs,
+    hash::{Hash, Hasher},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
@@ -35,7 +45,15 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Ole::*, Threading::*},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Ole::*,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+            Threading::*,
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -44,11 +62,24 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 const TIME: usize = 1;
 const TRIGGER: u32 = WM_APP + 4;
 const DRAG: u32 = WM_APP + 5;
+pub const WM_WAKE: u32 = WM_APP + 6;
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 fn down(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
+}
+fn apply_canvas_theme(c: &mut Canvas, s: &Value) {
+    let mode = s.num("SettingsThemeMode");
+    let preset = s.num("ThemePreset");
+    dialog::sync_theme(mode, preset);
+    let dark = os::dark(mode);
+    let dynamic_accent = match s.num("AccentSource") {
+        1 => os::system_accent_color(),
+        2 => glass::wallpaper_dominant_color(),
+        _ => None,
+    };
+    c.apply_theme_params(dark, preset, dynamic_accent, s.str("UiFontFamily"));
 }
 fn pos(hwnd: HWND, dpi: f32) -> (f32, f32) {
     let r = os::bounds(hwnd);
@@ -81,6 +112,22 @@ fn main() {
             metrics::run_temp_slave();
             return;
         }
+        Some("--file-preview") => {
+            if let (Some(inp), Some(out)) = (env::args().nth(2), env::args().nth(3)) {
+                unsafe {
+                    use windows::Win32::System::Diagnostics::Debug::{
+                        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+                    };
+                    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+                    let ole_ok = OleInitialize(None).is_ok();
+                    files::quicklook::run_preview_worker(&inp, &out);
+                    if ole_ok {
+                        OleUninitialize();
+                    }
+                }
+            }
+            return;
+        }
         // 旧计划任务仍可能尝试调用这个入口。新版本按会话授权。
         Some("--tempslave") => return,
         _ => {}
@@ -106,6 +153,7 @@ fn main() {
             return;
         }
         if OleInitialize(None).is_err() {
+            let _ = CloseHandle(mutex);
             return;
         }
         let result = run();
@@ -118,6 +166,15 @@ fn main() {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // 保证所有线程局部 Direct2D/DirectWrite COM 工厂在 OleUninitialize 前显式释放。
+    struct DrawGuard;
+    impl Drop for DrawGuard {
+        fn drop(&mut self) {
+            render_gpu::shutdown();
+            draw::shutdown();
+        }
+    }
+    let _draw_guard = DrawGuard;
     unsafe {
         let store = Store::load()?;
         let h = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -152,20 +209,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None,
             )
         };
-        let bar = window(w!("YukiDesk"), WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)?;
+        let use_dcomp_bar =
+            !store.isolated && store.s.yes("GpuAccel") && render_gpu::dcomp_ready();
+        let bar = CreateWindowExW(
+            if use_dcomp_bar {
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            } else {
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            },
+            class,
+            w!("YukiDesk"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(h),
+            None,
+        )?;
         let panel = window(w!("YukiDesk · 面板"), WS_EX_TOOLWINDOW | WS_EX_TOPMOST)?;
         let prefs = window(w!("YukiDesk · 设置"), WS_EX_APPWINDOW)?;
         let menu = window(
             w!("YukiDesk · 文件操作"),
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         )?;
+        let spot = window(w!("YukiDesk · Spotlight"), WS_EX_TOOLWINDOW | WS_EX_TOPMOST)?;
+        let ql = window(w!("YukiDesk · QuickLook"), WS_EX_TOOLWINDOW | WS_EX_TOPMOST)?;
         // 分层窗口自行控制透明度，避免系统窗口过渡叠加。
         {
             use windows::Win32::Graphics::Dwm::{
                 DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
             };
             let disable = 1i32;
-            for hwnd in [panel, prefs, menu] {
+            for hwnd in [panel, prefs, menu, spot, ql] {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -174,11 +252,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        let mut app = App::new(store, icon, bar, panel, prefs, menu)?;
+        struct WindowClean([HWND; 6]);
+        impl Drop for WindowClean {
+            fn drop(&mut self) {
+                APP.with(|slot| {
+                    slot.take();
+                });
+                for hwnd in self.0 {
+                    if !hwnd.is_invalid() {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                }
+            }
+        }
+        let _window_clean = WindowClean([ql, spot, menu, panel, prefs, bar]);
+        let mut app = App::new(store, h, icon, bar, panel, prefs, menu, spot, ql, use_dcomp_bar)?;
         let smoke = app.store.isolated && env::args().any(|s| s == "--smoke");
+        let bench = app.store.isolated && env::args().any(|s| s == "--bench");
         app.changed(false);
         if smoke {
             return diagnostics::smoke(&mut app);
+        }
+        if bench {
+            return diagnostics::bench(&mut app);
+        }
+        if WTSRegisterSessionNotification(bar, NOTIFY_FOR_THIS_SESSION).is_ok() {
+            app.wts_registered = true;
         }
         os::tray(bar, icon, NIM_ADD, "");
         let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
@@ -205,18 +306,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        APP.with(|slot| {
-            slot.take();
-        });
-        for hwnd in [menu, panel, prefs, bar] {
-            let _ = DestroyWindow(hwnd);
-        }
         Ok(())
     }
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
+    }
+    if msg == WM_NCHITTEST {
+        let hit = APP.with(|slot| {
+            let Ok(borrow) = slot.try_borrow() else {
+                return None;
+            };
+            let app = borrow.as_ref()?;
+            app.dcomp_nchittest(hwnd, l)
+        });
+        if let Some(code) = hit {
+            return LRESULT(code);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
     let (handled, drag) = APP.with(|slot| {
         let Ok(mut borrow) = slot.try_borrow_mut() else {
@@ -227,14 +335,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             return (false, None);
         };
         let handled = app.event(hwnd, msg, w, l);
-        (handled, app.file.as_mut().and_then(files::Panel::take_drag))
+        let drag = app.file.as_mut().and_then(files::Panel::take_drag);
+        if drag.is_some() {
+            app.dragging_out = true;
+            app.outside = None;
+        }
+        (handled, drag)
     });
     // OLE 拖放有独立消息循环，释放 App 借用后再开始，以便处理投放反馈和悬停。
     if let Some(drag) = drag {
         drag.run();
+        APP.with(|slot| {
+            if let Ok(mut borrow) = slot.try_borrow_mut()
+                && let Some(app) = borrow.as_mut()
+            {
+                app.dragging_out = false;
+                app.outside = None;
+            }
+        });
     }
     if handled {
-        LRESULT(0)
+        LRESULT(if msg == WM_XBUTTONUP { 1 } else { 0 })
     } else {
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
@@ -242,15 +363,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 struct App {
     store: Store,
     s: Value,
+    hinstance: HINSTANCE,
     icon: HICON,
     bar: HWND,
     panel: HWND,
     prefs: HWND,
     flyout: flyout::Layer,
+    multi: multibar::MultiBar,
+    registry: modules::ModuleRegistry,
+    config_watcher: Option<config::ConfigWatcher>,
+    clipboard: clipboard::ClipboardHistory,
+    spotlight: spotlight::Spotlight,
+    quicklook: files::quicklook::QuickLook,
+    shelf: Option<shelf::ShelfPanel>,
+    clip_panel: Option<clipboard::ClipboardPanel>,
+    scene_hook: Option<scenes::ForegroundHook>,
+    scene_hidden: bool,
+    music_bar: bar::MusicBarState,
     canvas: Canvas,
+    bar_dcomp: Option<render_gpu::DCompSurface>,
     popup: Option<Canvas>,
     view: Option<Canvas>,
     prefs_motion: Option<window_motion::WindowMotion>,
+    panel_morph: Option<window_motion::PanelMorph>,
+    panel_closing: Option<window_motion::WindowMotion>,
     hover_since: Option<Instant>,
     panel_dirty: bool,
     backdrop_since: Option<Instant>,
@@ -258,12 +394,18 @@ struct App {
     target: files::DropTarget,
     panel_target: files::DropTarget,
     folders: Vec<String>,
+    root_watcher: Option<files::RootWatcher>,
     preloader: files::Preloader,
     listing: Option<Receiver<Vec<String>>>,
     pills: Vec<Pill>,
     overflow: Vec<Pill>,
     hover: Option<usize>,
+    bar_pressed: Option<usize>,
     opened: Option<Pill>,
+    opened_screen: Option<RECT>,
+    prev_foreground: HWND,
+    showing_quick: bool,
+    suppress_bar_up: bool,
     quick: Option<quick::Sheet>,
     file: Option<files::Panel>,
     music: Option<audio::Panel>,
@@ -277,6 +419,7 @@ struct App {
     scene: String,
     front: String,
     screen: RECT,
+    panel_screen: RECT,
     point: POINT,
     reveal: Option<Instant>,
     edge: Option<Instant>,
@@ -292,17 +435,39 @@ struct App {
     reserved: bool,
     hidden: bool,
     covered: bool,
+    covered_since: Option<Instant>,
+    all_covered_since: Option<Instant>,
+    deep_slept: bool,
+    session_locked: bool,
+    suspended: bool,
+    wts_registered: bool,
+    dragging_out: bool,
+    cpu_temp_alerted: bool,
+    last_bar_hash: u64,
+    last_panel_sig: u64,
     dirty: bool,
     save_later: bool,
     save_retry: Option<Instant>,
 }
 impl Drop for App {
     fn drop(&mut self) {
+        // 先于 DrawGuard 销毁全部 DirectComposition 表面，保证 COM 逆序安全释放。
+        self.bar_dcomp = None;
+        self.multi.bars.clear();
+        if self.wts_registered {
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(self.bar);
+            }
+        }
         os::reserve(self.bar, &mut self.reserved, 0);
         if self.awake.is_some() {
             os::awake(false);
         }
         os::tray(self.bar, self.icon, NIM_DELETE, "");
+        if !self.store.isolated {
+            self.clipboard.save_to(&self.store.dir);
+            self.spotlight.save_frecency(&self.store.dir);
+        }
         if self.save_later
             && let Err(e) = self.store.save()
         {
@@ -311,30 +476,82 @@ impl Drop for App {
     }
 }
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: Store,
+        hinstance: HINSTANCE,
         icon: HICON,
         bar: HWND,
         panel: HWND,
         prefs: HWND,
         menu: HWND,
+        spot: HWND,
+        ql: HWND,
+        use_dcomp_bar: bool,
     ) -> windows_core::Result<Self> {
         let s = store.s.clone();
         let now = Instant::now();
         let mut clock = clock::Clock::default();
         clock.hwnd = panel;
+        clock.sync_settings(&s);
+        let mut audio = audio::Audio::start();
+        audio.set_wake(bar);
+        let mut registry = modules::ModuleRegistry::default();
+        registry.set_wake(bar);
+        glass::set_wallpaper_wake(bar);
+        if !store.isolated {
+            os::ensure_aumid_registered();
+        }
+        let config_watcher = (!store.isolated).then(|| config::ConfigWatcher::start(store.dir.clone(), bar));
+        let mut clipboard = clipboard::ClipboardHistory::default();
+        if !store.isolated {
+            clipboard.load_from(&store.dir);
+            clipboard.attach(bar, s.yes("ClipboardHistoryEnabled"));
+        }
+        let mut scene_hook = None;
+        if !store.isolated {
+            scenes::ForegroundHook::sync(&mut scene_hook, bar, &s);
+        }
+        let mut spotlight = spotlight::Spotlight::new(spot);
+        if !store.isolated {
+            spotlight.load_frecency(&store.dir);
+            spotlight.set_wake(bar);
+        }
+        let mut quicklook = files::quicklook::QuickLook::new(ql);
+        quicklook.set_wake(bar);
+        let primary_screen = os::primary();
+        let bar_dcomp = if use_dcomp_bar {
+            render_gpu::with_engine(|eng| eng.create_dcomp_surface(bar, 1, 1).ok()).flatten()
+        } else {
+            None
+        };
         Ok(Self {
             store,
             s,
+            hinstance,
             icon,
             bar,
             panel,
             prefs,
             flyout: flyout::Layer::new(menu),
+            multi: multibar::MultiBar::default(),
+            registry,
+            config_watcher,
+            clipboard,
+            spotlight,
+            quicklook,
+            shelf: None,
+            clip_panel: None,
+            scene_hook,
+            scene_hidden: false,
+            music_bar: bar::MusicBarState::default(),
             canvas: Canvas::new(1, 1, 1.)?,
+            bar_dcomp,
             popup: None,
             view: None,
             prefs_motion: None,
+            panel_morph: None,
+            panel_closing: None,
             hover_since: None,
             panel_dirty: false,
             backdrop_since: None,
@@ -342,16 +559,22 @@ impl App {
             target: files::DropTarget::register(bar)?,
             panel_target: files::DropTarget::register(panel)?,
             folders: vec![],
+            root_watcher: None,
             preloader: files::Preloader::default(),
             listing: None,
             pills: vec![],
             overflow: vec![],
             hover: None,
+            bar_pressed: None,
             opened: None,
+            opened_screen: None,
+            prev_foreground: HWND::default(),
+            showing_quick: false,
+            suppress_bar_up: false,
             quick: None,
             file: None,
             music: None,
-            audio: audio::Audio::start(),
+            audio,
             metrics: metrics::Metrics::with_enabled(false, false, false, false, false),
             clock,
             glass: Default::default(),
@@ -360,7 +583,8 @@ impl App {
             launches: Default::default(),
             scene: String::new(),
             front: String::new(),
-            screen: os::primary(),
+            screen: primary_screen,
+            panel_screen: primary_screen,
             point: POINT::default(),
             reveal: None,
             edge: None,
@@ -376,6 +600,16 @@ impl App {
             reserved: false,
             hidden: false,
             covered: false,
+            covered_since: None,
+            all_covered_since: None,
+            deep_slept: false,
+            session_locked: false,
+            suspended: false,
+            wts_registered: false,
+            dragging_out: false,
+            cpu_temp_alerted: false,
+            last_bar_hash: 0,
+            last_panel_sig: 0,
             dirty: true,
             save_later: false,
             save_retry: None,
@@ -465,15 +699,30 @@ impl App {
         self.close_panel();
         let initial = self.interval == 0;
         let changed = |keys: &[&str]| initial || keys.iter().any(|k| old[*k] != self.s[*k]);
-        let resize = changed(&["Scale", "ReserveDesktopSpace", "DesktopSpaceHeight"]);
+        let resize = changed(&[
+            "Scale",
+            "ReserveDesktopSpace",
+            "DesktopSpaceHeight",
+            "BarDensity",
+        ]);
         let hotkeys = changed(&[
             "RevealWithHotkey",
             "RevealHotkeyModifiers",
             "RevealHotkeyKey",
             "FolderShortcuts",
+            "SpotlightEnabled",
+            "ClipboardHistoryEnabled",
         ]);
+        if !self.store.isolated {
+            self.clipboard
+                .attach(self.bar, self.s.yes("ClipboardHistoryEnabled"));
+            scenes::ForegroundHook::sync(&mut self.scene_hook, self.bar, &self.store.s);
+        }
         if initial || folders_changed {
-            self.list()
+            self.list();
+            if !self.store.isolated {
+                self.root_watcher = files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
+            }
         }
         self.configure();
         if hotkeys && !os::hotkeys(self.bar, &self.s, !self.store.isolated) {
@@ -486,6 +735,7 @@ impl App {
         }
         if self.s.num("PillMaterial") < 3 && old.num("PillMaterial") >= 3 {
             self.glass = Default::default();
+            self.multi.release_all_glass();
             unsafe {
                 let _ = SetWindowDisplayAffinity(self.bar, WDA_NONE);
             }
@@ -493,6 +743,16 @@ impl App {
         if resize {
             self.resize()
         }
+        self.registry.configure(&self.s);
+        self.multi.sync(
+            self.hinstance,
+            w!("YukiDesk.Native.3"),
+            os::primary(),
+            &self.s,
+            self.hidden,
+            self.store.isolated,
+        );
+        self.multi.mark_all_dirty();
         if folders_changed || old["ShowFolders"] != self.s["ShowFolders"] {
             self.preload_icons();
         }
@@ -502,9 +762,19 @@ impl App {
     }
     fn configure(&mut self) {
         let s = &self.s;
-        let on = !self.hidden && !self.covered;
-        if !on {
+        let all_covered = self.covered && self.multi.bars.iter().all(|b| b.covered);
+        let deep_sleep = self.hidden
+            || self.session_locked
+            || self.suspended
+            || (all_covered
+                && self
+                    .all_covered_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(45)));
+        self.deep_slept = deep_sleep;
+        let on = !deep_sleep && !all_covered;
+        if deep_sleep {
             self.glass = Default::default();
+            self.multi.release_all_glass();
             if !self.panel_open() {
                 self.popup = None;
                 self.pg = Default::default();
@@ -512,42 +782,97 @@ impl App {
                 self.panel_dirty = false;
             }
         }
+        self.registry.set_paused(!on);
+        // 短暂遮挡（<45s，例如 Alt+Tab 切屏）仅暂停采样并保留 60 秒监控历史与后台线程，
+        // 避免频繁切屏冷启抖动；持续遮挡或锁屏/隐藏再彻底释放。
+        let metrics_enabled = !deep_sleep;
+        self.metrics.set_paused(!on);
         self.metrics.configure(
-            on && s.yes("ShowMonitorCpu"),
-            on && s.yes("ShowMonitorGpu"),
-            on && s.yes("ShowMonitorMemory"),
-            on && s.yes("ShowMonitorNetwork"),
-            on && s.yes("ShowBattery"),
+            metrics_enabled && s.yes("ShowMonitorCpu"),
+            metrics_enabled && s.yes("ShowMonitorGpu"),
+            metrics_enabled && s.yes("ShowMonitorMemory"),
+            metrics_enabled && s.yes("ShowMonitorNetwork"),
+            metrics_enabled && s.yes("ShowBattery"),
         );
+        self.audio
+            .set_spectrum_idle(s.yes("SpectrumIdleAnimation"));
         self.audio.configure(
-            on && s.yes("ShowVolume"),
-            (on || self.view.is_some()) && s.yes("ShowMusic"),
+            !deep_sleep && s.yes("ShowVolume"),
+            (!deep_sleep || self.view.is_some()) && s.yes("ShowMusic"),
             on && s.yes("ShowSpectrum"),
             s.str("PreferredMediaSource"),
         );
     }
+    fn dcomp_nchittest(&self, hwnd: HWND, l: LPARAM) -> Option<isize> {
+        let pt = POINT {
+            x: (l.0 & 0xFFFF) as i16 as i32,
+            y: ((l.0 >> 16) & 0xFFFF) as i16 as i32,
+        };
+        if hwnd == self.bar && self.bar_dcomp.is_some() {
+            let opaque = self.s.dec("BarBgOpacity") > 0.01
+                || (self.s.num("PillMaterial") >= 3 && self.s.dec("GlassGapFill") > 0.01)
+                || self.s.num("BarStyle") == 3
+                || self.target.active().is_some()
+                || {
+                    let x = (pt.x - self.screen.left) as f32 / self.canvas.dpi;
+                    let y = (pt.y - self.screen.top) as f32 / self.canvas.dpi;
+                    let bh = bar::bar_height(&self.s);
+                    self.pills.iter().any(|p| p.hit_in(x, y, bh))
+                        || bar::island_rects(&self.pills, self.canvas.w, &self.s)
+                            .into_iter()
+                            .any(|(ix, iy, iw, ih)| {
+                                x >= ix && x < ix + iw && y >= iy && y < iy + ih
+                            })
+                };
+            return Some(if opaque {
+                HTCLIENT as isize
+            } else {
+                HTTRANSPARENT as isize
+            });
+        }
+        if let Some(sb) = self
+            .multi
+            .bars
+            .iter()
+            .find(|b| b.hwnd == hwnd && b.dcomp.is_some())
+        {
+            return Some(if sb.opaque_at(pt, &self.s) {
+                HTCLIENT as isize
+            } else {
+                HTTRANSPARENT as isize
+            });
+        }
+        None
+    }
+
     fn resize(&mut self) {
         unsafe {
             let r = self.screen;
-            let w = r.right - r.left;
-            if os::bounds(self.bar).left != r.left || os::bounds(self.bar).top != r.top {
-                let _ = SetWindowPos(
-                    self.bar,
-                    None,
-                    r.left,
-                    r.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            let w = (r.right - r.left).max(1);
+            let dpi = os::dpi_for_rect(r) * self.s.dec("Scale");
+            let h = (bar::bar_height(&self.s) * dpi).round().max(1.) as i32;
+            let b = os::bounds(self.bar);
+            if b.left != r.left
+                || b.top != r.top
+                || (self.bar_dcomp.is_some() && ((b.right - b.left) != w || (b.bottom - b.top) != h))
+            {
+                let flags = if self.bar_dcomp.is_some() {
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                } else {
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                };
+                let _ = SetWindowPos(self.bar, None, r.left, r.top, w, h, flags);
             }
-            let dpi = GetDpiForWindow(self.bar) as f32 / 96. * self.s.dec("Scale");
-            let h = (46. * dpi).round() as i32;
             if self.canvas.dib.size != (SIZE { cx: w, cy: h }) || self.canvas.dpi != dpi {
                 match Canvas::new(w, h, dpi) {
-                    Ok(c) => self.canvas = c,
+                    Ok(mut c) => {
+                        apply_canvas_theme(&mut c, &self.s);
+                        self.canvas = c;
+                    }
                     Err(e) => log(e),
                 }
+            } else {
+                apply_canvas_theme(&mut self.canvas, &self.s);
             }
             let height = if !self.hidden
                 && !self.store.isolated
@@ -569,6 +894,9 @@ impl App {
             let visibility_changed = self.hidden == show;
             self.hidden = !show;
             self.covered = false;
+            self.covered_since = None;
+            self.all_covered_since = None;
+            self.deep_slept = false;
             self.close_panel();
             if !show {
                 self.reveal = None;
@@ -583,6 +911,7 @@ impl App {
                 self.render_bar()
             }
             let _ = ShowWindow(self.bar, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            self.multi.set_visible(show, &self.s, self.store.isolated);
             self.pin();
             self.schedule();
         }
@@ -590,6 +919,7 @@ impl App {
     fn reveal(&mut self, shortcut: i32) {
         self.reveal = Some(Instant::now() + ms(self.s.num("RevealDurationSeconds") as u64 * 1000));
         self.screen = os::reveal_screen(&self.s);
+        self.panel_screen = self.screen;
         self.show_bar(true);
         if (0..3).contains(&shortcut)
             && let Some(path) = self.s["FolderShortcuts"][shortcut as usize].as_str()
@@ -620,83 +950,246 @@ impl App {
         if self.hidden {
             return;
         }
-        let c = &self.canvas;
+        apply_canvas_theme(&mut self.canvas, &self.s);
         let a = self.audio.bar_snapshot();
         let m = self.metrics.snapshot();
-        let (pills, overflow) = bar::arrange(
-            bar::build(c, &self.s, &self.folders, &a, &m, &self.clock),
-            c.w,
-        );
-        if self.dirty
-            || !pills
-                .iter()
-                .map(|p| (&p.path, p.x, p.width))
-                .eq(self.pills.iter().map(|p| (&p.path, p.x, p.width)))
-        {
-            self.target.update(
-                pills
-                    .iter()
-                    .filter(|v| matches!(v.id, "folders" | "recycle"))
-                    .map(|v| (v.zone_rect(c.dpi), v.path.clone()))
-                    .collect(),
-                self.s.yes("CopyOnFolderDrop"),
+        let widgets = self.registry.widgets();
+        if !self.covered {
+            let c = &self.canvas;
+            let (pills, overflow) = bar::arrange(
+                bar::build_with_widgets(c, &self.s, &self.folders, &a, &m, &self.clock, &widgets),
+                c.w,
             );
+            // 顶栏状态指纹：内容、悬停、频谱、进度、封面和玻璃帧全未变化时跳过主屏重绘与整图上传。
+            let mut h = DefaultHasher::new();
+            for p in &pills {
+                p.id.hash(&mut h);
+                p.name.hash(&mut h);
+                p.path.hash(&mut h);
+                p.x.to_bits().hash(&mut h);
+                p.width.to_bits().hash(&mut h);
+            }
+            let active = (self.panel_screen == self.screen)
+                .then(|| {
+                    self.opened.as_ref().and_then(|open| {
+                        pills
+                            .iter()
+                            .position(|p| p.id == open.id && p.path == open.path)
+                    })
+                })
+                .flatten();
+            self.hover.hash(&mut h);
+            active.hash(&mut h);
+            self.bar_pressed.hash(&mut h);
+            a.muted.hash(&mut h);
+            a.has_session.hash(&mut h);
+            a.playing.hash(&mut h);
+            a.track.hash(&mut h);
+            let prog_step = if a.duration > 0.5 && a.position >= 0. {
+                ((a.position / a.duration).clamp(0., 1.) * 180.) as u32
+            } else {
+                0
+            };
+            prog_step.hash(&mut h);
+            a.cover
+                .as_ref()
+                .map(|c| std::sync::Arc::as_ptr(c) as usize)
+                .hash(&mut h);
+            for b in a.bands {
+                b.to_bits().hash(&mut h);
+            }
+            self.glass.revision().hash(&mut h);
+            self.target.active().is_some().hash(&mut h);
+            c.dark.hash(&mut h);
+            c.accent.hash(&mut h);
+            let fp = h.finish();
+            if self.dirty || fp != self.last_bar_hash || self.music_bar.needs_frame() {
+                self.last_bar_hash = fp;
+                draw::perf::BAR_PAINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let bar_h = bar::bar_height(&self.s);
+                if self.dirty
+                    || !pills
+                        .iter()
+                        .map(|p| (&p.path, p.x, p.width))
+                        .eq(self.pills.iter().map(|p| (&p.path, p.x, p.width)))
+                {
+                    self.target.update(
+                        pills
+                            .iter()
+                            .filter(|v| matches!(v.id, "folders" | "recycle"))
+                            .map(|v| (v.zone_rect_in(c.dpi, bar_h), v.path.clone()))
+                            .collect(),
+                        self.s.yes("CopyOnFolderDrop"),
+                    );
+                }
+                self.pills = pills;
+                self.overflow = overflow;
+                self.dirty = false;
+                let use_dcomp = self.bar_dcomp.is_some();
+                let mut gpu_batch = Vec::new();
+                c.start();
+                bar::paint_with_music_batch(
+                    c,
+                    &self.s,
+                    &self.glass,
+                    &self.pills,
+                    self.hover,
+                    active,
+                    self.bar_pressed,
+                    &a,
+                    &mut self.music_bar,
+                    use_dcomp.then_some(&mut gpu_batch),
+                );
+                panels::feedback(c, &self.target);
+                if let Err(e) = c.end() {
+                    log(e);
+                } else if let Some(surface) = self.bar_dcomp.as_mut() {
+                    let src = self.glass.gpu_frame_source(&self.s);
+                    let (fk, sharp_opt) = match src {
+                        Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
+                        None => (0, None),
+                    };
+                    let bar_bg = bar::dcomp_bar_bg_premul(&self.s);
+                    let res = render_gpu::with_engine(|eng| {
+                        eng.present_dcomp_bar(
+                            surface,
+                            fk,
+                            sharp_opt,
+                            &gpu_batch,
+                            bar_bg,
+                            c.dib.bytes(),
+                            c.dib.size.cx as u32,
+                            c.dib.size.cy as u32,
+                        )
+                    });
+                    if matches!(res, Some(Err(_)) | None) {
+                        self.bar_dcomp = None;
+                        self.bar_dcomp = render_gpu::with_engine(|eng| {
+                            eng.create_dcomp_surface(
+                                self.bar,
+                                c.dib.size.cx as u32,
+                                c.dib.size.cy as u32,
+                            )
+                            .ok()
+                        })
+                        .flatten();
+                        self.dirty = true;
+                    }
+                } else {
+                    let point = POINT {
+                        x: self.screen.left,
+                        y: self.screen.top,
+                    };
+                    if let Err(e) = c.present(self.bar, point, 255) {
+                        log(e)
+                    }
+                }
+            }
         }
-        self.pills = pills;
-        self.overflow = overflow;
-        self.dirty = false;
-        c.start();
-        bar::paint(c, &self.s, &self.glass, &self.pills, self.hover, &a);
-        panels::feedback(c, &self.target);
-        let point = POINT {
-            x: self.screen.left,
-            y: self.screen.top,
-        };
-        if let Err(e) = c.end().and_then(|_| c.present(self.bar, point, 255)) {
-            log(e)
+        // 副屏独立按自身指纹渲染，绝不受主屏指纹早退或主屏被遮挡连坐阻断。
+        if !self.multi.bars.is_empty() {
+            let dark = os::dark(self.s.num("SettingsThemeMode"));
+            let dynamic_accent = match self.s.num("AccentSource") {
+                1 => os::system_accent_color(),
+                2 => glass::wallpaper_dominant_color(),
+                _ => None,
+            };
+            self.multi.render_all(
+                &self.s,
+                &self.folders,
+                &a,
+                &m,
+                &self.clock,
+                &widgets,
+                dark,
+                dynamic_accent,
+                self.opened.as_ref(),
+                self.panel_screen,
+            );
         }
     }
     fn schedule(&mut self) {
-        let shown = !self.hidden && !self.covered;
-        let mut dt = if self.s.yes("RevealOnTopEdge")
-            || self.reveal.is_some()
+        if self.session_locked || self.suspended {
+            if self.interval != 0 {
+                unsafe {
+                    let _ = KillTimer(Some(self.bar), TIME);
+                }
+                self.interval = 0;
+            }
+            return;
+        }
+        let now = Instant::now();
+        let any_multi_visible = self.multi.bars.iter().any(|b| !b.covered);
+        let shown = !self.hidden && (!self.covered || any_multi_visible);
+        let need_edge_scan = self.s.yes("RevealOnTopEdge")
+            && !self.hidden
+            && (self.covered || self.s.yes("RevealOnPointerScreen"));
+        let mut dt = if self.reveal.is_some()
             || self.listing.is_some()
             || self.preloader.pending()
             || (self.ui.search || self.ui.editor.is_some()) && self.view.is_some()
         {
             95
+        } else if need_edge_scan {
+            let p = os::cursor();
+            let top = os::reveal_screen(&self.s).top;
+            let dist = (p.y - top).abs();
+            if dist <= 24 {
+                60
+            } else if dist <= 120 {
+                120
+            } else {
+                300
+            }
         } else {
-            500
+            1000
         };
         if shown {
             if self.panel_open() || self.edge.is_some() || self.hover.is_some() {
                 dt = dt.min(50);
             }
             if self.s.num("PillMaterial") >= 3 {
-                let hz = match self.s.num("GlassMaxFps") {
-                    0 => 48,
-                    v => v.max(1),
-                };
-                dt = dt.min((1000 / hz).max(10) as u32);
+                if let Some(delay) = self.glass.next_delay(now) {
+                    dt = dt.min(delay);
+                }
+                if let Some(delay) = self.multi.next_glass_delay(now) {
+                    dt = dt.min(delay);
+                }
             }
-            if self.s.yes("ShowSpectrum") {
-                dt = dt.min(self.audio.spectrum_interval().unwrap_or(95));
+            if self.s.yes("ShowSpectrum")
+                && let Some(interval) = self.audio.spectrum_interval()
+            {
+                dt = dt.min(interval);
             }
-            if bar::music_frame() {
+            if self.music_bar.needs_frame() || self.multi.any_music_frame() {
                 dt = dt.min(24)
             }
         }
         if self.launches.pending() {
             dt = dt.min(95);
         }
+        if let Some(start) = self.hover_since {
+            let rem = 48u32.saturating_sub(now.saturating_duration_since(start).as_millis() as u32);
+            dt = dt.min(rem.max(10));
+        }
         // Windows 的 SetTimer 在 15.6 ms 时钟上会把 16 ms 取整到两个时钟周期。
+        if self.quicklook.is_animated() {
+            dt = dt.min(100);
+        }
+        if self.view.is_some()
+            && let Some(delay) = self.ui.toast_next_delay()
+        {
+            dt = dt.min(delay);
+        }
         if self.animating
+            || self.panel_morph.is_some()
+            || self.panel_closing.is_some()
             || self.flyout.animating
             || self.file.as_ref().is_some_and(files::Panel::scrolling)
-            || self.hover_since.is_some()
+            || (self.opened.as_ref().is_some_and(|p| p.id == "clock") && self.clock.animating())
             || self.panel_dirty
             || self.prefs_motion.is_some()
-            || self.view.is_some() && self.ui.animating()
+            || self.view.is_some() && (self.ui.animating() || self.ui.toast_needs_redraw())
         {
             dt = 10
         }
@@ -708,6 +1201,10 @@ impl App {
         }
     }
     fn tick(&mut self) {
+        if self.session_locked || self.suspended {
+            self.schedule();
+            return;
+        }
         self.poll_launches();
         let now = Instant::now();
         let second = now.duration_since(self.last) >= ms(980);
@@ -717,12 +1214,12 @@ impl App {
             if self.clock.tick(&mut self.store.s) {
                 self.s["FocusToday"] = self.store.s["FocusToday"].clone();
                 self.save();
-                os::tray(
+                os::toast_notify_async(
                     self.bar,
                     self.icon,
-                    NIM_MODIFY,
-                    "倒计时已结束，打开时钟查看或开始下一轮。",
-                )
+                    "YukiDesk 倒计时",
+                    "倒计时已结束，打开时钟查看或重新开始。",
+                );
             }
             if self.save_later
                 && self.save_retry.is_none_or(|retry| now >= retry)
@@ -731,16 +1228,47 @@ impl App {
                 && !self.animating
             {
                 self.save()
+            } else if !self.save_later
+                && self
+                    .config_watcher
+                    .as_ref()
+                    .is_some_and(config::ConfigWatcher::take_changed)
+                && self.store.reload_if_external()
+            {
+                self.changed(false);
+            }
+            if !self.store.isolated {
+                self.clipboard.flush_if_dirty(&self.store.dir);
             }
             if self.awake.is_some_and(|t| now >= t) {
                 os::awake(false);
                 self.awake = None;
             }
-            if let Some(note) = self.jobs.poll(
-                !self.store.isolated && self.s.yes("AutoCheckUpdate"),
-                self.s.yes("AutoUpdate"),
-            ) {
+            if let Some(note) = {
+                self.jobs.beta = self.s.yes("BetaChannel");
+                self.jobs.poll(
+                    !self.store.isolated && self.s.yes("AutoCheckUpdate"),
+                    self.s.yes("AutoUpdate"),
+                )
+            } {
                 os::tray(self.bar, self.icon, NIM_MODIFY, &note)
+            }
+            // CPU 高温预警（迟滞防抖：超过 CpuAlertTemp 触发原生 Toast，降温 5°C 重置）
+            if !self.store.isolated
+                && let Some(temp) = self.metrics.snapshot().cpu_temp
+            {
+                let limit = self.s.num("CpuAlertTemp").clamp(50, 105) as f64;
+                if !self.cpu_temp_alerted && temp >= limit {
+                    self.cpu_temp_alerted = true;
+                    os::toast_notify_async(
+                        self.bar,
+                        self.icon,
+                        "YukiDesk CPU 高温预警",
+                        format!("当前处理器温度已达 {temp:.0} °C（阈值 {limit:.0} °C），请注意散热。"),
+                    );
+                } else if self.cpu_temp_alerted && temp <= limit - 5. {
+                    self.cpu_temp_alerted = false;
+                }
             }
             if self.jobs.should_exit() {
                 unsafe { PostQuitMessage(0) }
@@ -751,30 +1279,28 @@ impl App {
             {
                 self.draw_settings()
             }
-            if !self.scene.is_empty()
-                || !self.s.items("AppScenes").is_empty()
-                || !self.s.items("EdgeExcludedApps").is_empty()
+            let needs_poll_scenes = self.scene_hook.is_none()
+                || self
+                    .s
+                    .items("AppScenes")
+                    .iter()
+                    .any(|r| r.yes("OnlyFullscreen") || r.yes("OnlyOnBattery"));
+            if needs_poll_scenes
+                && (!self.scene.is_empty()
+                    || self.scene_hidden
+                    || !self.s.items("AppScenes").is_empty()
+                    || !self.s.items("EdgeExcludedApps").is_empty())
             {
-                self.front = os::foreground();
-                if self.view.is_none() && !self.panel_open() {
-                    let name = self
-                        .store
-                        .s
-                        .items("AppScenes")
-                        .iter()
-                        .find(|v| v.str("Program").eq_ignore_ascii_case(&self.front))
-                        .map_or("", |v| v.str("Preset"));
-                    if name != self.scene {
-                        self.scene = name.into();
-                        self.changed(false);
-                    }
-                }
+                self.eval_scenes();
             }
             if now.duration_since(self.rare) >= ms(3000) {
                 self.rare = now;
-                self.list();
-                if !self.hidden {
+                if self.root_watcher.is_none() && !self.store.isolated {
+                    self.list();
+                }
+                if !self.hidden && !self.covered {
                     self.pin();
+                    self.multi.pin_all();
                 }
             }
         }
@@ -785,8 +1311,11 @@ impl App {
         if self.flyout.animating {
             self.step_file_menu(now);
         }
-        // 托盘卡片不依赖顶栏的可见性。
-        if self.quick.is_some() && (self.hidden || self.covered) {
+        if self.panel_closing.is_some() {
+            self.step_panel_closing(now);
+        }
+        self.quicklook.tick(&self.s);
+        if self.panel_open() && (self.hidden || self.covered) {
             self.poll_panel(now)
         }
         if !self.hidden {
@@ -806,7 +1335,6 @@ impl App {
                     >= ms(self.s.num("RevealEdgeDwellMs") as _)
                 {
                     self.reveal(-1);
-                    self.reveal = Some(now + ms(400));
                 }
             } else {
                 self.edge = None
@@ -821,6 +1349,7 @@ impl App {
                 self.pin();
                 self.dirty = true
             }
+            let mut cover_changed = false;
             if second {
                 let hidden = self.s.yes("EcoWhenCovered")
                     && !self.panel_open()
@@ -828,14 +1357,18 @@ impl App {
                     && platform::covered(self.bar);
                 if hidden != self.covered {
                     self.covered = hidden;
-                    self.configure();
-                    self.dirty = true
+                    self.covered_since = hidden.then_some(now);
+                    cover_changed = true;
+                    self.dirty = true;
                 }
             }
-            if !self.covered {
-                self.poll_panel(now);
-                let gl = self.s.num("PillMaterial") >= 3
-                    && self.glass.sample(
+            if !self.session_locked && !self.suspended {
+                if !self.covered {
+                    self.poll_panel(now);
+                }
+                let gl = !self.covered
+                    && self.s.num("PillMaterial") >= 3
+                    && self.glass.sample_with_batch(
                         self.bar,
                         POINT {
                             x: self.screen.left,
@@ -844,9 +1377,29 @@ impl App {
                         &self.canvas,
                         &self.s,
                         false,
+                        self.bar_dcomp.is_some(),
                     );
+                let (multi_gl, multi_cov_changed) =
+                    self.multi.poll_glass_and_cover(&self.s, second, now);
+                let all_covered = self.covered && self.multi.bars.iter().all(|b| b.covered);
+                if all_covered {
+                    self.all_covered_since.get_or_insert(now);
+                } else {
+                    self.all_covered_since = None;
+                }
+                if cover_changed
+                    || multi_cov_changed
+                    || (!self.deep_slept
+                        && all_covered
+                        && self
+                            .all_covered_since
+                            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(45)))
+                {
+                    self.configure();
+                }
                 let loud = self.s.yes("ShowSpectrum") && self.audio.spectrum_frame();
-                if self.dirty || second || gl || loud || bar::music_frame() {
+                let music_anim = self.music_bar.needs_frame() || self.multi.any_music_frame();
+                if self.dirty || second || gl || multi_gl || loud || music_anim {
                     self.render_bar()
                 }
             }
@@ -867,6 +1420,7 @@ impl App {
                 os::tray(self.bar, self.icon, NIM_ADD, "");
                 self.reserved = false;
                 self.resize();
+                self.multi.reset_reserved(&self.s, self.store.isolated);
                 return true;
             }
             if hwnd == self.flyout.hwnd {
@@ -878,6 +1432,28 @@ impl App {
                 }
                 return self.flyout.canvas.is_some() && self.panel_event(msg, w, l);
             }
+            if hwnd == self.spotlight.hwnd {
+                if msg == WM_CLOSE {
+                    self.spotlight.close();
+                    return true;
+                }
+                let (handled, act) = self.spotlight.event(msg, w, &self.s, &self.clipboard);
+                if let Some(act) = act {
+                    self.run_spotlight_action(act);
+                }
+                return handled;
+            }
+            if hwnd == self.quicklook.hwnd {
+                if msg == WM_CLOSE {
+                    self.quicklook.close();
+                    return true;
+                }
+                let (handled, open_path) = self.quicklook.event(msg, w, &self.s);
+                if let Some(open_path) = open_path {
+                    let _ = self.open_target(open_path, true);
+                }
+                return handled;
+            }
             if msg == WM_CLOSE {
                 if hwnd == self.prefs {
                     self.hide_settings()
@@ -887,7 +1463,7 @@ impl App {
                     self.panel_event(WM_CANCELMODE, w, l);
                 } else if hwnd == self.panel {
                     self.close_panel()
-                } else {
+                } else if hwnd == self.bar {
                     PostQuitMessage(0)
                 }
                 return true;
@@ -898,8 +1474,164 @@ impl App {
             if hwnd == self.panel {
                 return self.panel_event(msg, w, l);
             }
+            if self.multi.has(hwnd) {
+                let p = os::cursor();
+                match msg {
+                    WM_MOUSEMOVE => {
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            let h = sb.hit(p);
+                            if sb.hover != h {
+                                sb.hover = h;
+                                sb.dirty = true;
+                                self.render_bar();
+                            }
+                        }
+                    }
+                    WM_LBUTTONDOWN => {
+                        self.suppress_bar_up = false;
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            sb.pressed = sb.hit(p);
+                            sb.dirty = true;
+                            self.render_bar();
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        if std::mem::take(&mut self.suppress_bar_up) {
+                            if let Some(sb) = self.multi.find_mut(hwnd) {
+                                sb.pressed = None;
+                                sb.dirty = true;
+                            }
+                            self.render_bar();
+                            return true;
+                        }
+                        let clicked = self.multi.find_mut(hwnd).and_then(|sb| {
+                            sb.pressed = None;
+                            sb.dirty = true;
+                            let idx = sb.hit(p)?;
+                            Some((sb.screen, sb.pills[idx].clone()))
+                        });
+                        if let Some((scr, pill)) = clicked {
+                            self.panel_screen = scr;
+                            self.activate(pill);
+                        }
+                        self.render_bar();
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        let dbl = self.multi.find_mut(hwnd).and_then(|sb| {
+                            let idx = sb.hit(p)?;
+                            let pill = sb.pills[idx].clone();
+                            matches!(pill.id, "folders" | "recycle").then_some(pill)
+                        });
+                        if let Some(pill) = dbl {
+                            self.suppress_bar_up = true;
+                            if self.open_target(pill.path, false) {
+                                self.close_panel();
+                            }
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        let right = self.multi.find_mut(hwnd).map(|sb| {
+                            let hit = sb.hit(p).and_then(|idx| sb.pills.get(idx).cloned());
+                            (sb.screen, hit)
+                        });
+                        if let Some((scr, hit)) = right {
+                            self.panel_screen = scr;
+                            if let Some(pill) = hit {
+                                self.show_quick(
+                                    quick::Sheet::for_pill(&pill, self.hidden),
+                                    Some(pill),
+                                );
+                            } else {
+                                self.tray_menu();
+                            }
+                        }
+                    }
+                    WM_MOUSEWHEEL => {
+                        let on_vol = self.multi.find_mut(hwnd).is_some_and(|sb| {
+                            sb.hit(p)
+                                .and_then(|idx| sb.pills.get(idx))
+                                .is_some_and(|pill| pill.id == "volume")
+                        });
+                        if on_vol {
+                            self.audio.wheel_volume((w.0 >> 16) as i16);
+                        }
+                    }
+                    WM_DPICHANGED | os::SPACE => {
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            sb.resize(&self.s, self.store.isolated);
+                            sb.dirty = true;
+                        }
+                        self.render_bar();
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
             match msg {
                 WM_TIMER if w.0 == TIME => self.tick(),
+                WM_WAKE => {
+                    if w.0 == 1 {
+                        scenes::ack_wake();
+                        self.eval_scenes();
+                    } else if w.0 == 2 {
+                        self.audio.refresh_devices();
+                        self.dirty = true;
+                        self.tick();
+                    } else {
+                        self.dirty = true;
+                        self.tick();
+                    }
+                }
+                0x031D /* WM_CLIPBOARDUPDATE */ => self.clipboard.on_update(),
+                WM_HOTKEY if w.0 == 20 => {
+                    if self.spotlight.visible {
+                        self.spotlight.close();
+                    } else {
+                        self.close_panel();
+                        self.spotlight.open(&self.s, &self.folders, &self.clipboard);
+                    }
+                }
+                WM_HOTKEY if w.0 == 21 => {
+                    if self.opened.as_ref().is_some_and(|p| p.id == "clipboard") {
+                        self.close_panel();
+                    } else {
+                        self.prev_foreground = GetForegroundWindow();
+                        self.panel_screen = os::reveal_screen(&self.s);
+                        self.show_panel(Pill {
+                            id: "clipboard",
+                            name: "剪贴板历史".into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                WM_HOTKEY if w.0 == 22 => {
+                    let bar_raw = self.bar.0 as isize;
+                    let icon_raw = self.icon.0 as isize;
+                    let _ = std::thread::Builder::new()
+                        .name("YukiDesk GlobalMic".into())
+                        .spawn(move || {
+                            if let Some(next) = audio::devices::toggle_mic_muted() {
+                                if bar_raw != 0 {
+                                    let _ = PostMessageW(
+                                        Some(HWND(bar_raw as *mut _)),
+                                        WM_WAKE,
+                                        WPARAM(2),
+                                        LPARAM(0),
+                                    );
+                                }
+                                os::toast_notify_async(
+                                    HWND(bar_raw as *mut _),
+                                    HICON(icon_raw as *mut _),
+                                    "YukiDesk 麦克风控制",
+                                    if next {
+                                        "系统默认麦克风已静音（Ctrl+Shift+M 恢复）"
+                                    } else {
+                                        "系统默认麦克风已恢复收音"
+                                    },
+                                );
+                            }
+                        });
+                }
                 WM_HOTKEY => self.reveal(w.0 as i32 - 10),
                 TRIGGER => self.show_settings(false),
                 os::TRAY => match l.0 as u32 {
@@ -907,18 +1639,90 @@ impl App {
                     WM_RBUTTONUP => self.tray_menu(),
                     _ => {}
                 },
-                WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                    self.close_panel();
+                WM_WTSSESSION_CHANGE => {
+                    if w.0 == WTS_SESSION_LOCK as usize {
+                        self.session_locked = true;
+                        self.close_panel();
+                        self.configure();
+                        self.schedule();
+                    } else if w.0 == WTS_SESSION_UNLOCK as usize {
+                        self.session_locked = false;
+                        self.covered = false;
+                        self.covered_since = None;
+                        self.all_covered_since = None;
+                        self.deep_slept = false;
+                        self.configure();
+                        self.dirty = true;
+                        self.render_bar();
+                        self.schedule();
+                    }
+                }
+                WM_POWERBROADCAST => match w.0 as u32 {
+                    PBT_APMSUSPEND => {
+                        self.suspended = true;
+                        self.close_panel();
+                        self.configure();
+                        self.schedule();
+                    }
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        self.suspended = false;
+                        self.covered = false;
+                        self.covered_since = None;
+                        self.all_covered_since = None;
+                        self.deep_slept = false;
+                        self.configure();
+                        self.metrics.refresh_now();
+                        self.dirty = true;
+                        self.render_bar();
+                        self.schedule();
+                    }
+                    PBT_APMPOWERSTATUSCHANGE => {
+                        self.metrics.refresh_now();
+                        self.dirty = true;
+                    }
+                    _ => {}
+                },
+                WM_DPICHANGED => {
+                    os::invalidate_monitors_cache();
+                    if self.reveal.is_none() {
+                        self.screen = os::primary();
+                    }
+                    self.resize();
+                    self.multi.mark_all_dirty();
+                    self.dirty = true;
+                    self.render_bar();
+                    self.schedule();
+                }
+                WM_DISPLAYCHANGE => {
+                    os::invalidate_monitors_cache();
+                    self.reveal = None;
+                    self.close_panel_immediate();
                     self.screen = os::primary();
                     self.resize();
-                    self.render_bar()
-                }
-                WM_SETTINGCHANGE => {
-                    self.draw_settings();
+                    self.multi.sync(
+                        self.hinstance,
+                        w!("YukiDesk.Native.3"),
+                        self.screen,
+                        &self.s,
+                        self.hidden,
+                        self.store.isolated,
+                    );
+                    self.multi.mark_all_dirty();
                     self.dirty = true;
+                    self.render_bar();
+                    self.schedule();
+                }
+                WM_SETTINGCHANGE | 0x0320 /* WM_DWMCOLORIZATIONCOLORCHANGED */ => {
+                    os::invalidate_theme_cache();
+                    glass::notify_wallpaper_changed();
+                    self.draw_settings();
+                    self.multi.mark_all_dirty();
+                    self.dirty = true;
+                    self.render_bar();
                 }
                 os::SPACE if w.0 == ABN_POSCHANGED as usize => self.resize(),
                 WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
                 | WM_LBUTTONUP
                 | WM_RBUTTONUP
                 | WM_MOUSEWHEEL
@@ -928,6 +1732,96 @@ impl App {
                 _ => return false,
             }
             true
+        }
+    }
+    fn eval_scenes(&mut self) {
+        let (proc_name, title, fullscreen) = os::foreground_info();
+        self.front = proc_name.clone();
+        if self.view.is_some() || self.panel_open() || self.store.isolated {
+            return;
+        }
+        let on_battery = self
+            .metrics
+            .snapshot()
+            .battery
+            .map_or_else(os::on_battery_power, |b| !b.plugged);
+        let matched = scenes::match_scene(&self.store.s, &proc_name, &title, fullscreen, on_battery);
+        if matched.hide_bar != self.scene_hidden {
+            self.scene_hidden = matched.hide_bar;
+            if matched.hide_bar && !self.hidden {
+                self.show_bar(false);
+            } else if !matched.hide_bar && self.hidden {
+                self.show_bar(true);
+            }
+        }
+        if matched.preset != self.scene {
+            self.scene = matched.preset;
+            self.changed(false);
+        }
+    }
+    fn run_spotlight_action(&mut self, act: spotlight::SpotAction) {
+        use spotlight::SpotAction::*;
+        match act {
+            OpenPath(p) => {
+                let _ = self.open_target(p, true);
+            }
+            CopyText(t) => {
+                os::copy_text(self.bar, &t);
+            }
+            CopyClip(id) => {
+                self.clipboard.copy_back(id);
+            }
+            SettingsPage(page) => {
+                self.show_settings(false);
+                self.action(&format!("page:{page}"));
+            }
+            Power(idx) => os::power(self.bar, idx),
+            Preset(idx) => {
+                self.action(&format!("preset:{idx}"));
+            }
+            ToggleShelf => {
+                self.panel_screen = os::reveal_screen(&self.s);
+                self.show_panel(Pill {
+                    id: "shelf",
+                    name: "暂存架".into(),
+                    ..Default::default()
+                });
+            }
+            ToggleClipboard => {
+                self.panel_screen = os::reveal_screen(&self.s);
+                self.show_panel(Pill {
+                    id: "clipboard",
+                    name: "剪贴板历史".into(),
+                    ..Default::default()
+                });
+            }
+            FocusWindow(hwnd_raw) => unsafe {
+                let target = HWND(hwnd_raw as *mut _);
+                if IsWindow(Some(target)).as_bool() {
+                    if IsIconic(target).as_bool() {
+                        let _ = ShowWindow(target, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(target);
+                }
+            },
+            OpenUrl(url) => {
+                let _ = self.open_target(url, false);
+            }
+            ToggleFocus => {
+                self.clock.toggle_focus(&self.s);
+                self.dirty = true;
+                self.render_bar();
+            }
+            ToggleTheme => {
+                let cur = self.store.s.num("SettingsThemeMode");
+                let dark = os::dark(cur);
+                self.store.s["SettingsThemeMode"] = (if dark { 1 } else { 2 }).into();
+                self.changed(true);
+            }
+            WebSearch(q) => {
+                let encoded = spotlight::url_encode(&q);
+                let _ = self.open_target(format!("https://www.bing.com/search?q={encoded}"), false);
+            }
         }
     }
     fn tray_menu(&mut self) {

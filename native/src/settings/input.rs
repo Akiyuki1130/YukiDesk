@@ -305,6 +305,23 @@ impl Settings {
             false
         }
     }
+    pub fn selected_text(&mut self) -> Option<String> {
+        let text = if let Some(e) = &self.editor {
+            &e.value
+        } else if self.search {
+            &self.query
+        } else {
+            return None;
+        };
+        self.input.clamp(text);
+        let range = self.input.range();
+        (!range.is_empty()).then(|| text[range].to_owned())
+    }
+    pub fn cut_selected(&mut self) -> Option<String> {
+        let cut = self.selected_text()?;
+        self.insert("");
+        Some(cut)
+    }
     pub fn insert(&mut self, s: &str) {
         if let Some(e) = &mut self.editor {
             self.input.write(&mut e.value, s)
@@ -424,5 +441,16 @@ mod tests {
         s.input_key(VK_LEFT, false, true);
         s.insert("名");
         assert_eq!(s.editor.unwrap().value, "文件名");
+    }
+    #[test]
+    fn copy_and_cut_selection_work_on_utf8() {
+        let mut s = Settings::default();
+        s.edit("test", "编辑", "雪花桌面");
+        s.input_key(VK_END, false, false);
+        s.input_key(VK_LEFT, false, true);
+        s.input_key(VK_LEFT, false, true);
+        assert_eq!(s.selected_text().as_deref(), Some("桌面"));
+        assert_eq!(s.cut_selected().as_deref(), Some("桌面"));
+        assert_eq!(s.editor.unwrap().value, "雪花");
     }
 }

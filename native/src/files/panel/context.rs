@@ -15,6 +15,7 @@ enum Action {
     Preview,
     Pin,
     Favorite,
+    Shelf,
     Copy,
     Cut,
     Paste,
@@ -433,9 +434,13 @@ impl Panel {
                 },
                 "\u{e718}",
             );
+            menu.row(Shelf, "加入暂存架", "\u{e8de}");
             menu.row(Favorite, "固定到常用项", "\u{e734}");
         } else if selected {
             menu.tools(&[CUT, COPY, DELETE]);
+            if !bin {
+                menu.row(Shelf, "全部加入暂存架", "\u{e8de}");
+            }
             menu.row(Deselect, "取消选择", "\u{e8e6}");
         } else {
             if !bin {
@@ -516,9 +521,19 @@ impl Panel {
             (self.viewport.width - 72., 93.),
         );
         if self.bin() {
+            let active = match self.bin_sort.as_str() {
+                "size" => "size",
+                "name" => "name",
+                _ => "newest",
+            };
             menu.options(
-                [(Sort("newest"), "最近删除"), (Sort("name"), "按名称排序")].into_iter(),
-                Sort(if self.newest { "newest" } else { "name" }),
+                [
+                    (Sort("newest"), "最近删除"),
+                    (Sort("size"), "从大到小"),
+                    (Sort("name"), "按名称排序"),
+                ]
+                .into_iter(),
+                Sort(active),
                 1,
             );
         } else {
@@ -564,8 +579,10 @@ impl Panel {
             }
             Sort(key) => {
                 if self.bin() {
-                    self.newest = key == "newest";
-                    settings["RecycleNewestFirst"] = self.newest.into()
+                    self.bin_sort = key.into();
+                    if key != "size" {
+                        settings["RecycleNewestFirst"] = (key == "newest").into();
+                    }
                 } else {
                     self.sort = key.into();
                     safe_view(settings, &self.path)["Sort"] = key.into();
@@ -604,6 +621,13 @@ impl Panel {
             Delete => self.command("delete", index),
             Properties => self.command("properties", index),
             Favorite => add_favorite(index.map_or(&self.path, |i| &self.items[i].path), settings),
+            Shelf => {
+                self.shelf_add = self
+                    .targets(index)
+                    .into_iter()
+                    .map(|it| it.path.clone())
+                    .collect();
+            }
             Empty => empty_bin(self.hwnd),
             Refresh => {
                 let _ = self.jobs.send(Job::Reload);

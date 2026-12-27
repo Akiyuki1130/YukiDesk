@@ -65,11 +65,13 @@ pub(super) struct Sensors {
     amd: Option<Amd>,
 }
 impl Sensors {
-    pub(super) fn poll(&mut self, flags: Enabled, sample: &mut Snapshot) {
+    pub(super) fn poll(&mut self, flags: Enabled, detailed: bool, sample: &mut Snapshot) {
         let now = Instant::now();
+        // 非展开态延长 DXGI 枚举间隔至 120s，避免频繁查询适配器。
+        let enum_period = Duration::from_secs(if detailed { 30 } else { 120 });
         if self
             .last
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+            .is_none_or(|t| now.duration_since(t) >= enum_period)
         {
             let list = enumerate();
             if !self
@@ -85,26 +87,32 @@ impl Sensors {
             self.adapters = list;
             self.last = Some(now);
         }
-        if self.retry.is_none_or(|due| now >= due) {
-            self.retry = Some(now + Duration::from_secs(60));
-            if self.amd.is_none() && self.adapters.iter().any(|g| g.vendor == 0x1002) {
-                self.amd = Amd::new();
-            }
-            if self.nv.is_none() && flags.gpu && self.adapters.iter().any(|g| g.vendor == 0x10de) {
-                self.nv = Nvidia::new();
-            }
-        }
         for gpu in &mut self.adapters {
             gpu.temp = None;
             gpu.mhz = None;
         }
-        if let Some(amd) = &self.amd {
-            amd.poll(&mut self.adapters, flags.cpu, sample);
-        }
-        if flags.gpu {
-            if let Some(nv) = &self.nv {
+        // 仅在性能面板展开时初始化与轮询 NVML/ADL，避免在笔记本上每秒唤醒休眠独显。
+        if detailed {
+            if self.retry.is_none_or(|due| now >= due) {
+                self.retry = Some(now + Duration::from_secs(60));
+                if self.amd.is_none() && self.adapters.iter().any(|g| g.vendor == 0x1002) {
+                    self.amd = Amd::new();
+                }
+                if self.nv.is_none() && flags.gpu && self.adapters.iter().any(|g| g.vendor == 0x10de)
+                {
+                    self.nv = Nvidia::new();
+                }
+            }
+            if let Some(amd) = &self.amd {
+                amd.poll(&mut self.adapters, flags.cpu, sample);
+            }
+            if flags.gpu
+                && let Some(nv) = &self.nv
+            {
                 nv.poll(&mut self.adapters);
             }
+        }
+        if flags.gpu {
             sample.gpus.clone_from(&self.adapters);
         }
     }

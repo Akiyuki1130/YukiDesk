@@ -155,10 +155,93 @@ impl Picker {
                     p.add(value, label, "", selected);
                 }
             }
+            if id == "source" && !s.yes("ShowMusic") && p.items.len() <= 1 {
+                p.add(
+                    "",
+                    "请先开启「音乐」模块",
+                    "在「概览」或「顶栏布局」中启用音乐胶囊后即可选择播放器",
+                    false,
+                );
+                p.disable();
+            }
             if !current.is_empty() && !p.items.iter().any(|v| v.selected) {
                 p.add(current, current, "当前不可用", true);
                 p.disable();
             }
+            return Some(p);
+        }
+        if id == "uiFont" {
+            let current = s.str("UiFontFamily");
+            let mut p = Self::new(id, "界面字体");
+            p.add("", "默认（Microsoft YaHei UI）", "系统标准中文无衬线字体", current.is_empty());
+            for font in crate::draw::available_ui_fonts() {
+                if !font.eq_ignore_ascii_case("Microsoft YaHei UI") {
+                    let sel = font.eq_ignore_ascii_case(current);
+                    p.add(font.clone(), font, "", sel);
+                }
+            }
+            return Some(p);
+        }
+        if id == "themePreset" {
+            let cur = s.num("ThemePreset");
+            let mut p = Self::new(id, "主题配色预设");
+            for (i, (name, desc)) in crate::draw::THEME_PRESETS.iter().enumerate() {
+                p.add(i.to_string(), *name, *desc, cur == i as i32);
+            }
+            return Some(p);
+        }
+        if id == "accentSource" {
+            let cur = s.num("AccentSource");
+            let mut p = Self::new(id, "强调色来源");
+            p.add("0", "跟随主题预设", "使用当前主题精心搭配的专属强调色", cur == 0);
+            p.add("1", "跟随 Windows 系统强调色", "实时同步系统个性化主题色并自动校准可读性", cur == 1);
+            p.add("2", "壁纸动态取色（Material You）", "从当前桌面壁纸聚类提取和谐主色", cur == 2);
+            return Some(p);
+        }
+        if id == "barStyle" {
+            let cur = s.num("BarStyle");
+            let mut p = Self::new(id, "顶栏形态");
+            p.add("0", "独立胶囊", "每个模块拥有独立悬浮药丸与玻璃折射", cur == 0);
+            p.add("1", "分段多岛", "左、中、右三区各聚合成通透圆角大岛", cur == 1);
+            p.add("2", "悬浮长岛", "整条顶栏合并为居中悬浮长岛", cur == 2);
+            p.add("3", "贴边极简整条", "顶部全宽贴合条带与精致底边分隔线", cur == 3);
+            return Some(p);
+        }
+        if id == "capsuleRadius" {
+            let cur = s.num("CapsuleRadius");
+            let mut p = Self::new(id, "胶囊圆角");
+            p.add("0", "全圆药丸", "经典两端完全半圆胶囊风格", cur == 0);
+            p.add("1", "柔和圆角 (12px)", "平衡圆润感与横向空间利用率", cur == 1);
+            p.add("2", "现代方圆 (8px)", "贴近 Windows 11 Fluent 卡片语言", cur == 2);
+            return Some(p);
+        }
+        if id == "barDensity" {
+            let cur = s.num("BarDensity");
+            let mut p = Self::new(id, "顶栏密度");
+            p.add("0", "紧凑 (34px)", "更省屏幕纵向空间，适合笔记本", cur == 0);
+            p.add("1", "标准 (38px)", "默认黄金视觉比例", cur == 1);
+            p.add("2", "舒展 (42px)", "更从容的留白与触控点击区", cur == 2);
+            return Some(p);
+        }
+        if id == "spectrumStyle" {
+            let cur = s.num("SpectrumStyle");
+            let mut p = Self::new(id, "音频频谱样式");
+            p.add("0", "经典柱状", "底部对齐的经典 16 频段竖条", cur == 0);
+            p.add("1", "镜像对称", "沿中心轴上下对称律动的现代声波", cur == 1);
+            p.add("2", "丝滑波浪", "平滑贝塞尔曲线与柔和渐变面积填充", cur == 2);
+            p.add("3", "极简点阵", "像素发光矩阵跃动风格", cur == 3);
+            return Some(p);
+        }
+        if id == "barDisplay" {
+            let cur = s.num("BarDisplayMode");
+            let mut p = Self::new(id, "多屏顶栏模式");
+            p.add("0", "仅主显示器", "仅在主屏幕顶部显示顶栏（最省资源）", cur == 0);
+            p.add(
+                "1",
+                "全部显示器（混合 DPI 独立顶栏）",
+                "每块副屏自动拥有独立顶栏与空间预留，共享后台采样零重复消耗",
+                cur == 1,
+            );
             return Some(p);
         }
         let (title, key, values) = match id {
@@ -219,11 +302,20 @@ impl Picker {
                 "keep" | "release" => rows[i]["KeepVisible"] = (choice == "keep").into(),
                 _ => {}
             }
+        } else if id == "uiFont" {
+            s["UiFontFamily"] = choice.into();
         } else if let Some((_, key, _)) = device(id) {
             s[key] = choice.into()
         } else if let Ok(index) = choice.parse::<i32>() {
             match id {
                 "theme" => s["SettingsThemeMode"] = index.into(),
+                "themePreset" => s["ThemePreset"] = index.clamp(0, 5).into(),
+                "accentSource" => s["AccentSource"] = index.clamp(0, 2).into(),
+                "barStyle" => s["BarStyle"] = index.clamp(0, 3).into(),
+                "capsuleRadius" => s["CapsuleRadius"] = index.clamp(0, 2).into(),
+                "barDensity" => s["BarDensity"] = index.clamp(0, 2).into(),
+                "barDisplay" => s["BarDisplayMode"] = index.clamp(0, 1).into(),
+                "spectrumStyle" => s["SpectrumStyle"] = index.clamp(0, 3).into(),
                 "material" => s["PillMaterial"] = index.into(),
                 "style" => {
                     s["PillMaterial"] = 4.into();
@@ -374,7 +466,7 @@ impl Picker {
         let dark = if theme {
             os::dark(index as i32)
         } else {
-            c.bg == 0x1d1d21
+            c.dark
         };
         let y = 271.;
         let mid = x + width * 0.5;
@@ -608,11 +700,11 @@ impl Picker {
                     x,
                     y.max(top),
                     width,
-                    (y + 59.).min(bottom) - y.max(top),
+                    ((y + 59.).min(bottom) - y.max(top)).max(0.),
                     &format!("pick:{i}"),
                 );
             let accent = if item.danger {
-                if c.bg == 0x1d1d21 { 0xff998b } else { 0xb13c34 }
+                if c.dark { 0xff998b } else { 0xb13c34 }
             } else {
                 c.accent
             };

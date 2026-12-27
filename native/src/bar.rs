@@ -8,23 +8,46 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    cell::RefCell,
     sync::Arc,
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::RECT;
 
-// 顶栏与桌面窗口同属一个界面线程。只在换歌时测量一次，换歌完成后释放旧封面。
-thread_local! {
-    static MUSIC:RefCell<Option<NowPlaying>>=const {RefCell::new(None)};
+/// 单块顶栏（主屏或副屏）独立持有的媒体胶囊过渡、跑马灯与专辑主色状态，避免多屏共享冲突。
+#[derive(Default)]
+pub struct MusicBarState {
+    inner: Option<NowPlaying>,
+    accent_cover_ptr: usize,
+    accent_color: Option<u32>,
 }
 
-/// 短曲名仅在换歌过渡期间需要额外绘制。滚动两端停留时可回到普通时钟。
-pub fn music_frame() -> bool {
-    MUSIC.with_borrow(|m| {
-        m.as_ref()
+impl MusicBarState {
+    /// 短曲名仅在换歌过渡期间需要额外绘制。滚动两端停留时可回到普通时钟。
+    pub fn needs_frame(&self) -> bool {
+        self.inner
+            .as_ref()
             .is_some_and(|m| m.animating || m.resume.is_some_and(|t| Instant::now() >= t))
-    })
+    }
+
+    pub fn clear(&mut self) {
+        self.inner = None;
+    }
+
+    /// 预同步专辑主色（按封面指针缓存，保证频谱在音乐胶囊之前或单独启用时零滞后联动）。
+    fn sync_album_accent(&mut self, a: &audio::Snapshot) {
+        if let Some(cover) = &a.cover {
+            let ptr = Arc::as_ptr(cover) as usize;
+            if ptr != self.accent_cover_ptr {
+                self.accent_cover_ptr = ptr;
+                let thumb = thumbnail(cover);
+                self.accent_color = (!thumb.is_empty())
+                    .then(|| crate::draw::dominant_color(&thumb, 72, 72));
+            }
+        } else {
+            self.accent_cover_ptr = 0;
+            self.accent_color = None;
+        }
+    }
 }
 
 fn animations_enabled() -> bool {
@@ -57,6 +80,8 @@ struct Song {
     offset: f32,
     cover: Option<Arc<audio::Cover>>,
     thumb: Vec<u8>,
+    thumb_id: u64,
+    accent: u32,
 }
 
 impl Song {
@@ -69,6 +94,8 @@ impl Song {
             offset: 0.,
             cover: None,
             thumb: vec![],
+            thumb_id: 0,
+            accent: 0xffb995,
         };
         song.album(a);
         song
@@ -84,22 +111,53 @@ impl Song {
                 return;
             }
             self.thumb = thumbnail(cover);
+            self.thumb_id = if self.thumb.is_empty() {
+                0
+            } else {
+                crate::draw::next_bitmap_id()
+            };
+            self.accent = crate::draw::dominant_color(&cover.bgra, cover.width, cover.height);
             self.cover = Some(cover.clone());
         } else {
             self.cover = None;
-            self.thumb.clear()
+            self.thumb.clear();
+            self.thumb_id = 0;
+            self.accent = 0xffb995;
         }
     }
 
-    fn draw(&self, c: &Canvas, p: &Pill, fg: u32, y: f32, animate: bool) {
+    fn draw(
+        &self,
+        c: &Canvas,
+        p: &Pill,
+        fg: u32,
+        bg_hint: u32,
+        bar_y: f32,
+        pill_h: f32,
+        y_off: f32,
+        animate: bool,
+        glass: bool,
+    ) {
         let x = p.x;
+        let thumb_y = bar_y + (pill_h - 24.) * 0.5 + y_off;
         if self.thumb.is_empty() {
-            c.icon(p.symbol(), x + 12., 4. + y, 26., 38., 16., fg)
+            c.icon(p.symbol(), x + 12., bar_y + y_off, 26., pill_h, 16., fg)
         } else {
-            c.image(&self.thumb, 72, 72, x + 12., 11. + y, 24., 24.)
+            c.image_cached(
+                self.thumb_id,
+                &self.thumb,
+                72,
+                72,
+                x + 12.,
+                thumb_y,
+                24.,
+                24.,
+            )
         }
         let width = p.width - MEDIA_PADDING;
-        c.clip(x + MEDIA_LEFT, 6., width, 34.);
+        let clip_y = bar_y + 2.;
+        let clip_h = (pill_h - 4.).max(16.);
+        c.clip(x + MEDIA_LEFT, clip_y, width, clip_h);
         let extent = if animate {
             self.width.max(width) + 3.
         } else {
@@ -108,13 +166,43 @@ impl Song {
         c.text(
             &self.label,
             x + MEDIA_LEFT - self.offset,
-            4. + y,
+            bar_y + y_off,
             extent,
-            38.,
+            pill_h,
             MEDIA_FONT_SIZE,
             fg,
             false,
         );
+        // 长标题跑马灯两侧添加羽化渐隐；玻璃材质下降低遮罩不透明度避免纯色补丁。
+        if animate && self.width > width + 1. {
+            let fade_w = 12f32.min(width * 0.2);
+            let peak = if glass { 0.42 } else { 0.88 };
+            if self.offset > 0.5 {
+                c.fill_linear_gradient(
+                    x + MEDIA_LEFT,
+                    clip_y,
+                    fade_w,
+                    clip_h,
+                    0.,
+                    (x + MEDIA_LEFT, 0.),
+                    (x + MEDIA_LEFT + fade_w, 0.),
+                    &[(0., bg_hint, peak), (1., bg_hint, 0.)],
+                );
+            }
+            if self.offset + width < self.width - 0.5 {
+                let rx = x + MEDIA_LEFT + width - fade_w;
+                c.fill_linear_gradient(
+                    rx,
+                    clip_y,
+                    fade_w,
+                    clip_h,
+                    0.,
+                    (rx, 0.),
+                    (rx + fade_w, 0.),
+                    &[(0., bg_hint, 0.), (1., bg_hint, peak)],
+                );
+            }
+        }
         c.unclip();
     }
 }
@@ -181,7 +269,19 @@ fn marquee(elapsed: f32, distance: f32) -> (f32, f32) {
 }
 
 impl NowPlaying {
-    fn draw(&mut self, c: &Canvas, p: &Pill, fg: u32, a: &audio::Snapshot, duration: Duration) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        c: &Canvas,
+        p: &Pill,
+        fg: u32,
+        bg_hint: u32,
+        bar_y: f32,
+        pill_h: f32,
+        glass: bool,
+        a: &audio::Snapshot,
+        duration: Duration,
+    ) {
         let now = Instant::now();
         if self.current.id != a.track || self.current.label != p.name {
             self.previous = Some(std::mem::replace(&mut self.current, Song::new(c, p, a)));
@@ -194,15 +294,16 @@ impl NowPlaying {
         self.resume = None;
         let animate = self.enabled && !duration.is_zero();
         let elapsed = now.duration_since(self.changed);
-        let mut y = 0.;
-        c.clip(p.x + 6., 8., p.width - 12., 30.);
+        let mut y_off = 0.;
+        let slide = (pill_h - 6.).max(22.);
+        c.clip(p.x + 6., bar_y + 3., p.width - 12., (pill_h - 6.).max(18.));
         if animate
             && elapsed < duration
             && let Some(old) = &self.previous
         {
             let t = elapsed.as_secs_f32() / duration.as_secs_f32();
-            y = 31. * (1. - t * t * (3. - 2. * t));
-            old.draw(c, p, fg, y - 31., true);
+            y_off = slide * (1. - t * t * (3. - 2. * t));
+            old.draw(c, p, fg, bg_hint, bar_y, pill_h, y_off - slide, true, glass);
             self.animating = true;
         } else {
             self.previous = None
@@ -218,8 +319,20 @@ impl NowPlaying {
                 self.animating = true
             }
         }
-        self.current.draw(c, p, fg, y, self.enabled);
+        self.current
+            .draw(c, p, fg, bg_hint, bar_y, pill_h, y_off, self.enabled, glass);
         c.unclip();
+        // 音乐胶囊底边 2px 专辑主色进度微光条（随密度自适应底部位置，绝不掉出胶囊外）
+        if a.duration > 0.5 && a.position >= 0. {
+            let frac = (a.position / a.duration).clamp(0., 1.) as f32;
+            let bar_w = (p.width - 36.).max(8.);
+            let bx = p.x + 18.;
+            let py = bar_y + pill_h - 3.0;
+            c.tint(bx, py, bar_w, 1.8, 0.9, fg, 0.14);
+            if frac > 0.01 {
+                c.tint(bx, py, bar_w * frac, 1.8, 0.9, self.current.accent, 0.92);
+            }
+        }
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -233,8 +346,8 @@ pub struct Pill {
     pub keep: bool,
 }
 impl Pill {
-    pub fn hit(&self, x: f32, y: f32) -> bool {
-        (3.0..43.0).contains(&y) && x >= self.x && x < self.x + self.width
+    pub fn hit_in(&self, x: f32, y: f32, bar_h: f32) -> bool {
+        y >= 2.0 && y <= (bar_h - 2.0).max(20.0) && x >= self.x && x < self.x + self.width
     }
     pub fn title(&self) -> String {
         if !self.name.is_empty() {
@@ -261,15 +374,16 @@ impl Pill {
             "network" => "\u{e774}",
             "clock" => "\u{e823}",
             "settings" => "\u{e713}",
+            "plugin" => "\u{ea86}",
             _ => "\u{e9d9}",
         }
     }
-    pub fn zone_rect(&self, dpi: f32) -> RECT {
+    pub fn zone_rect_in(&self, dpi: f32, bar_h: f32) -> RECT {
         RECT {
             left: (self.x * dpi) as i32,
             right: ((self.x + self.width) * dpi) as i32,
             top: 0,
-            bottom: (46. * dpi) as i32,
+            bottom: (bar_h * dpi).round() as i32,
         }
     }
 }
@@ -297,11 +411,6 @@ fn rate(p: Option<f64>) -> String {
         None => "—".into(),
     }
 }
-fn name_width(name: &str) -> f32 {
-    name.chars()
-        .map(|c| if c.is_ascii() { 7.8 } else { 14. })
-        .sum()
-}
 // 测量和绘制共用字号，留白不随文字调整而改变。
 fn label_size(id: &str) -> f32 {
     match id {
@@ -318,6 +427,18 @@ pub fn build(
     a: &audio::Snapshot,
     m: &metrics::Snapshot,
     clock: &clock::Clock,
+) -> Vec<Pill> {
+    build_with_widgets(c, s, folders, a, m, clock, &[])
+}
+
+pub fn build_with_widgets(
+    c: &Canvas,
+    s: &Value,
+    folders: &[String],
+    a: &audio::Snapshot,
+    m: &metrics::Snapshot,
+    clock: &clock::Clock,
+    widgets: &[crate::modules::WidgetState],
 ) -> Vec<Pill> {
     let mut out = Vec::new();
     let combined = s.yes("CombinePerfModules");
@@ -363,12 +484,16 @@ pub fn build(
                     .filter(|v| v.yes("OnBar") && os::supported(v.str("Target")))
                 {
                     let name = l.str("Title");
-                    add(name, (name_width(name) + 46.).min(150.), l.str("Target"))
+                    add(
+                        name,
+                        (c.measure(name, size).ceil() + 46.).min(160.),
+                        l.str("Target"),
+                    )
                 }
             }
             "clock" => {
                 let label = clock.label(s);
-                add(&label, c.measure(&label, size).ceil() + 24., "")
+                add(&label, c.measure_num(&label, size).ceil() + 24., "")
             }
             "cpu" | "gpu" | "memory" if !combined => {
                 let (title, value) = match id {
@@ -378,8 +503,8 @@ pub fn build(
                 };
                 let label = format!("{title} {}", percent(value));
                 let width = c
-                    .measure(&label, size)
-                    .max(c.measure(&format!("{title} 88%"), size))
+                    .measure_num(&label, size)
+                    .max(c.measure_num(&format!("{title} 88%"), size))
                     .ceil()
                     + 17.;
                 add(&label, width, "")
@@ -387,8 +512,8 @@ pub fn build(
             "network" if !combined => {
                 let label = format!("↓{}  ↑{}", rate(m.down), rate(m.up));
                 let width = c
-                    .measure("↓9.9M  ↑9.9M", size)
-                    .max(c.measure(&label, size))
+                    .measure_num("↓9.9M  ↑9.9M", size)
+                    .max(c.measure_num(&label, size))
                     .ceil()
                     + 19.;
                 add(&label, width, "")
@@ -409,7 +534,7 @@ pub fn build(
                 .collect::<Vec<_>>();
                 if !t.is_empty() {
                     let label = t.join("  ");
-                    add(&label, c.measure(&label, size).ceil() + 20., "")
+                    add(&label, c.measure_num(&label, size).ceil() + 20., "")
                 }
             }
             "spectrum" => add("", 125., ""),
@@ -442,6 +567,20 @@ pub fn build(
             _ => {}
         }
     }
+    for w in widgets {
+        use crate::modules::BarModule;
+        let text = w.label();
+        let width = (c.measure(&text, 12.5).ceil() + 34.).clamp(48., 190.);
+        out.push(Pill {
+            id: "plugin",
+            name: text,
+            path: w.action.clone(),
+            x: 0.,
+            width,
+            zone: w.zone.clamp(0, 2),
+            keep: false,
+        });
+    }
     out
 }
 pub fn arrange(mut p: Vec<Pill>, width: f32) -> (Vec<Pill>, Vec<Pill>) {
@@ -472,20 +611,114 @@ pub fn arrange(mut p: Vec<Pill>, width: f32) -> (Vec<Pill>, Vec<Pill>) {
     }
     let mut zones = [0.; 3];
     for v in &p {
-        zones[v.zone as usize] += v.width + 6.;
+        zones[v.zone.clamp(0, 2) as usize] += v.width + 6.;
     }
-    let right = width - 5. - zones[2];
+    let right = (width - 5. - zones[2]).max(5.);
+    // 分区间预留额外 6px 安全间距，防止分段多岛（BarStyle == 1）窄屏相邻岛屿贴死压边。
+    let gap = if zones[0] > 0. && zones[1] > 0. { 6. } else { 0. };
+    let r_gap = if zones[1] > 0. && zones[2] > 0. { 6. } else { 0. };
     let center = ((width - zones[1] + 6.) * 0.5)
-        .min(right - zones[1])
-        .max(11. + zones[0]);
+        .min((right - zones[1] - r_gap).max(11.))
+        .max(11. + zones[0] + gap);
     let mut positions = [11., center, right];
     for v in &mut p {
-        let at = &mut positions[v.zone as usize];
+        let at = &mut positions[v.zone.clamp(0, 2) as usize];
         v.x = *at;
         *at += v.width + 6.;
     }
     (p, overflow)
 }
+
+/// 返回分段多岛（`BarStyle == 1`）或悬浮长岛（`BarStyle == 2`）的实际绘制矩形，
+/// 供渲染与 `WM_NCHITTEST` 命中测试共用，彻底消除岛内缝隙点击穿透。
+pub fn island_rects(pills: &[Pill], bar_w: f32, s: &Value) -> Vec<(f32, f32, f32, f32)> {
+    let bar_style = s.num("BarStyle").clamp(0, 3);
+    let pill_h = pill_height(s);
+    let bh = bar_height(s);
+    let y = ((bh - pill_h) * 0.5).max(0.);
+    let mut out = Vec::new();
+    if bar_style == 1 {
+        for zone in 0..3i32 {
+            let mut min_x = f32::INFINITY;
+            let mut max_r = f32::NEG_INFINITY;
+            for p in pills.iter().filter(|p| p.zone.clamp(0, 2) == zone) {
+                min_x = min_x.min(p.x);
+                max_r = max_r.max(p.x + p.width);
+            }
+            if min_x.is_finite() && max_r > min_x {
+                let ix = (min_x - 3.).max(2.);
+                let iw = (max_r - min_x + 6.).min((bar_w - ix - 2.).max(0.));
+                if iw > 0. {
+                    out.push((ix, y, iw, pill_h));
+                }
+            }
+        }
+    } else if bar_style == 2 && !pills.is_empty() {
+        let min_x = pills.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_r = pills
+            .iter()
+            .map(|p| p.x + p.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ix = (min_x - 5.).max(4.);
+        let iw = (max_r - min_x + 10.).min((bar_w - ix - 4.).max(0.));
+        if iw > 0. {
+            out.push((ix, y, iw, pill_h));
+        }
+    }
+    out
+}
+
+/// 计算 DComp 硬件合成 Pass 0 的预乘清屏底色（确保 `BarBgOpacity` 位于液态玻璃胶囊下方）。
+pub fn dcomp_bar_bg_premul(s: &Value) -> [f32; 4] {
+    let bar_style = s.num("BarStyle").clamp(0, 3);
+    let glass = s.num("PillMaterial") >= 3;
+    if bar_style != 3 && !(glass && s.dec("GlassGapFill") > 0.) {
+        let a = s.dec("BarBgOpacity").clamp(0., 1.);
+        if a > 0.001 {
+            let rgb = s.rgb("BarBgColor");
+            let r = ((rgb >> 16) & 255) as f32 / 255.;
+            let g = ((rgb >> 8) & 255) as f32 / 255.;
+            let b = (rgb & 255) as f32 / 255.;
+            return [r * a, g * a, b * a, a];
+        }
+    }
+    [0., 0., 0., 0.]
+}
+fn volume_glyph(a: &audio::Snapshot) -> &'static str {
+    if a.muted {
+        return "\u{e74f}";
+    }
+    match a.volume.unwrap_or(1.) {
+        v if v <= 0.01 => "\u{e74f}",
+        v if v <= 0.33 => "\u{e993}",
+        v if v <= 0.66 => "\u{e994}",
+        _ => "\u{e995}",
+    }
+}
+
+/// 按顶栏密度（0 紧凑 / 1 标准 / 2 舒展）返回逻辑顶栏总高度（与默认 46px 保持兼容）。
+pub fn bar_height(s: &Value) -> f32 {
+    match s.num("BarDensity") {
+        0 => 42.,
+        2 => 50.,
+        _ => 46.,
+    }
+}
+
+/// 按顶栏密度返回胶囊视觉高度。
+pub fn pill_height(s: &Value) -> f32 {
+    (bar_height(s) - 8.).max(30.)
+}
+
+/// 按胶囊圆角风格（0 全圆 / 1 柔和 12px / 2 现代方圆 8px）返回圆角半径。
+pub fn pill_radius(s: &Value, pill_h: f32) -> f32 {
+    match s.num("CapsuleRadius") {
+        1 => 12f32.min(pill_h * 0.5),
+        2 => 8f32.min(pill_h * 0.5),
+        _ => pill_h * 0.5,
+    }
+}
+
 pub fn paint(
     c: &Canvas,
     s: &Value,
@@ -494,43 +727,278 @@ pub fn paint(
     hover: Option<usize>,
     a: &audio::Snapshot,
 ) {
+    let mut music = MusicBarState::default();
+    paint_with_music(c, s, g, pills, hover, None, None, a, &mut music);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_with_music(
+    c: &Canvas,
+    s: &Value,
+    g: &Glass,
+    pills: &[Pill],
+    hover: Option<usize>,
+    active: Option<usize>,
+    pressed: Option<usize>,
+    a: &audio::Snapshot,
+    music: &mut MusicBarState,
+) {
+    paint_with_music_batch(c, s, g, pills, hover, active, pressed, a, music, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_with_music_batch(
+    c: &Canvas,
+    s: &Value,
+    g: &Glass,
+    pills: &[Pill],
+    hover: Option<usize>,
+    active: Option<usize>,
+    pressed: Option<usize>,
+    a: &audio::Snapshot,
+    music: &mut MusicBarState,
+    mut gpu_batch: Option<&mut Vec<crate::render_gpu::GlassBatchItem>>,
+) {
+    music.sync_album_accent(a);
     if !a.has_session || !pills.iter().any(|p| p.id == "music") {
-        MUSIC.with_borrow_mut(|m| *m = None)
+        music.clear();
     }
     let glass = s.num("PillMaterial") >= 3;
-    if glass && s.dec("GlassGapFill") > 0. {
-        g.paint(c, 0., 0., c.w, c.h, 0., s);
-    } else {
-        c.tint(
-            0.,
-            0.,
-            c.w,
-            c.h,
-            0.,
-            s.rgb("BarBgColor"),
-            s.dec("BarBgOpacity"),
-        );
+    let liquid = s.num("PillMaterial") == 4;
+    let bar_style = s.num("BarStyle").clamp(0, 3);
+    let pill_h = pill_height(s);
+    let y = ((c.h - pill_h) * 0.5).max(0.);
+    let r = pill_radius(s, pill_h);
+
+    let use_gpu_batch = gpu_batch.is_some();
+    let mut draw_glass =
+        |x: f32, y: f32, w: f32, h: f32, r: f32, gap: bool| -> Option<(bool, bool)> {
+            if let Some(batch) = gpu_batch.as_deref_mut() {
+                g.collect_batch_item(c, x, y, w, h, r, s, gap, batch)
+            } else if gap {
+                g.paint_gap(c, x, y, w, h, s).map(|d| (d, false))
+            } else {
+                g.paint_ex(c, x, y, w, h, r, s)
+            }
+        };
+
+    // 顶栏背景条（仅在独立胶囊/多岛/长岛下绘制背景条；DComp 批量模式由 Pass 0 清屏色承担，确保位于玻璃胶囊下方）
+    if bar_style != 3 {
+        if glass && s.dec("GlassGapFill") > 0. {
+            let _ = draw_glass(0., 0., c.w, c.h, 0., true);
+        } else if !use_gpu_batch {
+            c.tint(
+                0.,
+                0.,
+                c.w,
+                c.h,
+                0.,
+                s.rgb("BarBgColor"),
+                s.dec("BarBgOpacity"),
+            );
+        }
     }
-    for (i, p) in pills.iter().enumerate() {
-        let x = p.x;
-        let w = p.width;
-        let y = 4.;
-        let dark = if glass {
-            g.paint(c, x, y, w, 38., 19., s)
+
+    // 统一容器形态背景：1 分段多岛 / 2 悬浮长岛 / 3 贴边极简整条
+    let mut zone_dark: [Option<(bool, bool)>; 3] = [None; 3];
+    let mut bar_dark: Option<(bool, bool)> = None;
+    let custom_border = !liquid || s.dec("BorderThickness") > 1.2;
+
+    if bar_style == 1 {
+        // 分段多岛：按左(0)/中(1)/右(2)三区各聚合成一座圆角玻璃大岛
+        for zone in 0..3i32 {
+            let mut min_x = f32::INFINITY;
+            let mut max_r = f32::NEG_INFINITY;
+            for p in pills.iter().filter(|p| p.zone == zone) {
+                min_x = min_x.min(p.x);
+                max_r = max_r.max(p.x + p.width);
+            }
+            if min_x.is_finite() && max_r > min_x {
+                let ix = (min_x - 3.).max(2.);
+                let iw = (max_r - min_x + 6.).min(c.w - ix - 2.);
+                if !use_gpu_batch {
+                    c.shadow(ix, y, iw, pill_h, r, 1.5, c.dark);
+                }
+                let res = if glass {
+                    draw_glass(ix, y, iw, pill_h, r, false)
+                } else {
+                    None
+                };
+                if let Some((d, hv)) = res {
+                    if hv {
+                        c.tint(ix, y, iw, pill_h, r, if d { 0x100f14 } else { 0xfaf7f2 }, 0.14);
+                    }
+                    zone_dark[zone as usize] = Some((d, hv));
+                } else {
+                    c.tint(
+                        ix,
+                        y,
+                        iw,
+                        pill_h,
+                        r,
+                        s.rgb("ThemeColor"),
+                        s.dec("ThemeOpacity").max(0.05),
+                    );
+                }
+                if s.yes("BorderEnabled") && custom_border {
+                    c.border(
+                        ix + 0.5,
+                        y + 0.5,
+                        iw - 1.,
+                        pill_h - 1.,
+                        (r - 0.5).max(0.),
+                        s.rgb("BorderColor"),
+                        s.dec("BorderOpacity"),
+                        s.dec("BorderThickness").clamp(0., 4.),
+                    );
+                }
+            }
+        }
+    } else if bar_style == 2 && !pills.is_empty() {
+        // 悬浮长岛：整条顶栏合为悬浮圆角长岛
+        let min_x = pills.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_r = pills
+            .iter()
+            .map(|p| p.x + p.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ix = (min_x - 5.).max(4.);
+        let iw = (max_r - min_x + 10.).min(c.w - ix - 4.);
+        if !use_gpu_batch {
+            c.shadow(ix, y, iw, pill_h, r, 1.8, c.dark);
+        }
+        bar_dark = if glass {
+            draw_glass(ix, y, iw, pill_h, r, false)
         } else {
             None
         };
-        if dark.is_none() {
+        if let Some((d, hv)) = bar_dark {
+            if hv {
+                c.tint(ix, y, iw, pill_h, r, if d { 0x100f14 } else { 0xfaf7f2 }, 0.14);
+            }
+        } else {
             c.tint(
-                x,
+                ix,
                 y,
-                w,
-                38.,
-                19.,
+                iw,
+                pill_h,
+                r,
                 s.rgb("ThemeColor"),
                 s.dec("ThemeOpacity").max(0.05),
             );
         }
+        if s.yes("BorderEnabled") && custom_border {
+            c.border(
+                ix + 0.5,
+                y + 0.5,
+                iw - 1.,
+                pill_h - 1.,
+                (r - 0.5).max(0.),
+                s.rgb("BorderColor"),
+                s.dec("BorderOpacity"),
+                s.dec("BorderThickness").clamp(0., 4.),
+            );
+        }
+    } else if bar_style == 3 {
+        // 贴边极简整条：顶部零边距贴合 + 花壁纸护底 + 1px 底边精致分隔线
+        bar_dark = if glass {
+            draw_glass(0., 0., c.w, c.h, 0., false)
+        } else {
+            None
+        };
+        if let Some((d, hv)) = bar_dark {
+            if hv {
+                c.tint(0., 0., c.w, c.h, 0., if d { 0x100f14 } else { 0xfaf7f2 }, 0.14);
+            }
+        } else {
+            c.tint(
+                0.,
+                0.,
+                c.w,
+                c.h,
+                0.,
+                s.rgb("ThemeColor"),
+                s.dec("ThemeOpacity").max(0.18),
+            );
+        }
+        let line_color = if bar_dark.map_or(c.dark, |(d, _)| d) {
+            0xffffff
+        } else {
+            0x000000
+        };
+        let px = 1. / c.dpi.max(0.5);
+        c.tint(0., c.h - px, c.w, px, 0., line_color, 0.14);
+    }
+
+    for (i, p) in pills.iter().enumerate() {
+        let x = p.x;
+        let w = p.width;
+        let (dark, high_var) = if bar_style == 0 {
+            // 独立胶囊：底部极克制接触微影，拉开与壁纸的纵深层次。
+            if !use_gpu_batch && (!glass || s.dec("GlassGapFill") <= 0.) {
+                c.tint(x + 1., y + 1.5, w - 2., pill_h, r, 0x050408, 0.16);
+            }
+            if glass {
+                match draw_glass(x, y, w, pill_h, r, false) {
+                    Some((d, hv)) => (Some(d), hv),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            }
+        } else if bar_style == 1 {
+            match zone_dark[p.zone.clamp(0, 2) as usize] {
+                Some((d, hv)) => (Some(d), hv),
+                None => (None, false),
+            }
+        } else {
+            match bar_dark {
+                Some((d, hv)) => (Some(d), hv),
+                None => (None, false),
+            }
+        };
+        // 独立胶囊模式的高方差花壁纸护底 + 纯色降级底色 + 描边
+        if bar_style == 0 {
+            if high_var && dark.is_some() {
+                let guard = if dark.unwrap_or(true) {
+                    0x100f14
+                } else {
+                    0xfaf7f2
+                };
+                c.tint(x, y, w, pill_h, r, guard, 0.14);
+            }
+            if dark.is_none() {
+                c.tint(
+                    x,
+                    y,
+                    w,
+                    pill_h,
+                    r,
+                    s.rgb("ThemeColor"),
+                    s.dec("ThemeOpacity").max(0.05),
+                );
+            }
+            if s.yes("BorderEnabled") && custom_border {
+                c.border(
+                    x + 0.5,
+                    y + 0.5,
+                    w - 1.,
+                    pill_h - 1.,
+                    (r - 0.5).max(0.),
+                    s.rgb("BorderColor"),
+                    s.dec("BorderOpacity"),
+                    s.dec("BorderThickness").clamp(0., 4.),
+                )
+            }
+        }
+        let bg_hint = if dark.is_some() {
+            if dark.unwrap_or(true) {
+                0x1b1a20
+            } else {
+                0xf4efe9
+            }
+        } else {
+            s.rgb("ThemeColor")
+        };
         let mut fg = s.rgb("ThemeTextColor");
         if s.yes("FollowCapsuleBackground") {
             let base = s.rgb("ThemeColor");
@@ -541,54 +1009,143 @@ pub fn paint(
                 0x18161a
             }
         }
-        if s.yes("BorderEnabled") {
+        let is_active = active == Some(i) && p.id != "spectrum";
+        let is_pressed = pressed == Some(i) && p.id != "spectrum";
+        let inset = if bar_style == 0 { 0. } else { 2. };
+        let hi_y = y + inset;
+        let hi_h = (pill_h - inset * 2.).max(20.);
+        let hi_r = if bar_style == 0 {
+            r
+        } else {
+            (r - 4.).clamp(6., 12.)
+        };
+        if is_pressed {
+            c.tint(x, hi_y, w, hi_h, hi_r, fg, 0.22);
+        } else if is_active {
+            c.tint(x, hi_y, w, hi_h, hi_r, c.accent, 0.18);
             c.border(
-                x + 0.5,
-                y + 0.5,
-                w - 1.,
-                37.,
-                18.5,
-                s.rgb("BorderColor"),
-                s.dec("BorderOpacity"),
-                s.dec("BorderThickness").clamp(0., 4.),
-            )
-        }
-        if hover == Some(i) && p.id != "spectrum" {
-            c.tint(x, y, w, 38., 19., fg, 0.15)
+                x + 0.75,
+                hi_y + 0.75,
+                w - 1.5,
+                hi_h - 1.5,
+                (hi_r - 0.75).max(4.),
+                c.accent,
+                0.72,
+                1.2,
+            );
+            // 音乐胶囊正在展示底边播放进度条时跳过短横条，避免两者重叠打架
+            let music_has_progress = p.id == "music" && a.has_session && a.duration > 0.5;
+            if !music_has_progress {
+                let dot_w = (w * 0.32).clamp(10., 22.);
+                c.tint(
+                    x + (w - dot_w) * 0.5,
+                    y + pill_h - 3.5,
+                    dot_w,
+                    2.2,
+                    1.1,
+                    c.accent,
+                    0.95,
+                );
+            }
+        } else if hover == Some(i) && p.id != "spectrum" {
+            c.tint(x, hi_y, w, hi_h, hi_r, fg, 0.14)
         }
         match p.id {
-            "settings" => c.snow(x + 19., 23., 10., fg),
-            "power" | "thispc" | "recycle" => c.icon(p.symbol(), x, 4., w, 38., 17., fg),
+            "settings" => c.snow(x + w * 0.5, y + pill_h * 0.5, 10., fg),
+            "power" | "thispc" | "recycle" => c.icon(p.symbol(), x, y, w, pill_h, 17., fg),
             "spectrum" => {
-                for (i, b) in a.bands.iter().enumerate() {
-                    let v = b.clamp(0., 1.);
-                    let h = 1.6 + 18.4 * v;
-                    c.tint(
-                        x + (w - 93.2) * 0.5 + i as f32 * 6.,
-                        33. - h,
-                        3.2,
-                        h,
-                        1.5,
-                        fg,
-                        0.4 + 0.6 * v,
-                    )
+                let style = s.num("SpectrumStyle").clamp(0, 3);
+                let base_x = x + (w - 93.2) * 0.5;
+                // 播放音乐且有专辑封面时，音频频谱使用预同步的专辑主色呈现零滞后联动
+                let spec_col = if a.playing
+                    && let Some(acc) = music.accent_color
+                {
+                    crate::draw::mix(fg, acc, 0.58)
+                } else {
+                    fg
+                };
+                match style {
+                    // 1: 镜像对称波峰
+                    1 => {
+                        let mid_y = y + pill_h * 0.5;
+                        for (i, b) in a.bands.iter().enumerate() {
+                            let v = b.clamp(0., 1.);
+                            let hh = 1.2 + 10.2 * v;
+                            c.tint(
+                                base_x + i as f32 * 6.,
+                                mid_y - hh,
+                                3.2,
+                                hh * 2.,
+                                1.6,
+                                spec_col,
+                                0.42 + 0.58 * v,
+                            );
+                        }
+                    }
+                    // 2: 丝滑贝塞尔波浪
+                    2 => {
+                        let pts: Vec<(f32, f32)> = a
+                            .bands
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                let v = b.clamp(0., 1.);
+                                (base_x + 1.6 + i as f32 * 6., y + pill_h - 9. - 18. * v)
+                            })
+                            .collect();
+                        c.draw_area_curve(&pts, y + 6., y + pill_h - 8., spec_col, 0.28, 1.8);
+                    }
+                    // 3: 极简点阵
+                    3 => {
+                        for (i, b) in a.bands.iter().enumerate() {
+                            let v = b.clamp(0., 1.);
+                            let dots = (1. + v * 4.5).round() as usize;
+                            for d in 0..dots.min(5) {
+                                c.tint(
+                                    base_x + i as f32 * 6.,
+                                    y + pill_h - 11. - d as f32 * 4.0,
+                                    3.2,
+                                    2.8,
+                                    1.4,
+                                    spec_col,
+                                    0.35 + 0.65 * (d as f32 + 1.) / 5.,
+                                );
+                            }
+                        }
+                    }
+                    // 0: 经典柱状
+                    _ => {
+                        for (i, b) in a.bands.iter().enumerate() {
+                            let v = b.clamp(0., 1.);
+                            let h = 1.6 + 18.4 * v;
+                            c.tint(
+                                base_x + i as f32 * 6.,
+                                y + pill_h - 9. - h,
+                                3.2,
+                                h,
+                                1.5,
+                                spec_col,
+                                0.4 + 0.6 * v,
+                            );
+                        }
+                    }
                 }
             }
             "music" if !a.has_session => {
-                c.icon(p.symbol(), x + 12., 4., 26., 38., 16., fg);
+                c.icon(p.symbol(), x + 12., y, 26., pill_h, 16., fg);
                 c.text(
                     &p.name,
                     x + MEDIA_LEFT,
-                    4.,
+                    y,
                     w - MEDIA_PADDING,
-                    38.,
+                    pill_h,
                     MEDIA_FONT_SIZE,
                     fg,
                     false,
                 );
             }
-            "music" => MUSIC.with_borrow_mut(|m| {
-                let playback = m.get_or_insert_with(|| NowPlaying {
+            "music" => {
+                let playback = music.inner.get_or_insert_with(|| NowPlaying {
                     current: Song::new(c, p, a),
                     previous: None,
                     changed: Instant::now(),
@@ -600,48 +1157,62 @@ pub fn paint(
                     c,
                     p,
                     fg,
+                    bg_hint,
+                    y,
+                    pill_h,
+                    glass,
                     a,
                     Duration::from_millis(s.num("AnimationDurationMs").clamp(0, 1200) as u64),
                 );
-            }),
+            }
             "volume" | "battery" => {
-                let text_w = c.measure(&p.name, 13.).ceil() + 1.;
+                let text_w = c.measure_num(&p.name, 13.).ceil() + 1.;
                 let left = x + (w - 18. - 6. - text_w) * 0.5;
                 c.icon(
-                    if p.id == "volume" && a.muted {
-                        "\u{e74f}"
+                    if p.id == "volume" {
+                        volume_glyph(a)
                     } else {
                         p.symbol()
                     },
                     left,
-                    4.,
+                    y,
                     18.,
-                    38.,
+                    pill_h,
                     18.,
                     fg,
                 );
-                c.center(&p.name, left + 24., 4., text_w, 38., 13., fg, false)
+                c.center_num(&p.name, left + 24., y, text_w, pill_h, 13., fg, false)
             }
             "folders" | "favorites" => {
-                c.icon(p.symbol(), x + 7., 4., 26., 38., 16., fg);
+                c.icon(p.symbol(), x + 7., y, 26., pill_h, 16., fg);
                 c.text(
                     &p.name,
                     x + 36.,
-                    4.,
+                    y,
                     w - 44.,
-                    38.,
+                    pill_h,
                     label_size(p.id),
                     fg,
                     false,
                 )
             }
-            _ if p.name.is_empty() => c.icon(p.symbol(), x, 4., w, 38., 18., fg),
+            "clock" | "cpu" | "gpu" | "memory" | "network" | "performance" => c.center_num(
+                &p.name,
+                x + 5.,
+                y,
+                w - 10.,
+                pill_h,
+                label_size(p.id),
+                fg,
+                false,
+            ),
+            _ if p.name.is_empty() => c.icon(p.symbol(), x, y, w, pill_h, 18., fg),
             _ => c.center(
                 &p.name,
                 x + 5.,
-                4.,
+                y,
                 w - 10.,
-                38.,
+                pill_h,
                 label_size(p.id),
                 fg,
                 false,
@@ -747,11 +1318,7 @@ mod tests {
     }
     #[test]
     fn album_corner_mask_preserves_opaque_center() {
-        let cover = audio::Cover {
-            width: 2,
-            height: 3,
-            bgra: vec![255; 24],
-        };
+        let cover = audio::Cover::new(2, 3, vec![255; 24]);
         let icon = thumbnail(&cover);
         assert_eq!(icon.len(), 72 * 72 * 4);
         assert_eq!(icon[3], 0);

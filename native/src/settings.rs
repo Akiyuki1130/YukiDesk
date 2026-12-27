@@ -64,7 +64,7 @@ const GUIDE: [(&str, &str, usize); 6] = [
     ),
     (
         "时钟与计时",
-        "悬停时钟可查看月历、农历和第二时区，或使用专注计时和秒表。",
+        "悬停时钟可查看月历、农历、节假日与第二时区，或使用快捷倒计时与环境音。",
         6,
     ),
     (
@@ -73,6 +73,39 @@ const GUIDE: [(&str, &str, usize); 6] = [
         6,
     ),
 ];
+/// 行内调色板 12 款精选预设色
+pub const SWATCHES: [&str; 12] = [
+    "#1D1E28", "#141B24", "#0C0C0F", "#161D19", "#1A1724", "#261725", "#FFB995", "#7DD3FC",
+    "#86EFAC", "#C4B5FD", "#F59E0B", "#FFFFFF",
+];
+
+/// 判断设置键是否支持行内精细滑块，并返回 `(min, max, int_only)`。
+pub fn slider_spec(k: &str) -> Option<(f64, f64, bool)> {
+    Some(match k {
+        "Scale" => (0.75, 1.5, false),
+        "GlassFrost" | "ThemeOpacity" | "BorderOpacity" | "BarBgOpacity" | "GlassOpacity"
+        | "GlassTintOpacity" | "GlassGapFill" | "GlassRim" | "GlassRefraction" | "GlassChroma" => {
+            let min = if matches!(k, "ThemeOpacity" | "GlassOpacity") {
+                0.05
+            } else {
+                0.
+            };
+            (min, 1., false)
+        }
+        "BorderThickness" => (0., 4., false),
+        "GlassBlurRadius" => (0., 60., false),
+        "AnimationDurationMs" | "WallpaperFadeDurationMs" => (0., 1200., true),
+        "HoverCloseDelayMs" => (80., 2000., true),
+        "DesktopSpaceHeight" => (32., 200., true),
+        "RevealEdgeDwellMs" => (0., 1500., true),
+        "RevealDurationSeconds" => (1., 30., true),
+        "GlassMaxFps" => (0., 300., true),
+        "AmbientVolume" => (0., 100., true),
+        "CpuAlertTemp" => (50., 105., true),
+        _ => return None,
+    })
+}
+
 struct Hit {
     r: [f32; 4],
     id: String,
@@ -82,6 +115,16 @@ pub struct Editor {
     pub title: String,
     pub value: String,
 }
+struct PreviewCache {
+    wp_epoch: u64,
+    bw: u32,
+    bh: u32,
+    blur: usize,
+    wp_id: u64,
+    wp_bytes: Vec<u8>,
+    frame: Option<crate::glass::Frame>,
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub page: usize,
@@ -104,12 +147,30 @@ pub struct Settings {
     pub status: String,
     pub keys: bool,
     pub note: String,
+    pub advanced_glass: bool,
+    pub preview_real_wp: bool,
+    pub slider_drag: Option<(String, f32, f32, Value, f64, f32, bool)>,
+    pub last_slider_click: Option<(String, std::time::Instant)>,
+    pub scroll_drag: Option<(f32, f32, f32, f32)>,
+    pub scroll_travel: f32,
+    pub resize_drag: Option<(windows::Win32::Foundation::POINT, f32, f32)>,
+    pub color_drag: Option<u8>,
+    pub hsv_hue: f32,
+    toast: Option<(String, std::time::Instant)>,
+    preview_cache: Option<PreviewCache>,
 }
 type Row = (String, String, String);
 fn label(key: &str) -> &str {
     MODULES.iter().find(|v| v.2 == key).map_or("", |v| v.1)
 }
-fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) -> Vec<Row> {
+fn rows(
+    page: usize,
+    s: &Value,
+    folders: &[String],
+    status: &str,
+    note: &str,
+    show_advanced_glass: bool,
+) -> Vec<Row> {
     let mut r = vec![];
     macro_rules! row {
         ($a:expr,$b:expr,$c:expr) => {
@@ -185,17 +246,44 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 "玻璃可随屏幕截图和录制一起显示",
                 "?ShowInScreenCapture"
             );
-            row!(
-                "只采样壁纸",
-                "减少取景开销，忽略其他窗口",
-                "?WallpaperOnlyCapture"
-            );
+            row!("只采样壁纸", "减少取景开销，忽略其他窗口", "?WallpaperOnlyCapture");
             row!("冻结面板玻璃", "展开后复用首帧", "?FreezePanelGlass");
+            row!("多屏顶栏模式", "仅在主屏显示，或在所有显示器独立显示顶栏", "barDisplay");
+            row!(
+                "配置云同步目录",
+                if s.str("SyncDirectory").is_empty() {
+                    "未设置（可选 OneDrive / 坚果云目录自动镜像同步）"
+                } else {
+                    s.str("SyncDirectory")
+                },
+                "syncDir"
+            );
+            row!(
+                "全局命令面板 (Spotlight)",
+                "按 Alt + Space 极速检索文件、应用、命令与计算器",
+                "?SpotlightEnabled"
+            );
+            row!(
+                "全局麦克风闭麦热键",
+                "按 Ctrl + Shift + M 一键静音或取消静音麦克风",
+                "?MicMuteHotkeyEnabled"
+            );
+            row!(
+                "硬件加速渲染 (DComp)",
+                "自动启用 DirectComposition / GPU 液态玻璃，旧环境自动降级",
+                "?GpuAccel"
+            );
         }
         2 => {
             row!("设置主题", "跟随 Windows，或固定浅色、深色", "theme");
+            row!("主题配色预设", "6 套精选深浅配色方案", "themePreset");
+            row!("强调色来源", "主题默认、跟随系统或壁纸动态取色", "accentSource");
+            row!("顶栏形态", "独立胶囊、分段多岛、悬浮长岛或贴边整条", "barStyle");
+            row!("胶囊圆角", "全圆药丸、柔和圆角或现代方圆", "capsuleRadius");
+            row!("顶栏密度", "紧凑、标准或舒展高度", "barDensity");
+            row!("界面字体", "自定义顶栏与设置界面显示字体", "uiFont");
             row!("胶囊材质", "纯色、高斯模糊和液态玻璃", "material");
-            row!("界面缩放", "在系统 DPI 基础上调整顶栏和面板", "#Scale");
+            row!("界面缩放", "拖动滑块或点击数值调整界面缩放", "#Scale");
             row!(
                 "跟随背景",
                 "根据背景亮度调整文字和图标",
@@ -216,29 +304,40 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 "设为 0 时空白处可点击穿透",
                 "#BarBgOpacity"
             );
-            for (k, t) in [
-                ("GlassBlurRadius", "高斯模糊半径"),
-                ("GlassOpacity", "玻璃不透明度"),
-                ("GlassTintOpacity", "玻璃染色强度"),
-                ("GlassGapFill", "间隙玻璃"),
-                ("GlassRim", "边缘光强度"),
-                ("GlassRefraction", "折射强度"),
-                ("GlassChroma", "色散强度"),
-                ("GlassMaxFps", "刷新帧率上限"),
-                ("WallpaperFadeDurationMs", "壁纸换图过渡"),
-            ] {
-                row!(
-                    t,
-                    match k {
-                        "GlassMaxFps" => "0 自动，手动上限 300 帧",
-                        "WallpaperFadeDurationMs" => "0 至 1200 毫秒",
-                        "GlassBlurRadius" => "0 至 60 像素",
-                        _ => "范围 0 到 1",
-                    },
-                    format!("#{k}")
-                )
+            row!(
+                if show_advanced_glass {
+                    "收起高阶光学微调"
+                } else {
+                    "展开高阶光学微调"
+                },
+                "模糊半径、折射、色散、边缘光、帧率与壁纸过渡",
+                "toggleAdvancedGlass"
+            );
+            if show_advanced_glass {
+                for (k, t) in [
+                    ("GlassBlurRadius", "高斯模糊半径"),
+                    ("GlassOpacity", "玻璃不透明度"),
+                    ("GlassTintOpacity", "玻璃染色强度"),
+                    ("GlassGapFill", "间隙玻璃"),
+                    ("GlassRim", "边缘光强度"),
+                    ("GlassRefraction", "折射强度"),
+                    ("GlassChroma", "色散强度"),
+                    ("GlassMaxFps", "刷新帧率上限"),
+                    ("WallpaperFadeDurationMs", "壁纸换图过渡"),
+                ] {
+                    row!(
+                        t,
+                        match k {
+                            "GlassMaxFps" => "0 自动，手动上限 300 帧",
+                            "WallpaperFadeDurationMs" => "0 至 1200 毫秒",
+                            "GlassBlurRadius" => "0 至 60 像素",
+                            _ => "范围 0 到 1",
+                        },
+                        format!("#{k}")
+                    )
+                }
+                row!("玻璃染色", "选择或输入六位十六进制颜色", "$GlassTint");
             }
-            row!("玻璃染色", "输入六位十六进制颜色", "$GlassTint");
         }
         3 => {
             row!(
@@ -303,8 +402,11 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
             row!("显示秒数", "在时钟上显示秒", "?ShowSeconds");
             row!("日期", "在时钟上显示月日", "?ShowDate");
             row!("星期", "在时钟上显示星期", "?ShowWeekday");
-            row!("专注时长", "下一轮生效，单位为分钟", "#FocusMinutes");
-            row!("休息时长", "下一次休息生效，单位为分钟", "#BreakMinutes");
+            row!(
+                "环境音默认音量",
+                "时钟面板雨声、暖炉、溪流与棕噪的默认音量（0–100%）",
+                "#AmbientVolume"
+            );
             row!(
                 "第二时区",
                 if s.str("SecondTimeZoneId").is_empty() {
@@ -327,8 +429,33 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
             row!("音乐来源", NETEASE_MEDIA_HINT, "source");
             row!(
                 "音频频谱",
-                "仅在顶栏显示。停止播放后归零，静音 30 秒后播放待机动画",
+                "仅在顶栏显示。停止播放后自动归零休眠",
                 "?ShowSpectrum"
+            );
+            row!(
+                "频谱待机动画",
+                "连续静音 30 秒后播放待机涟漪（关闭可降低空闲能耗）",
+                "?SpectrumIdleAnimation"
+            );
+            row!(
+                "音频频谱样式",
+                "经典柱状、镜像对称、丝滑波浪或极简点阵",
+                "spectrumStyle"
+            );
+            row!(
+                "法定节假日休/班徽章",
+                "在月历格右上角显示休/班角标与距下一假期倒计时",
+                "?ShowClockHolidays"
+            );
+            row!(
+                "原生剪贴板历史",
+                "轻量记录最近 50 条剪贴板（Alt+V 呼出），自动跳过密码管理器",
+                "?ClipboardHistoryEnabled"
+            );
+            row!(
+                "CPU 高温预警阈值",
+                "处理器温度达到设定摄氏度时弹出系统高温警告 Toast",
+                "#CpuAlertTemp"
             );
         }
         8 => {
@@ -336,6 +463,11 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),
                 "Windows 桌面顶栏   ·   Rust   /   DirectWrite",
                 "repo"
+            );
+            row!(
+                "图形渲染后端",
+                crate::render_gpu::backend_status(),
+                "gpuInfo"
             );
             row!(
                 "检查更新",
@@ -356,6 +488,16 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
                 "校验安装包，下载完成后可选择安装",
                 "?AutoUpdate"
             );
+            row!(
+                "加入 Beta 预览通道",
+                "允许检测并尝鲜 GitHub 预发布版本（Prerelease）",
+                "?BetaChannel"
+            );
+            row!(
+                "导出脱敏诊断报告",
+                "收集硬件后端、多屏 DPI 与脱敏配置以便反馈排查",
+                "exportDiag"
+            );
             row!("打开数据目录", "查看配置和备份", "data");
             row!("设置向导", "重新了解常用功能", "guide");
             row!("秋雪的小窝", "akiyuki.cn", "site");
@@ -364,7 +506,14 @@ fn rows(page: usize, s: &Value, folders: &[String], status: &str, note: &str) ->
         _ => {}
     }
     if matches!(page, 3 | 4 | 7) {
-        r.extend(manage::rows(page, s, folders))
+        r.extend(manage::rows(page, s, folders));
+        if page == 3 {
+            r.push((
+                "单击选中 / 双击打开".into(),
+                "开启后小文件夹单击仅选中文件，双击才启动打开".into(),
+                "?SingleClickSelect".into(),
+            ));
+        }
     }
     r
 }
@@ -411,6 +560,38 @@ fn value(s: &Value, id: &str) -> String {
             .get(s.num("SettingsThemeMode") as usize)
             .copied()
             .unwrap_or("跟随系统"),
+        "themePreset" => crate::draw::THEME_PRESETS
+            .get(s.num("ThemePreset") as usize)
+            .map_or("暖雪陶土", |v| v.0),
+        "accentSource" => ["跟随主题", "系统强调色", "壁纸取色"]
+            .get(s.num("AccentSource") as usize)
+            .copied()
+            .unwrap_or("跟随主题"),
+        "barStyle" => ["独立胶囊", "分段多岛", "悬浮长岛", "贴边整条"]
+            .get(s.num("BarStyle") as usize)
+            .copied()
+            .unwrap_or("独立胶囊"),
+        "capsuleRadius" => ["全圆药丸", "柔和 12px", "现代 8px"]
+            .get(s.num("CapsuleRadius") as usize)
+            .copied()
+            .unwrap_or("全圆药丸"),
+        "barDensity" => ["紧凑", "标准", "舒展"]
+            .get(s.num("BarDensity") as usize)
+            .copied()
+            .unwrap_or("标准"),
+        "barDisplay" => if s.num("BarDisplayMode") == 1 {
+            "全部显示器"
+        } else {
+            "仅主显示器"
+        },
+        "spectrumStyle" => ["经典柱状", "镜像对称", "丝滑波浪", "极简点阵"]
+            .get(s.num("SpectrumStyle") as usize)
+            .copied()
+            .unwrap_or("经典柱状"),
+        "uiFont" => {
+            let f = s.str("UiFontFamily");
+            if f.is_empty() { "默认字体" } else { f }
+        }
         "material" => match s.num("PillMaterial") {
             3 => "高斯模糊",
             4 => "液态玻璃",
@@ -442,6 +623,39 @@ fn value(s: &Value, id: &str) -> String {
     .into()
 }
 impl Settings {
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), std::time::Instant::now()));
+    }
+    /// Toast 处于淡入/淡出动画或刚超时待最后一次清屏时返回 true。
+    pub fn toast_needs_redraw(&self) -> bool {
+        self.toast.as_ref().is_some_and(|(_, t)| {
+            let e = t.elapsed().as_secs_f32();
+            e < 0.18 || e >= 2.15
+        })
+    }
+    /// 处于稳态展示期（0.18..2.15s）时返回距淡出开始的毫秒数，用于精准单次定时唤醒。
+    pub fn toast_next_delay(&self) -> Option<u32> {
+        let (_, t) = self.toast.as_ref()?;
+        let e = t.elapsed().as_secs_f32();
+        if (0.18..2.15).contains(&e) {
+            Some(((2.15 - e) * 1000.).ceil().max(16.) as u32)
+        } else {
+            None
+        }
+    }
+    pub fn clear_preview_cache(&mut self) {
+        self.preview_cache = None;
+    }
+    pub fn hit_rect(&self, target: &str) -> Option<[f32; 4]> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| h.id == target)
+            .map(|h| h.r)
+    }
+    pub fn max_scroll(&self) -> f32 {
+        self.max
+    }
     pub fn go(&mut self, p: usize) {
         self.picker = None;
         self.page = p;
@@ -462,6 +676,11 @@ impl Settings {
             title: title.into(),
             value: v.into(),
         });
+    }
+    pub fn focus_editor_end(&mut self) {
+        if let Some(e) = &self.editor {
+            self.input.focus(e.value.len(), false);
+        }
     }
     pub fn hit(&self, x: f32, y: f32) -> String {
         let x = self.anim.as_ref().map_or(x, |a| a.source_x(x, y));
@@ -504,7 +723,7 @@ impl Settings {
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, c: &Canvas, x: f32, y: f32, w: f32, text: &str, id: &str, accent: bool) {
         let over = self.add(x, y, w, 34., id);
-        let ink = if c.bg == 0x1d1d21 { 0x472310 } else { 0xffffff };
+        let ink = if c.dark { 0x261812 } else { 0xffffff };
         c.fill(
             x,
             y,
@@ -627,7 +846,7 @@ impl Settings {
             }
             c.icon("\u{e721}", 18., 76., 30., 37., 15., c.sub);
             if self.search && self.editor.is_none() && !self.keys {
-                self.input.draw(c, &self.query, [49., 76., 125., 37.], 13.);
+                self.input.draw(c, &self.query, [49., 76., 106., 37.], 13.);
             } else {
                 c.text(
                     if self.query.is_empty() {
@@ -637,12 +856,19 @@ impl Settings {
                     },
                     49.,
                     76.,
-                    126.,
+                    108.,
                     37.,
                     13.,
                     if self.query.is_empty() { c.sub } else { c.fg },
                     false,
                 );
+            }
+            if !self.query.is_empty() {
+                let hot_x = self.add(156., 83., 22., 22., "clearSearch");
+                if hot_x {
+                    c.fill(156., 83., 22., 22., 11., c.line);
+                }
+                c.icon("\u{e711}", 156., 83., 22., 22., 10., c.sub);
             }
             for (i, (name, icon)) in PAGES.iter().enumerate() {
                 let y = 131. + i as f32 * 44.;
@@ -662,6 +888,10 @@ impl Settings {
                         },
                     )
                 }
+                if chosen {
+                    // 侧边栏 3px 强调色竖向指示胶囊
+                    c.fill(13., y + 9., 3.2, 21., 1.6, c.accent);
+                }
                 let fg = if chosen { c.accent } else { c.fg };
                 c.icon(icon, 23., y, 27., 39., 16., fg);
                 c.text(name, 60., y, 110., 39., 14., fg, chosen)
@@ -676,6 +906,9 @@ impl Settings {
                 c.sub,
                 false,
             );
+            if matches!(self.page, 1..=6) && self.query.is_empty() {
+                self.button(c, w - 278., 19., 88., "恢复默认", "resetPage", false);
+            }
             self.button(c, w - 182., 19., 92., "设置向导", "guide", false);
             if self.add(w - 55., 18., 36., 36., "close") {
                 c.fill(w - 55., 18., 36., 36., 18., c.line)
@@ -688,13 +921,15 @@ impl Settings {
             return;
         }
         let heading = if let Some(step) = guide {
-            GUIDE[step].0
+            GUIDE[step].0.to_owned()
         } else if !self.query.is_empty() {
-            "搜索结果"
+            "搜索结果".to_owned()
         } else {
-            PAGES[self.page].0
+            PAGES[self.page].0.to_owned()
         };
-        c.text(heading, x, 16., width - 200., 42., 23., c.fg, true);
+        if self.query.is_empty() {
+            c.text(&heading, x, 16., width - 260., 42., 23., c.fg, true);
+        }
         if self.page == 0 && self.query.is_empty() && guide.is_none() {
             self.overview(c, s, x, width)
         } else {
@@ -708,11 +943,12 @@ impl Settings {
                     self.landscape(c, x, y, width, 126., s);
                     y += 145.
                 }
-                for item in rows(GUIDE[step].2, s, folders, &self.status, &self.note) {
+                for item in rows(GUIDE[step].2, s, folders, &self.status, &self.note, true) {
                     let allow = match step {
                         0 => ["?AutoStart", "?RevealOnTopEdge", "?RevealWithHotkey"]
                             .contains(&item.2.as_str()),
-                        1 => ["theme", "material", "#Scale", "style"].contains(&item.2.as_str()),
+                        1 => ["theme", "themePreset", "barStyle", "material", "#Scale", "style"]
+                            .contains(&item.2.as_str()),
                         2 => true,
                         3 => item.2.starts_with("layout:") && !item.2.ends_with(':'),
                         4 => {
@@ -740,7 +976,10 @@ impl Settings {
                 }
             } else if !self.query.is_empty() {
                 for (page, section) in PAGES.iter().enumerate().skip(1) {
-                    for (t, desc, id) in rows(page, s, folders, &self.status, &self.note) {
+                    for (t, desc, id) in rows(page, s, folders, &self.status, &self.note, true) {
+                        if id == "toggleAdvancedGlass" {
+                            continue;
+                        }
                         if page == 5 && matches!(id.as_str(), "?ShowClock" | "clockPosition") {
                             continue;
                         }
@@ -750,6 +989,10 @@ impl Settings {
                             "pawn" => "CPU 温度 传感器 驱动",
                             "source" => "播放器 歌名 封面 媒体控制 Windows 媒体会话",
                             "material" => "液态玻璃 模糊 毛玻璃",
+                            "themePreset" => "配色 主题 极光 抹茶 玄墨 暮紫 Fluent",
+                            "accentSource" => "强调色 壁纸 取色 系统",
+                            "barStyle" => "多岛 分段 悬浮 长岛 贴边 胶囊 形态",
+                            "uiFont" => "字体 排版",
                             "?AutoStart" => "开机自启 启动项",
                             "hotkey" => "热键 唤出",
                             _ => "",
@@ -760,9 +1003,19 @@ impl Settings {
                     }
                 }
                 self.results = list.iter().map(|a| a.2.clone()).collect();
+                c.text(
+                    &format!("搜索结果  ·  {} 项", list.len()),
+                    x,
+                    16.,
+                    width - 200.,
+                    42.,
+                    23.,
+                    c.fg,
+                    true,
+                );
                 if list.is_empty() {
                     c.center(
-                        "没有匹配的设置，试试「拖入」或「时钟」",
+                        "没有匹配的设置，试试「拖入」「多岛」或「时钟」",
                         x,
                         170.,
                         width,
@@ -773,20 +1026,45 @@ impl Settings {
                     )
                 }
             } else {
-                list = rows(self.page, s, folders, &self.status, &self.note);
+                // 外观页顶部实时呈现真·所见即所得光学预览舞台
+                if self.page == 2 {
+                    self.landscape(c, x, y, width, 118., s);
+                    y += 130.;
+                }
+                list = rows(
+                    self.page,
+                    s,
+                    folders,
+                    &self.status,
+                    &self.note,
+                    self.advanced_glass,
+                );
             }
             let height = end - y;
             self.max = (list.len() as f32 * 60. - height).max(0.);
             self.scroll = self.scroll.clamp(0., self.max);
             if self.max > 0. {
-                let thumb = height * height / (height + self.max);
+                let thumb = (height * height / (height + self.max)).max(28.);
+                self.scroll_travel = (height - thumb).max(1.);
+                let ty = y + (height - thumb) * self.scroll / self.max;
+                let hot_sb = self.add(w - 22., y, 16., height, "scrollbar")
+                    || self.scroll_drag.is_some();
+                let sb_w = if hot_sb { 6. } else { 3.5 };
+                let sb_x = w - 12. - sb_w * 0.5;
+                if hot_sb {
+                    c.tint(sb_x, y, sb_w, height, sb_w * 0.5, c.fg, 0.08);
+                }
                 c.fill(
-                    w - 16.,
-                    y + (height - thumb) * self.scroll / self.max,
-                    4.,
+                    sb_x,
+                    ty,
+                    sb_w,
                     thumb,
-                    2.,
-                    mix(c.line, c.sub, 0.35),
+                    sb_w * 0.5,
+                    if hot_sb {
+                        c.accent
+                    } else {
+                        mix(c.line, c.sub, 0.35)
+                    },
                 )
             }
             c.clip(x - 1., y, width + 2., height);
@@ -813,15 +1091,125 @@ impl Settings {
                     if focus {
                         c.border(x + 0.5, y + 0.5, width - 1., 56., 11., c.accent, 1., 1.)
                     }
-                    c.text(&t, x + 17., y + 5., width - 183., 26., 14., c.fg, false);
-                    c.text(&d, x + 17., y + 29., width - 177., 21., 12., c.sub, false);
+                    let text_limit = if id.starts_with("layout:") && guide.is_none() {
+                        width - 280.
+                    } else if id.strip_prefix('#').and_then(slider_spec).is_some() {
+                        width - 255.
+                    } else {
+                        width - 183.
+                    };
+                    c.text(&t, x + 17., y + 5., text_limit, 26., 14., c.fg, false);
+                    c.text(&d, x + 17., y + 29., text_limit + 6., 21., 12., c.sub, false);
                     let right = x + width;
                     if let Some(k) = id.strip_prefix('?') {
                         self.toggle(c, right - 56., y + 18., s.yes(k), &id)
+                    } else if let Some(k) = id.strip_prefix('#')
+                        && let Some((min, max, _)) = slider_spec(k)
+                    {
+                        // 行内精细滑块：支持拖动实时同步 + 右侧数字点击精确键盘手输
+                        let track_x = right - 224.;
+                        let track_w = 120.;
+                        let cy = y + 28.5;
+                        let frac = ((s.dec(k) as f64 - min) / (max - min).max(1e-6))
+                            .clamp(0., 1.) as f32;
+                        let sl_id = format!("slider:{k}");
+                        let dragging_this = self
+                            .slider_drag
+                            .as_ref()
+                            .is_some_and(|(dk, ..)| dk == k);
+                        let sl_hot =
+                            self.add(track_x - 8., y + 10., track_w + 16., 37., &sl_id)
+                                || dragging_this;
+                        c.fill(track_x, cy - 2.5, track_w, 5., 2.5, c.line);
+                        if frac > 0. {
+                            c.fill(track_x, cy - 2.5, track_w * frac, 5., 2.5, c.accent);
+                        }
+                        let kr = if sl_hot { 7.5 } else { 5.8 };
+                        let kx = track_x + track_w * frac;
+                        c.fill(kx - kr, cy - kr, kr * 2., kr * 2., kr, c.accent);
+                        c.fill(kx - 2.2, cy - 2.2, 4.4, 4.4, 2.2, c.card);
+                        let val = value(s, &id);
+                        if dragging_this {
+                            // 行内滑块 Pro：拖动时旋钮上方实时呈现数值气泡
+                            let bw = (c.measure_num(&val, 11.).ceil() + 14.).max(34.);
+                            let bx = (kx - bw * 0.5).clamp(track_x - 6., track_x + track_w - bw + 6.);
+                            let by = y + 2.;
+                            c.fill(bx, by, bw, 18., 9., c.accent);
+                            c.center_num(
+                                &val,
+                                bx,
+                                by,
+                                bw,
+                                18.,
+                                10.5,
+                                if c.dark { 0x1e1814 } else { 0xffffff },
+                                true,
+                            );
+                        }
+                        c.center_num(&val, right - 94., y, 62., 57., 13., c.accent, false);
+                        c.icon("\u{e76c}", right - 34., y, 22., 57., 11., c.sub);
                     } else {
                         let val = value(s, &id);
                         if id.starts_with("layout:") {
-                            let k = id.rsplit(':').next().unwrap_or("");
+                            let parts: Vec<&str> = id.split(':').collect();
+                            let mod_id = parts.get(1).copied().unwrap_or("");
+                            let k = parts.get(2).copied().unwrap_or("");
+                            // 非向导模式下提供原地 [左][中][右] 与 [↑][↓] 快速重排控件
+                            if guide.is_none() && !mod_id.is_empty() {
+                                let zone = s
+                                    .items("BarLayout")
+                                    .iter()
+                                    .find(|v| v.str("Id") == mod_id)
+                                    .map_or(0, |v| v.num("Zone"));
+                                for (zi, zlabel) in ["左", "中", "右"].iter().enumerate() {
+                                    let bx = right - 260. + zi as f32 * 30.;
+                                    let bid = format!("qlayout:{mod_id}:{zi}");
+                                    let bhot = self.add(bx, y + 15., 27., 27., &bid);
+                                    let sel = zone == zi as i32;
+                                    c.fill(
+                                        bx,
+                                        y + 15.,
+                                        27.,
+                                        27.,
+                                        8.,
+                                        if sel {
+                                            mix(c.card, c.accent, 0.24)
+                                        } else if bhot {
+                                            c.line
+                                        } else {
+                                            c.bg
+                                        },
+                                    );
+                                    c.center(
+                                        zlabel,
+                                        bx,
+                                        y + 15.,
+                                        27.,
+                                        27.,
+                                        11.,
+                                        if sel { c.accent } else { c.sub },
+                                        sel,
+                                    );
+                                }
+                                for (oi, (glyph, dir)) in
+                                    [("\u{e70e}", "earlier"), ("\u{e70d}", "later")]
+                                        .iter()
+                                        .enumerate()
+                                {
+                                    let bx = right - 162. + oi as f32 * 30.;
+                                    let bid = format!("qlayout:{mod_id}:{dir}");
+                                    let bhot = self.add(bx, y + 15., 26., 27., &bid);
+                                    c.fill(
+                                        bx,
+                                        y + 15.,
+                                        26.,
+                                        27.,
+                                        8.,
+                                        if bhot { c.line } else { c.bg },
+                                    );
+                                    c.icon(glyph, bx, y + 15., 26., 27., 10., c.fg);
+                                }
+                            }
                             if !k.is_empty() {
                                 self.toggle(c, right - 85., y + 18., s.yes(k), &format!("?{k}"))
                             }
@@ -867,7 +1255,16 @@ impl Settings {
                             }
                         }
                         if !matches!(id.as_str(), "drop" | "folderView") {
-                            c.icon("\u{e76c}", right - 37., y, 25., 57., 12., c.sub)
+                            let glyph = if id == "toggleAdvancedGlass" {
+                                if self.advanced_glass {
+                                    "\u{e70e}"
+                                } else {
+                                    "\u{e70d}"
+                                }
+                            } else {
+                                "\u{e76c}"
+                            };
+                            c.icon(glyph, right - 37., y, 25., 57., 12., c.sub)
                         }
                     }
                 }
@@ -881,29 +1278,199 @@ impl Settings {
                 hit.r[3] = ((y + h).min(end) - hit.r[1]).max(0.);
             }
         }
+        // 窗口右下角自由缩放手柄（向导与弹窗外可见）
+        if guide.is_none() && self.editor.is_none() && !self.keys {
+            let hot_r = self.add(w - 22., h - 22., 22., 22., "resizeCorner");
+            let col = if hot_r { c.accent } else { c.line };
+            c.stroke(w - 13., h - 5., w - 5., h - 13., 1.2, col);
+            c.stroke(w - 9., h - 5., w - 5., h - 9., 1.2, col);
+        }
         c.offset(0., 0.);
         if self.editor.is_some() || self.keys {
             self.hits.clear();
             c.tint(0., 0., w, h, 18., 0x0a0708, 0.55);
-            let (x, y) = (w * 0.5 - 239., h * 0.5 - 95.);
-            c.fill(x, y, 478., 190., 18., c.bg);
-            let (title, v) = if let Some(e) = &self.editor {
-                (e.title.as_str(), e.value.as_str())
+            let is_color = self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.id.starts_with('$'));
+            let box_h = if is_color { 392. } else { 190. };
+            let (x, y) = (w * 0.5 - 239., h * 0.5 - box_h * 0.5);
+            c.draw_surface(x, y, 478., box_h, 18., 2.6, 0.98);
+            let (title, v, edit_key) = if let Some(e) = &self.editor {
+                (e.title.clone(), e.value.clone(), e.id.clone())
             } else {
-                ("按下新的快捷键", "例如 Ctrl + Alt + Y，按 Esc 取消")
+                (
+                    "按下新的快捷键".to_owned(),
+                    "例如 Ctrl + Alt + Y，按 Esc 取消".to_owned(),
+                    String::new(),
+                )
             };
-            c.text(title, x + 24., y + 13., 425., 44., 16., c.fg, true);
-            c.fill(x + 24., y + 63., 430., 44., 9., c.card);
+            c.text(&title, x + 24., y + 13., 425., 40., 16., c.fg, true);
+            let mut input_y = y + 63.;
+            if is_color {
+                let parsed_rgb = u32::from_str_radix(v.trim().trim_start_matches('#'), 16)
+                    .ok()
+                    .filter(|_| v.trim().trim_start_matches('#').len() == 6);
+                let cur_rgb = parsed_rgb.unwrap_or(c.accent);
+                let (cur_h, cur_s, cur_v) = crate::draw::rgb_to_hsv(cur_rgb);
+                if self.color_drag.is_none() && cur_s > 0.08 && cur_v > 0.08 {
+                    self.hsv_hue = cur_h;
+                }
+                let hue = self.hsv_hue;
+
+                // 12 精选快捷色块
+                for (si, hex) in SWATCHES.iter().enumerate() {
+                    let sx = x + 24. + (si as f32) * 32.5;
+                    let sy = y + 58.;
+                    let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+                    let hot = self.add(sx - 2., sy - 2., 28., 28., &format!("swatch:{hex}"));
+                    c.fill(sx, sy, 24., 24., 12., rgb);
+                    if hot || v.eq_ignore_ascii_case(hex) {
+                        c.border(sx - 2., sy - 2., 28., 28., 14., c.accent, 0.95, 1.8);
+                    } else {
+                        c.border(sx, sy, 24., 24., 12., c.fg, 0.2, 1.);
+                    }
+                }
+
+                // 2D HSV 饱和度/明度色盘（18×10 平滑网格，点击与拖动连续取色）
+                let sv_x = x + 24.;
+                let sv_y = y + 96.;
+                let sv_w = 368.;
+                let sv_h = 112.;
+                self.add(sv_x, sv_y, sv_w, sv_h, "colorSV");
+                let clipped_sv = c.push_rounded_clip(sv_x, sv_y, sv_w, sv_h, 10.);
+                let cols = 18usize;
+                let rows = 10usize;
+                let cw = sv_w / cols as f32;
+                let ch = sv_h / rows as f32;
+                for r in 0..rows {
+                    let vv = 1. - (r as f32 + 0.5) / rows as f32;
+                    for col in 0..cols {
+                        let ss = (col as f32 + 0.5) / cols as f32;
+                        let cell_rgb = crate::draw::hsv_to_rgb(hue, ss, vv);
+                        c.fill(
+                            sv_x + col as f32 * cw,
+                            sv_y + r as f32 * ch,
+                            cw + 0.8,
+                            ch + 0.8,
+                            0.,
+                            cell_rgb,
+                        );
+                    }
+                }
+                if clipped_sv {
+                    c.pop_rounded_clip();
+                }
+                c.border(sv_x, sv_y, sv_w, sv_h, 10., c.fg, 0.22, 1.);
+                let dot_x = sv_x + cur_s.clamp(0., 1.) * sv_w;
+                let dot_y = sv_y + (1. - cur_v.clamp(0., 1.)) * sv_h;
+                c.fill(dot_x - 6.5, dot_y - 6.5, 13., 13., 6.5, cur_rgb);
+                c.border(dot_x - 6.5, dot_y - 6.5, 13., 13., 6.5, 0xffffff, 0.95, 2.);
+
+                // 右侧竖向彩虹色相滑条（Hue 0..360）
+                let hx = x + 404.;
+                let hy = sv_y;
+                let hw = 48.;
+                let hh = sv_h;
+                self.add(hx, hy, hw, hh, "colorHue");
+                let clipped_h = c.push_rounded_clip(hx, hy, hw, hh, 10.);
+                for step in 0..24 {
+                    let sh = step as f32 * (360. / 24.);
+                    let seg_h = hh / 24.;
+                    c.fill(
+                        hx,
+                        hy + step as f32 * seg_h,
+                        hw,
+                        seg_h + 0.8,
+                        0.,
+                        crate::draw::hsv_to_rgb(sh, 1., 1.),
+                    );
+                }
+                if clipped_h {
+                    c.pop_rounded_clip();
+                }
+                c.border(hx, hy, hw, hh, 10., c.fg, 0.22, 1.);
+                let hy_ind = hy + (hue / 360.).clamp(0., 1.) * hh;
+                c.fill(hx - 2., hy_ind - 3., hw + 4., 6., 3., 0xffffff);
+                c.border(hx - 2., hy_ind - 3., hw + 4., 6., 3., 0x18161a, 0.55, 1.);
+
+                // 壁纸主色吸取 + WCAG 2.1 对比度实时徽标 + 一键校准
+                let bar_y = y + 220.;
+                let wp_hot = self.add(x + 24., bar_y, 128., 28., "swatch:wallpaper");
+                c.fill(
+                    x + 24.,
+                    bar_y,
+                    128.,
+                    28.,
+                    10.,
+                    if wp_hot { c.line } else { c.card },
+                );
+                c.center("吸取壁纸主色", x + 24., bar_y, 128., 28., 11.5, c.accent, false);
+
+                let pair_rgb = if edit_key == "$ThemeTextColor" {
+                    s.rgb("ThemeColor")
+                } else {
+                    s.rgb("ThemeTextColor")
+                };
+                let ratio = crate::draw::wcag_contrast(cur_rgb, pair_rgb);
+                let (badge_txt, badge_col) = if ratio >= 7.0 {
+                    (format!("WCAG {ratio:.1}:1 AAA"), 0x22c55e)
+                } else if ratio >= 4.5 {
+                    (format!("WCAG {ratio:.1}:1 AA"), c.accent)
+                } else {
+                    (format!("对比偏低 {ratio:.1}:1"), 0xef4444)
+                };
+                c.tint(x + 160., bar_y, 146., 28., 10., badge_col, 0.16);
+                c.center(&badge_txt, x + 160., bar_y, 146., 28., 11.5, badge_col, true);
+
+                let cal_hot = self.add(x + 314., bar_y, 98., 28., "swatch:calibrate");
+                c.fill(
+                    x + 314.,
+                    bar_y,
+                    98.,
+                    28.,
+                    10.,
+                    if cal_hot { c.line } else { c.card },
+                );
+                c.center("自动校准", x + 314., bar_y, 98., 28., 11.5, c.fg, false);
+
+                // 实时预览圆片
+                c.fill(x + 422., bar_y, 30., 28., 10., cur_rgb);
+                c.border(x + 422., bar_y, 30., 28., 10., c.fg, 0.25, 1.);
+
+                input_y = y + 260.;
+            }
+            c.fill(x + 24., input_y, 430., 44., 9., c.card);
             if self.keys {
-                c.text(v, x + 37., y + 63., 403., 44., 14., c.sub, false);
+                c.text(&v, x + 37., input_y, 403., 44., 14., c.sub, false);
             } else {
-                self.input.draw(c, v, [x + 37., y + 63., 403., 44.], 14.);
-                self.add(x + 24., y + 63., 430., 44., "edit");
+                self.input.draw(c, &v, [x + 37., input_y, 403., 44.], 14.);
+                self.add(x + 24., input_y, 430., 44., "edit");
             }
-            self.button(c, x + 252., y + 131., 94., "取消", "cancel", false);
+            self.button(c, x + 252., y + box_h - 59., 94., "取消", "cancel", false);
             if !self.keys {
-                self.button(c, x + 358., y + 131., 94., "保存", "accept", true)
+                self.button(c, x + 358., y + box_h - 59., 94., "保存", "accept", true)
             }
+        }
+        // 应用内 Toast 轻提示条（到期后自动清空，避免永驻死帧）
+        let mut toast_done = false;
+        if let Some((msg, at)) = &self.toast {
+            let elapsed = at.elapsed().as_secs_f32();
+            if elapsed < 2.6 {
+                let alpha = if elapsed < 0.16 {
+                    elapsed / 0.16
+                } else if elapsed > 2.15 {
+                    ((2.6 - elapsed) / 0.45).clamp(0., 1.)
+                } else {
+                    1.
+                };
+                c.draw_toast(msg, alpha);
+            } else {
+                toast_done = true;
+            }
+        }
+        if toast_done {
+            self.toast = None;
         }
     }
     fn overview(&mut self, c: &Canvas, s: &Value, x: f32, width: f32) {
@@ -1013,11 +1580,28 @@ impl Settings {
         }
     }
 }
+struct SceneryEntry {
+    id: u64,
+    pw: u32,
+    ph: u32,
+    dark: bool,
+    dpi_bits: u32,
+    bytes: Vec<u8>,
+}
+
+thread_local! {
+    static SCENERY_CACHE: std::cell::RefCell<Vec<SceneryEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn clear_scenery_cache() {
+    SCENERY_CACHE.with(|slot| slot.borrow_mut().clear());
+}
+
 impl Settings {
     fn landscape(&mut self, c: &Canvas, x: f32, y: f32, w: f32, h: f32, s: &Value) {
         self.bar_preview(c, [x, y, w, h], s, None);
     }
-    fn scenery(c: &Canvas, [x, y, w, h]: [f32; 4], dark: bool) {
+    fn scenery_paint(c: &Canvas, [x, y, w, h]: [f32; 4], dark: bool) {
         let (sky, low, far, near, front, sun) = if dark {
             (0x2f304c, 0xf2a778, 0x9b646f, 0x573f5c, 0x302a40, 0xffdfb2)
         } else {
@@ -1100,6 +1684,46 @@ impl Settings {
             c.stroke(u, v + 2., u + size, v - 1., 1., near);
         }
     }
+    fn scenery(c: &Canvas, [x, y, w, h]: [f32; 4], dark: bool) {
+        let pw = (w * c.dpi).round().max(1.) as u32;
+        let ph = (h * c.dpi).round().max(1.) as u32;
+        let dpi_bits = c.dpi.to_bits();
+        let hit = SCENERY_CACHE.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            if let Some(e) = cache
+                .iter()
+                .find(|e| e.pw == pw && e.ph == ph && e.dark == dark && e.dpi_bits == dpi_bits)
+            {
+                c.image_cached(e.id, &e.bytes, e.pw, e.ph, x, y, w, h);
+                return true;
+            }
+            if let Ok(off) = Canvas::new(pw as i32, ph as i32, c.dpi) {
+                off.start();
+                Self::scenery_paint(&off, [0., 0., w, h], dark);
+                if off.end().is_ok() {
+                    if cache.len() >= 4 {
+                        cache.remove(0);
+                    }
+                    let id = crate::draw::next_bitmap_id();
+                    let bytes = off.dib.bytes().to_vec();
+                    c.image_cached(id, &bytes, pw, ph, x, y, w, h);
+                    cache.push(SceneryEntry {
+                        id,
+                        pw,
+                        ph,
+                        dark,
+                        dpi_bits,
+                        bytes,
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+        if !hit {
+            Self::scenery_paint(c, [x, y, w, h], dark);
+        }
+    }
     fn bar_preview(
         &mut self,
         c: &Canvas,
@@ -1108,7 +1732,69 @@ impl Settings {
         position: Option<(&str, usize)>,
     ) {
         let [x, y, w, h] = bounds;
-        Self::scenery(c, bounds, c.bg == 0x1d1d21);
+        let pw = (w * c.dpi).round().max(1.) as u32;
+        let ph = (h * c.dpi).round().max(1.) as u32;
+        let bw = pw.min(960);
+        let bh = ph.min(300);
+        let glass_mode = s.num("PillMaterial") >= 3;
+        let blur = if glass_mode {
+            ((s.dec("GlassBlurRadius").clamp(4., 40.) * 0.16).round() as usize).max(2)
+        } else {
+            0
+        };
+        let wp_epoch = crate::glass::wallpaper_epoch();
+        // 按 (壁纸纪元, 宽高, 模糊半径) 缓存真实壁纸与高斯模糊帧，告别鼠标悬停每帧重算 3 趟模糊。
+        if self.preview_real_wp {
+            let need_rebuild = self.preview_cache.as_ref().is_none_or(|pc| {
+                pc.wp_epoch != wp_epoch
+                    || pc.bw != bw
+                    || pc.bh != bh
+                    || (glass_mode && (pc.frame.is_none() || pc.blur != blur))
+            });
+            if need_rebuild {
+                if let Some(bg) = crate::glass::wallpaper_preview_slice(bw, bh) {
+                    let frame = glass_mode
+                        .then(|| crate::glass::Frame::from_bgra_preview(&bg, bw, bh, blur));
+                    let wp_id = self
+                        .preview_cache
+                        .as_ref()
+                        .map_or_else(crate::draw::next_bitmap_id, |pc| pc.wp_id);
+                    self.preview_cache = Some(PreviewCache {
+                        wp_epoch,
+                        bw,
+                        bh,
+                        blur,
+                        wp_id,
+                        wp_bytes: bg,
+                        frame,
+                    });
+                } else {
+                    self.preview_cache = None;
+                }
+            }
+        } else {
+            self.preview_cache = None;
+        }
+        if let Some(pc) = &self.preview_cache {
+            let clipped = c.push_rounded_clip(x, y, w, h, 16.);
+            c.composite_cached(
+                pc.wp_id,
+                pc.wp_epoch.wrapping_mul(31).wrapping_add(pc.bw as u64),
+                &pc.wp_bytes,
+                pc.bw,
+                pc.bh,
+                x,
+                y,
+                w,
+                h,
+                1.,
+            );
+            if clipped {
+                c.pop_rounded_clip();
+            }
+        } else {
+            Self::scenery(c, bounds, c.dark);
+        }
         let live = self.guide.is_none() && position.is_none();
         let mut zones = [vec![], vec![], vec![]];
         for row in s.items("BarLayout") {
@@ -1135,6 +1821,30 @@ impl Settings {
         let clock = format!("{:02}:{:02}", date.wHour, date.wMinute);
         let size = |id: &str| if id == "clock" { 70. } else { 29. };
         let group = |v: &Vec<&str>| v.iter().map(|id| size(id) + 5.).sum::<f32>();
+        let bar_style = s.num("BarStyle").clamp(0, 3);
+        let pill_r = match s.num("CapsuleRadius") {
+            1 => 9.,
+            2 => 6.,
+            _ => 14.5,
+        };
+        let glass_frame_present = glass_mode
+            && self
+                .preview_cache
+                .as_ref()
+                .is_some_and(|pc| pc.frame.is_some());
+        let glass_scale = self
+            .preview_cache
+            .as_ref()
+            .map_or(1., |pc| pc.bw as f32 / w.max(1.));
+        let pill_bg = s.rgb("ThemeColor");
+        let pill_op = if glass_mode {
+            (s.dec("GlassTintOpacity").max(0.24)).min(0.68)
+        } else {
+            s.dec("ThemeOpacity").clamp(0.25, 0.96)
+        };
+
+        // 计算每个胶囊在预览舞台内的位置
+        let mut items: Vec<(&str, usize, f32, f32)> = Vec::new();
         let mut offset = 0.;
         for (i, z) in zones.iter().enumerate() {
             let mut left = match i {
@@ -1148,69 +1858,175 @@ impl Settings {
                 if left + width > x + w - 10. {
                     break;
                 }
-                let target = match *id {
-                    "folders" => 3,
-                    "favorites" => 4,
-                    "settings" => 1,
-                    "clock" | "performance" | "cpu" | "memory" | "gpu" | "network" | "music" => 6,
-                    _ => 5,
-                };
-                let hot =
-                    live && self.add(left, y + 14., width, 29., &format!("preview:{target}:{id}"));
-                if position.is_some_and(|(key, _)| key == *id) {
-                    c.border(
-                        left - 2.,
-                        y + 12.,
-                        width + 4.,
-                        33.,
-                        16.5,
-                        0xffffff,
-                        0.95,
-                        2.,
-                    );
-                }
-                c.tint(
-                    left,
-                    y + 14.,
-                    width,
-                    29.,
-                    14.5,
-                    0x261725,
-                    if hot { 0.92 } else { 0.65 },
-                );
-                if *id == "settings" {
-                    c.snow(left + 14.5, y + 28.5, 8., 0xfffafa)
-                } else if *id == "clock" {
-                    c.center(&clock, left, y + 14., width, 29., 13., 0xffffff, false)
-                } else if matches!(*id, "cpu" | "gpu") {
-                    c.center(
-                        &id.to_uppercase(),
-                        left,
-                        y + 14.,
-                        width,
-                        29.,
-                        10.,
-                        0xffffff,
-                        false,
-                    )
-                } else {
-                    c.icon(
-                        Pill {
-                            id,
-                            ..Default::default()
-                        }
-                        .symbol(),
-                        left,
-                        y + 14.,
-                        width,
-                        29.,
-                        14.,
-                        0xffffff,
-                    )
-                }
+                items.push((*id, i, left, width));
                 left += width + 5.;
             }
             offset = left;
+        }
+        // 按 BarStyle 绘制群岛/悬浮长岛/贴边整条底板
+        if bar_style == 1 {
+            for zi in 0..3 {
+                let mut mn = f32::INFINITY;
+                let mut mx = f32::NEG_INFINITY;
+                for &(_, _z, l, iw) in items.iter().filter(|it| it.1 == zi) {
+                    mn = mn.min(l);
+                    mx = mx.max(l + iw);
+                }
+                if mn.is_finite() {
+                    let ix = mn - 3.;
+                    let iw = mx - mn + 6.;
+                    if glass_frame_present
+                        && let Some(frame) =
+                            self.preview_cache.as_ref().and_then(|pc| pc.frame.as_ref())
+                    {
+                        let (bytes, pbw, pbh, _) = frame.render_preview_pill(
+                            ix - x,
+                            14.,
+                            iw,
+                            29.,
+                            pill_r,
+                            s,
+                            glass_scale,
+                        );
+                        c.image(&bytes, pbw, pbh, ix, y + 14., iw, 29.);
+                    } else {
+                        c.tint(ix, y + 14., iw, 29., pill_r, pill_bg, pill_op);
+                    }
+                    c.border(ix + 0.5, y + 14.5, iw - 1., 28., pill_r, 0xffffff, 0.35, 1.);
+                }
+            }
+        } else if bar_style == 2 && !items.is_empty() {
+            let mn = items.iter().map(|it| it.2).fold(f32::INFINITY, f32::min);
+            let mx = items
+                .iter()
+                .map(|it| it.2 + it.3)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let ix = mn - 5.;
+            let iw = mx - mn + 10.;
+            if glass_frame_present
+                && let Some(frame) = self.preview_cache.as_ref().and_then(|pc| pc.frame.as_ref())
+            {
+                let (bytes, pbw, pbh, _) =
+                    frame.render_preview_pill(ix - x, 14., iw, 29., pill_r, s, glass_scale);
+                c.image(&bytes, pbw, pbh, ix, y + 14., iw, 29.);
+            } else {
+                c.tint(ix, y + 14., iw, 29., pill_r, pill_bg, pill_op);
+            }
+            c.border(ix + 0.5, y + 14.5, iw - 1., 28., pill_r, 0xffffff, 0.35, 1.);
+        } else if bar_style == 3 {
+            let clipped = c.push_rounded_clip(x, y, w, h, 16.);
+            if glass_frame_present
+                && let Some(frame) = self.preview_cache.as_ref().and_then(|pc| pc.frame.as_ref())
+            {
+                let (bytes, pbw, pbh, _) =
+                    frame.render_preview_pill(0., 0., w, 40., 0., s, glass_scale);
+                c.image(&bytes, pbw, pbh, x, y, w, 40.);
+            } else {
+                c.tint(x, y, w, 40., 0., pill_bg, pill_op.max(0.55));
+            }
+            c.tint(x, y + 39., w, 1., 0., 0xffffff, 0.25);
+            if clipped {
+                c.pop_rounded_clip();
+            }
+        }
+
+        let pill_y = if bar_style == 3 { y + 6. } else { y + 14. };
+        for (id, _, left, width) in items {
+            let target = match id {
+                "folders" => 3,
+                "favorites" => 4,
+                "settings" => 1,
+                "clock" | "performance" | "cpu" | "memory" | "gpu" | "network" | "music" => 6,
+                _ => 5,
+            };
+            let hot =
+                live && self.add(left, pill_y, width, 29., &format!("preview:{target}:{id}"));
+            if position.is_some_and(|(key, _)| key == id) {
+                c.border(
+                    left - 2.,
+                    pill_y - 2.,
+                    width + 4.,
+                    33.,
+                    pill_r + 2.,
+                    0xffffff,
+                    0.95,
+                    2.,
+                );
+            }
+            if bar_style == 0 {
+                if glass_frame_present
+                    && let Some(frame) =
+                        self.preview_cache.as_ref().and_then(|pc| pc.frame.as_ref())
+                {
+                    let (bytes, pbw, pbh, _) = frame.render_preview_pill(
+                        left - x,
+                        pill_y - y,
+                        width,
+                        29.,
+                        pill_r,
+                        s,
+                        glass_scale,
+                    );
+                    c.image(&bytes, pbw, pbh, left, pill_y, width, 29.);
+                    if hot {
+                        c.tint(left, pill_y, width, 29., pill_r, 0xffffff, 0.16);
+                    }
+                } else {
+                    c.tint(
+                        left,
+                        pill_y,
+                        width,
+                        29.,
+                        pill_r,
+                        pill_bg,
+                        if hot { (pill_op + 0.18).min(0.98) } else { pill_op },
+                    );
+                    if glass_mode {
+                        c.border(
+                            left + 0.5,
+                            pill_y + 0.5,
+                            width - 1.,
+                            28.,
+                            pill_r,
+                            0xffffff,
+                            0.36,
+                            1.,
+                        );
+                    }
+                }
+            } else if hot {
+                c.tint(left, pill_y + 2., width, 25., pill_r.min(12.), 0xffffff, 0.18);
+            }
+            if id == "settings" {
+                c.snow(left + 14.5, pill_y + 14.5, 8., 0xfffafa)
+            } else if id == "clock" {
+                c.center_num(&clock, left, pill_y, width, 29., 13., 0xffffff, false)
+            } else if matches!(id, "cpu" | "gpu") {
+                c.center(
+                    &id.to_uppercase(),
+                    left,
+                    pill_y,
+                    width,
+                    29.,
+                    10.,
+                    0xffffff,
+                    false,
+                )
+            } else {
+                c.icon(
+                    Pill {
+                        id,
+                        ..Default::default()
+                    }
+                    .symbol(),
+                    left,
+                    pill_y,
+                    width,
+                    29.,
+                    14.,
+                    0xffffff,
+                )
+            }
         }
         if position.is_some() {
             return;
@@ -1240,5 +2056,31 @@ impl Settings {
             0xffffff,
             false,
         );
+        if live {
+            let bg_hot = self.add(x + w - 122., y + h - 43., 106., 28., "previewBg");
+            c.tint(
+                x + w - 122.,
+                y + h - 43.,
+                106.,
+                28.,
+                14.,
+                0x201521,
+                if bg_hot { 0.86 } else { 0.62 },
+            );
+            c.center(
+                if self.preview_real_wp {
+                    "切换山景图"
+                } else {
+                    "真实壁纸预览"
+                },
+                x + w - 122.,
+                y + h - 43.,
+                106.,
+                28.,
+                11.5,
+                0xffffff,
+                false,
+            );
+        }
     }
 }

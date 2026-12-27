@@ -43,9 +43,15 @@ pub fn defaults(root: &Path) -> Value {
     "GlassBlurRadius":24,"GlassRim":0.5,"GlassRefraction":0.45,"GlassFrost":0.22,"GlassChroma":0.35,
     "PillMaterial":0,"GlassStyle":0,"GlassMaxFps":0,"WallpaperFadeDurationMs":360,"AnimationDurationMs":180,
     "HoverCloseDelayMs":250,"RevealEdgeDwellMs":110,"RevealDurationSeconds":5,"RevealHotkeyKey":68,
-    "RevealHotkeyModifiers":3,"DesktopSpaceHeight":46,"FocusMinutes":25,"BreakMinutes":5,
+    "RevealHotkeyModifiers":3,"DesktopSpaceHeight":46,"FocusMinutes":25,"BreakMinutes":5,"AmbientVolume":18,
     "ShowSeconds":true,"AutoCheckUpdate":true,"RecycleNewestFirst":true,"CopyOnFolderDrop":false,
-    "SettingsThemeMode":0,"EcoWhenCovered":true,"ShowClock":true,"FolderCompact":false
+    "SettingsThemeMode":0,"ThemePreset":0,"AccentSource":0,"BarStyle":0,"CapsuleRadius":0,"BarDensity":1,
+    "UiFontFamily":"","SettingsWidth":900,"SettingsHeight":642,"BarDisplayMode":0,"SyncDirectory":"",
+    "PluginSettings":{},"SpectrumStyle":0,"ShowClockHolidays":true,"WeatherCity":"","WeatherEnabled":false,
+    "SpotlightEnabled":true,"ClipboardHistoryEnabled":true,"DropShelfItems":[],"Todos":[],"Countdowns":[],
+    "WorldClocks":[],"MonitorFormat":"","CpuAlertTemp":85,"BetaChannel":false,"GpuAccel":true,
+    "SingleClickSelect":false,"FolderThumbnails":true,"AllowCustomWidgetCommands":false,"MicMuteHotkeyEnabled":true,
+    "EcoWhenCovered":true,"ShowClock":true,"FolderCompact":false,"SpectrumIdleAnimation":false
     });
     for (_, _, key, _) in MODULES {
         if !key.is_empty() && key != "ShowFavorites" {
@@ -93,10 +99,21 @@ pub fn normalize(s: &mut Value, root: &Path) {
         ("HoverCloseDelayMs", 80., 2000.),
         ("FocusMinutes", 1., 120.),
         ("BreakMinutes", 1., 60.),
+        ("AmbientVolume", 0., 100.),
         ("RevealDurationSeconds", 1., 30.),
         ("RevealEdgeDwellMs", 0., 1500.),
         ("DesktopSpaceHeight", 32., 200.),
         ("GlassMaxFps", 0., 300.),
+        ("ThemePreset", 0., 5.),
+        ("AccentSource", 0., 2.),
+        ("BarStyle", 0., 3.),
+        ("CapsuleRadius", 0., 2.),
+        ("BarDensity", 0., 2.),
+        ("SettingsWidth", 780., 1600.),
+        ("SettingsHeight", 560., 1100.),
+        ("BarDisplayMode", 0., 1.),
+        ("SpectrumStyle", 0., 3.),
+        ("CpuAlertTemp", 50., 105.),
     ] {
         let v = base.dec(k);
         if v < min || v > max {
@@ -106,7 +123,8 @@ pub fn normalize(s: &mut Value, root: &Path) {
     let mut order = vec![];
     for row in base.items("BarLayout") {
         let id = row.str("Id");
-        if MODULES.iter().any(|a| a.0 == id) && !order.iter().any(|v: &Value| v.str("Id") == id) {
+        let known_or_plugin = MODULES.iter().any(|a| a.0 == id) || id.starts_with("plugin:");
+        if known_or_plugin && !order.iter().any(|v: &Value| v.str("Id") == id) {
             order.push(json!({"Id":id,"Zone":row.num("Zone").clamp(0,2),"KeepVisible":row.yes("KeepVisible")}));
         }
     }
@@ -124,6 +142,10 @@ pub fn normalize(s: &mut Value, root: &Path) {
         "DesktopPresets",
         "AppScenes",
         "EdgeExcludedApps",
+        "DropShelfItems",
+        "Todos",
+        "Countdowns",
+        "WorldClocks",
     ] {
         if !base[k].is_array() {
             base[k] = json!([])
@@ -131,6 +153,9 @@ pub fn normalize(s: &mut Value, root: &Path) {
     }
     if !base["FolderViews"].is_object() {
         base["FolderViews"] = json!({})
+    }
+    if !base["PluginSettings"].is_object() {
+        base["PluginSettings"] = json!({})
     }
     base["FolderShortcuts"] = json!([
         base["FolderShortcuts"][0],
@@ -145,17 +170,43 @@ pub struct Store {
     pub root: PathBuf,
     pub s: Value,
     pub isolated: bool,
+    pub portable: bool,
+    last_saved: std::cell::RefCell<Option<Value>>,
+    last_stamp: std::cell::Cell<Option<(std::time::SystemTime, u64)>>,
+}
+/// 检测便携模式（可执行文件同目录存在 `portable` 文件/目录或启动带 `--portable` 参数）。
+fn detect_portable() -> Option<PathBuf> {
+    let exe_dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    let flag = env::args().any(|a| a == "--portable") || exe_dir.join("portable").exists();
+    flag.then(|| exe_dir.join("data"))
 }
 impl Store {
     pub fn load() -> io::Result<Self> {
         let test = env::var_os("YUKIDESK_PROFILE").map(PathBuf::from);
-        let dir = test
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(env::var_os("APPDATA").unwrap()).join("YukiDesk"));
-        let root = test
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("YukiDesk"))
-            .join("MiniFolders");
+        let portable_dir = if test.is_none() {
+            detect_portable()
+        } else {
+            None
+        };
+        let portable = portable_dir.is_some();
+        let dir = match test.clone().or_else(|| portable_dir.clone()) {
+            Some(p) => p,
+            None => PathBuf::from(
+                env::var_os("APPDATA")
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "缺少 APPDATA 环境变量"))?,
+            )
+            .join("YukiDesk"),
+        };
+        let root = match test.clone().or(portable_dir) {
+            Some(p) => p,
+            None => PathBuf::from(
+                env::var_os("LOCALAPPDATA").ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "缺少 LOCALAPPDATA 环境变量")
+                })?,
+            )
+            .join("YukiDesk"),
+        }
+        .join("MiniFolders");
         fs::create_dir_all(&dir)?;
         let mut files = vec![
             dir.join("settings-v3.json"),
@@ -163,9 +214,10 @@ impl Store {
             dir.join("settings.json"),
             dir.join("settings.backup.json"),
         ];
-        if test.is_none() {
+        if test.is_none() && !portable {
             files.push(dir.join("../DesktopBar/settings.json"));
         }
+        let existing = read(&dir.join("settings-v3.json")).ok();
         let mut s = recover(&files)?.unwrap_or_else(|| defaults(&root));
         if test.is_none() {
             // 预览版曾使用独立启动项，覆盖升级后以实际登录启动项为准。
@@ -180,19 +232,243 @@ impl Store {
             root,
             s,
             isolated: test.is_some(),
+            portable,
+            last_saved: std::cell::RefCell::new(existing),
+            last_stamp: std::cell::Cell::new(None),
         };
         store.save()?;
+        store.record_file_stamp();
         Ok(store)
+    }
+    fn file_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let m = fs::metadata(self.dir.join("settings-v3.json")).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+    fn record_file_stamp(&self) {
+        self.last_stamp.set(self.file_stamp());
+    }
+    /// 外部编辑或云同步目录更新后安全校验并热重载配置（按文件元信息去重自写回环，不盲吞修改）。
+    pub fn reload_if_external(&mut self) -> bool {
+        let cur_stamp = self.file_stamp();
+        if cur_stamp.is_some() && cur_stamp == self.last_stamp.get() {
+            return false;
+        }
+        let p = self.dir.join("settings-v3.json");
+        let Ok(mut incoming) = read(&p) else {
+            return false;
+        };
+        normalize(&mut incoming, &self.root);
+        self.last_stamp.set(cur_stamp);
+        if incoming == self.s {
+            return false;
+        }
+        self.s = incoming.clone();
+        *self.last_saved.borrow_mut() = Some(incoming);
+        true
     }
     pub fn save(&self) -> io::Result<()> {
         let p = self.dir.join("settings-v3.json");
-        if let Ok(v) = read(&p) {
-            if v == self.s {
+        let mut saved = self.last_saved.borrow_mut();
+        if saved.as_ref() == Some(&self.s) {
+            return Ok(());
+        }
+        let previous = saved.as_ref().cloned().or_else(|| read(&p).ok());
+        if let Some(prev) = &previous {
+            if prev == &self.s {
+                *saved = Some(self.s.clone());
                 return Ok(());
             }
-            write(&self.dir.join("settings-v3.backup.json"), &v)?;
+            write(&self.dir.join("settings-v3.backup.json"), prev)?;
         }
-        write(&p, &self.s)
+        write(&p, &self.s)?;
+        *saved = Some(self.s.clone());
+        self.record_file_stamp();
+        if !self.isolated {
+            self.rotate_daily_snapshot();
+            self.mirror_to_sync_dir();
+        }
+        Ok(())
+    }
+    /// 每日自动保留 1 份配置快照并滚动保留最近 7 天。
+    fn rotate_daily_snapshot(&self) {
+        let snap_dir = self.dir.join("snapshots");
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let name = format!("settings-{:04}{:02}{:02}.json", t.wYear, t.wMonth, t.wDay);
+        let dst = snap_dir.join(name);
+        if dst.exists() {
+            return;
+        }
+        if fs::create_dir_all(&snap_dir).is_ok() {
+            let _ = write(&dst, &self.s);
+            if let Ok(entries) = fs::read_dir(&snap_dir) {
+                let mut files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                    .collect();
+                files.sort();
+                while files.len() > 7 {
+                    let old = files.remove(0);
+                    let _ = fs::remove_file(old);
+                }
+            }
+        }
+    }
+    /// 若设置了云同步目录（如 OneDrive/坚果云），自动镜像一份路径变量化的同步文件。
+    fn mirror_to_sync_dir(&self) {
+        let sync = self.s.str("SyncDirectory").trim();
+        if sync.is_empty() {
+            return;
+        }
+        let dir = Path::new(sync);
+        if dir.is_dir() {
+            let payload = export(&self.s, true);
+            let _ = write(&dir.join("yukidesk-sync.json"), &payload);
+        }
+    }
+}
+
+struct OwnedWatchEvent(isize);
+impl OwnedWatchEvent {
+    fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut _)
+    }
+    fn signal(&self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(self.handle());
+            }
+        }
+    }
+}
+impl Drop for OwnedWatchEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle());
+            }
+        }
+    }
+}
+
+/// 真正事件驱动监听配置目录变化（`FindFirstChangeNotificationW` + 独占 RAII 停止事件 + `JoinHandle`），
+/// 杜绝事件句柄 Use-After-Close、启动失败泄漏与退出后悬空 `PostMessageW`。
+pub struct ConfigWatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_event: std::sync::Arc<OwnedWatchEvent>,
+    changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ConfigWatcher {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop_event.signal();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl ConfigWatcher {
+    pub fn start(dir: PathBuf, wake: windows::Win32::Foundation::HWND) -> Self {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use windows::{
+            Win32::{
+                Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+                Storage::FileSystem::{
+                    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    FindCloseChangeNotification, FindFirstChangeNotificationW,
+                    FindNextChangeNotification,
+                },
+                System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects},
+            },
+            core::HSTRING,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
+        let Ok(stop_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            return Self {
+                stop,
+                stop_event: Arc::new(OwnedWatchEvent(0)),
+                changed,
+                worker: None,
+            };
+        };
+        let stop_event = Arc::new(OwnedWatchEvent(stop_ev.0 as isize));
+        let s2 = stop.clone();
+        let ev2 = stop_event.clone();
+        let c2 = changed.clone();
+        let hwnd_raw = wake.0 as isize;
+        let worker = std::thread::Builder::new()
+            .name("YukiDesk ConfigWatch".into())
+            .spawn(move || {
+                let path = dir.join("settings-v3.json");
+                let mut last_mod = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let dir_w = HSTRING::from(dir.as_os_str());
+                let notify_h = unsafe {
+                    FindFirstChangeNotificationW(
+                        &dir_w,
+                        false,
+                        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+                    )
+                }
+                .unwrap_or(INVALID_HANDLE_VALUE);
+                if notify_h == INVALID_HANDLE_VALUE || notify_h.is_invalid() {
+                    return;
+                }
+                let handles = [ev2.handle(), notify_h];
+                while !s2.load(Ordering::Acquire) {
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if s2.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    // 等待原子重命名/写入落盘完成再检测时间戳（可被 stop_event 立即打断）
+                    let _ = unsafe {
+                        windows::Win32::System::Threading::WaitForSingleObject(ev2.handle(), 60)
+                    };
+                    if s2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cur = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    if cur != last_mod && cur.is_some() {
+                        last_mod = cur;
+                        c2.store(true, Ordering::Release);
+                        if hwnd_raw != 0 {
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(windows::Win32::Foundation::HWND(hwnd_raw as _)),
+                                    crate::WM_WAKE,
+                                    windows::Win32::Foundation::WPARAM(0),
+                                    windows::Win32::Foundation::LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    if unsafe { FindNextChangeNotification(notify_h) }.is_err() {
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = FindCloseChangeNotification(notify_h);
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            stop_event,
+            changed,
+            worker,
+        }
+    }
+
+    pub fn take_changed(&self) -> bool {
+        self.changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 }
 fn recover(files: &[PathBuf]) -> io::Result<Option<Value>> {
@@ -241,7 +517,24 @@ pub fn write(path: &Path, v: &Value) -> io::Result<()> {
         f.write_all(&serde_json::to_vec_pretty(v)?)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        // 杀毒软件或 OneDrive 瞬时扫盘可能占用目标文件，遇拒绝访问/共享冲突短退避重试
+        let mut last_err = None;
+        for delay_ms in [0u64, 15, 40, 80] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32)) =>
+                {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -249,7 +542,60 @@ pub fn write(path: &Path, v: &Value) -> io::Result<()> {
     result
 }
 const PROFILE: &str = "BarLayout ShowPower ShowThisPc ShowRecycleBin ShowFolders ShowFavorites ShowMusic ShowVolume ShowSpectrum ShowMonitorCpu ShowMonitorGpu ShowMonitorMemory ShowMonitorNetwork CombinePerfModules PillMaterial GlassStyle FreezePanelGlass GlassMaxFps ShowInScreenCapture WallpaperOnlyCapture RevealOnTopEdge RevealWithHotkey RevealEdgeDwellMs RevealDurationSeconds RevealOnPointerScreen RevealDisplayName ReserveDesktopSpace ShowBattery ShowClock";
-const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop FolderCompact EcoWhenCovered";
+// 安全约束：绝不将 PluginSettings（含可执行自定义命令）或 AllowCustomWidgetCommands 纳入布局导入/导出。
+const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode ThemePreset AccentSource BarStyle CapsuleRadius BarDensity UiFontFamily SettingsWidth SettingsHeight BarDisplayMode SyncDirectory SpectrumStyle ShowClockHolidays WeatherCity WeatherEnabled SpotlightEnabled ClipboardHistoryEnabled Todos Countdowns WorldClocks MonitorFormat CpuAlertTemp BetaChannel GpuAccel SingleClickSelect FolderThumbnails MicMuteHotkeyEnabled AmbientVolume TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop FolderCompact EcoWhenCovered SpectrumIdleAnimation";
+fn portable_path(path: &str) -> String {
+    for var in ["OneDrive", "USERPROFILE"] {
+        if let Ok(base) = env::var(var)
+            && !base.is_empty()
+            && let Some(prefix) = path.get(..base.len())
+            && prefix.eq_ignore_ascii_case(&base)
+            && matches!(path.as_bytes().get(base.len()), None | Some(b'\\') | Some(b'/'))
+        {
+            return format!("%{var}%{}", &path[base.len()..]);
+        }
+    }
+    path.to_owned()
+}
+fn expand_portable_path(path: &str) -> String {
+    for var in ["OneDrive", "USERPROFILE"] {
+        let token = format!("%{var}%");
+        if let Some(prefix) = path.get(..token.len())
+            && prefix.eq_ignore_ascii_case(&token)
+            && matches!(path.as_bytes().get(token.len()), None | Some(b'\\') | Some(b'/'))
+            && let Ok(base) = env::var(var)
+        {
+            return format!("{base}{}", &path[token.len()..]);
+        }
+    }
+    path.to_owned()
+}
+fn map_folder_paths(val: &mut Value, f: fn(&str) -> String) {
+    if let Some(arr) = val["LinkedFolders"].as_array_mut() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                *item = Value::String(f(s));
+            }
+        }
+    }
+    if let Some(arr) = val["FolderShortcuts"].as_array_mut() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                *item = Value::String(f(s));
+            }
+        }
+    }
+    if let Some(s) = val["InboxFolder"].as_str() {
+        val["InboxFolder"] = Value::String(f(s));
+    }
+    if let Some(arr) = val["DesktopLinks"].as_array_mut() {
+        for item in arr {
+            if let Some(s) = item["Target"].as_str() {
+                item["Target"] = Value::String(f(s));
+            }
+        }
+    }
+}
 fn subset(s: &Value, list: &str) -> Value {
     let mut v = json!({});
     for k in list.split_whitespace() {
@@ -268,7 +614,18 @@ pub fn apply(s: &mut Value, v: &Value) {
     }
 }
 pub fn export(s: &Value, folders: bool) -> Value {
-    json!({"Format":1,"Settings":subset(s,&format!("{PROFILE} {ARCHIVE}")),"Presets":s["DesktopPresets"],"Folders":if folders{subset(s,"LinkedFolders FolderViews InboxFolder DesktopLinks FolderShortcuts")}else{Value::Null}})
+    let mut folder_val = if folders {
+        subset(
+            s,
+            "LinkedFolders FolderViews InboxFolder DesktopLinks FolderShortcuts",
+        )
+    } else {
+        Value::Null
+    };
+    if folders {
+        map_folder_paths(&mut folder_val, portable_path);
+    }
+    json!({"Format":1,"Settings":subset(s,&format!("{PROFILE} {ARCHIVE}")),"Presets":s["DesktopPresets"],"Folders":folder_val})
 }
 pub fn import(s: &mut Value, v: &Value) -> bool {
     if v.num("Format") != 1 || !v["Settings"].is_object() {
@@ -280,6 +637,10 @@ pub fn import(s: &mut Value, v: &Value) -> bool {
             s[k] = v["Settings"][k].clone()
         }
     }
+    let mut folders = v["Folders"].clone();
+    if folders.is_object() {
+        map_folder_paths(&mut folders, expand_portable_path);
+    }
     for k in [
         "LinkedFolders",
         "FolderViews",
@@ -287,8 +648,8 @@ pub fn import(s: &mut Value, v: &Value) -> bool {
         "DesktopLinks",
         "FolderShortcuts",
     ] {
-        if !v["Folders"][k].is_null() {
-            s[k] = v["Folders"][k].clone()
+        if !folders[k].is_null() {
+            s[k] = folders[k].clone()
         }
     }
     if v["Presets"].is_array() {
@@ -365,6 +726,9 @@ mod tests {
             root,
             s,
             isolated: true,
+            portable: false,
+            last_saved: std::cell::RefCell::new(None),
+            last_stamp: std::cell::Cell::new(None),
         };
         store.save().unwrap();
         store.s["CopyOnFolderDrop"] = true.into();
@@ -388,5 +752,27 @@ mod tests {
             fs::remove_file(dir.join(file)).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn portable_path_handles_chinese_utf8_and_prefix_boundary() {
+        let Ok(profile) = env::var("USERPROFILE") else {
+            return;
+        };
+        let child = format!(r"{profile}\中文文档\周报.md");
+        assert_eq!(portable_path(&child), r"%USERPROFILE%\中文文档\周报.md");
+        // 同字符前缀但非目录分隔边界的兄弟路径不可误替换
+        let sibling = format!(r"{profile}备份\a.txt");
+        assert_eq!(portable_path(&sibling), sibling);
+        // 含中文字符且字节数跨过 base.len() 边界的路径绝不可 panic
+        let cn_short = "中文路径测试".repeat(20);
+        let _ = portable_path(&cn_short);
+        assert_eq!(
+            expand_portable_path(r"%USERPROFILE%\中文文档"),
+            format!(r"{profile}\中文文档")
+        );
+        assert_eq!(
+            expand_portable_path(r"%USERPROFILE%EXTRA\a"),
+            r"%USERPROFILE%EXTRA\a"
+        );
     }
 }

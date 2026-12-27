@@ -24,6 +24,11 @@ enum Action {
     Quit,
     Awake(u64),
     Favorite(String),
+    ShowFavorites,
+    ShowPresets,
+    ApplyPreset(String),
+    ShowShelf,
+    ShowClipboard,
     Module(Pill),
 }
 
@@ -129,12 +134,36 @@ impl Sheet {
                     if hidden { "\u{e890}" } else { "\u{e8fd}" },
                     ToggleBar,
                 ),
+                Entry::new("常用项 ›", "\u{e734}", ShowFavorites),
+                Entry::new("顶栏预设 ›", "\u{e81c}", ShowPresets),
+                Entry::new("暂存架 (Shelf)", "\u{e8de}", ShowShelf),
+                Entry::new("剪贴板历史", "\u{e77f}", ShowClipboard),
                 Entry::new("设置向导", "\u{e8a5}", Wizard),
                 Entry::new("打开数据目录", "\u{e838}", DataDirectory),
                 Entry::new("退出", "\u{e7e8}", Quit),
             ],
             false,
         )
+    }
+
+    pub fn presets(names: Vec<String>, active: &str) -> Self {
+        let mut items: Vec<Entry> = names
+            .into_iter()
+            .map(|name| {
+                let label = if name == active {
+                    format!("{name}  ·  当前")
+                } else {
+                    name.clone()
+                };
+                Entry::new(label, "\u{e81c}", Action::ApplyPreset(name))
+            })
+            .collect();
+        items.push(Entry::new(
+            "管理预设与备份",
+            "\u{e713}",
+            Action::Settings(Some(7)),
+        ));
+        Self::new("顶栏预设", "\u{e81c}", items, true)
     }
 
     pub fn awake() -> Self {
@@ -230,17 +259,30 @@ impl Sheet {
             c.icon(self.icon, 14., 11., 34., 34., 18., c.accent);
         }
         c.text(&self.title, 58., 7., w - 106., 42., 15., c.fg, true);
-        if self.focus == Some(Hit::Close) {
-            c.tint(w - 41., 14., 28., 28., 14., c.fg, 0.09);
+        let close_hot = self.focus == Some(Hit::Close);
+        let close_down = self.pressed == Some(Hit::Close);
+        if close_hot || close_down {
+            c.tint(
+                w - 41.,
+                14.,
+                28.,
+                28.,
+                14.,
+                c.fg,
+                if close_down { 0.2 } else { 0.1 },
+            );
         }
         c.icon("\u{e711}", w - 44., 11., 34., 34., 12., c.sub);
         for i in self.visible() {
             let entry = &self.items[i];
             let (x, y, width) = self.tile(i, w);
             let hot = self.focus == Some(Hit::Item(i));
+            let down = self.pressed == Some(Hit::Item(i));
             let primary = !self.list && i == 0 && self.items.len() % 2 == 1;
             c.tint(x, y, width, 38., 12., c.card, 0.68);
-            if hot || primary {
+            if down {
+                c.tint(x, y, width, 38., 12., c.accent, 0.34);
+            } else if hot || primary {
                 c.tint(
                     x,
                     y,
@@ -388,13 +430,26 @@ impl App {
         if sheet.items.is_empty() {
             return;
         }
-        self.close_panel();
+        // 必须同步立即关闭既有悬停面板并清空 panel_closing，避免旧面板的 110ms 退场动画
+        // 紧接着把刚复用 self.panel 弹出的右键菜单淡出并隐藏（导致右键菜单秒消失）。
+        self.close_panel_immediate();
+        let (anchor_screen, anchor_dpi, anchor_h) = if self.panel_screen != self.screen
+            && let Some(sb) = self
+                .multi
+                .bars
+                .iter()
+                .find(|b| b.screen == self.panel_screen)
+        {
+            (sb.screen, sb.canvas.dpi, sb.canvas.dib.size.cy)
+        } else {
+            (self.screen, self.canvas.dpi, self.canvas.dib.size.cy)
+        };
         let anchor = source
             .as_ref()
             .filter(|p| p.width > 0.)
             .map_or_else(os::cursor, |p| POINT {
-                x: self.screen.left + ((p.x + p.width * 0.5) * self.canvas.dpi).round() as i32,
-                y: self.screen.top + self.canvas.dib.size.cy,
+                x: anchor_screen.left + ((p.x + p.width * 0.5) * anchor_dpi).round() as i32,
+                y: anchor_screen.top + anchor_h,
             });
         let (work, dpi) = self.menu_screen(anchor);
         let (point, size, scale) = sheet.place(work, anchor, dpi);
@@ -402,7 +457,7 @@ impl App {
             return;
         };
         c.acrylic = true;
-        c.theme(os::dark(self.s.num("SettingsThemeMode")));
+        apply_canvas_theme(&mut c, &self.s);
         self.pg.reopen();
         self.pg.sample(self.panel, point, &c, &self.s, true);
         self.point = point;
@@ -416,10 +471,13 @@ impl App {
         }
         unsafe {
             if !self.store.isolated || IsWindowVisible(self.bar).as_bool() {
+                // 仅在同步显示与获取焦点/捕获期间屏蔽重入焦点抖动，展示完毕立刻恢复正常失焦关闭。
+                self.showing_quick = true;
                 let _ = ShowWindow(self.panel, SW_SHOW);
                 let _ = SetForegroundWindow(self.panel);
                 let _ = SetFocus(Some(self.panel));
                 let _ = SetCapture(self.panel);
+                self.showing_quick = false;
             }
         }
         self.schedule();
@@ -445,8 +503,8 @@ impl App {
 
     fn finish_quick(&mut self) {
         let action = self.quick.as_mut().and_then(|sheet| sheet.pending.take());
-        // 先解除捕获并隐藏卡片，再允许命令打开设置或复用同一个面板窗口。
-        self.close_panel();
+        // 先解除捕获并同步隐藏卡片，再允许命令打开设置或复用同一个面板窗口。
+        self.close_panel_immediate();
         if let Some(action) = action {
             self.run_quick(action);
         }
@@ -473,7 +531,7 @@ impl App {
                     self.panel_dirty = false;
                 }
                 if !done || sheet.waiting_release {
-                    match c.present(self.panel, point, alpha) {
+                    match c.reposition(self.panel, point, alpha) {
                         Ok(()) => return,
                         Err(e) => log(e),
                     }
@@ -521,6 +579,14 @@ impl App {
             WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE | WM_RBUTTONDOWN | WM_MBUTTONDOWN
         ) || msg == WM_ACTIVATE && w.0 & 0xffff == WA_INACTIVE as usize
         {
+            if self.showing_quick
+                && matches!(msg, WM_KILLFOCUS | WM_CAPTURECHANGED | WM_ACTIVATE)
+            {
+                return true;
+            }
+            if msg == WM_CAPTURECHANGED && unsafe { GetCapture() == self.panel } {
+                return true;
+            }
             self.dismiss_quick();
             return true;
         }
@@ -603,7 +669,9 @@ impl App {
             }
             Action::ToggleBar => self.show_bar(self.hidden),
             Action::Wizard => self.show_settings(true),
-            Action::DataDirectory => os::open(&self.store.dir.to_string_lossy()),
+            Action::DataDirectory => {
+                let _ = self.open_target(self.store.dir.to_string_lossy().into_owned(), false);
+            }
             Action::Quit => unsafe { PostQuitMessage(0) },
             Action::Awake(seconds) => {
                 if os::awake(true) {
@@ -611,6 +679,51 @@ impl App {
                 }
             }
             Action::Favorite(path) => self.launch(&path),
+            Action::ShowFavorites => {
+                let sheet = Sheet::favorites(self.links());
+                self.show_quick(sheet, None);
+            }
+            Action::ShowPresets => {
+                let names = self
+                    .store
+                    .s
+                    .items("DesktopPresets")
+                    .iter()
+                    .map(|v| v.str("Name").to_owned())
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                let sheet = Sheet::presets(names, &self.scene);
+                self.show_quick(sheet, None);
+            }
+            Action::ApplyPreset(name) => {
+                if let Some(p) = self
+                    .store
+                    .s
+                    .items("DesktopPresets")
+                    .iter()
+                    .find(|v| v.str("Name") == name)
+                    .cloned()
+                {
+                    config::apply(&mut self.store.s, &p["Values"]);
+                    self.changed(true);
+                }
+            }
+            Action::ShowShelf => {
+                self.panel_screen = self.screen;
+                self.show_panel(Pill {
+                    id: "shelf",
+                    name: "暂存架".into(),
+                    ..Default::default()
+                });
+            }
+            Action::ShowClipboard => {
+                self.panel_screen = self.screen;
+                self.show_panel(Pill {
+                    id: "clipboard",
+                    name: "剪贴板历史".into(),
+                    ..Default::default()
+                });
+            }
             Action::Module(pill) => self.activate(pill),
         }
     }

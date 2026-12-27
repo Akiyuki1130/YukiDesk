@@ -68,6 +68,7 @@ pub(super) struct Layer {
     pub canvas: Option<Canvas>,
     pub point: POINT,
     pub animating: bool,
+    needs_upload: bool,
     motion: Motion,
 }
 
@@ -78,6 +79,7 @@ impl Layer {
             canvas: None,
             point: POINT::default(),
             animating: false,
+            needs_upload: true,
             motion: Motion::default(),
         }
     }
@@ -89,17 +91,19 @@ impl Layer {
             }
         }
         self.animating = false;
+        self.needs_upload = true;
     }
 }
 
 fn place(anchor: POINT, work: RECT, dpi: f32, w: f32, h: f32) -> (POINT, SIZE, f32, bool) {
     // 预留动画的最大位移，画布本身已包含 10 DIP 的阴影。
     let scale = dpi
-        .min((work.right - work.left) as f32 / w)
-        .min((work.bottom - work.top) as f32 / (h + 10.));
+        .min((work.right - work.left) as f32 / w.max(1.))
+        .min((work.bottom - work.top) as f32 / (h + 10.).max(1.))
+        .max(0.25);
     let size = SIZE {
-        cx: (w * scale).round() as i32,
-        cy: (h * scale).round() as i32,
+        cx: (w * scale).round().max(1.) as i32,
+        cy: (h * scale).round().max(1.) as i32,
     };
     let gap = (5. * scale).round() as i32;
     let axis = |at: i32, start: i32, end: i32, span: i32| {
@@ -141,14 +145,17 @@ impl App {
             let Some(host) = &self.popup else {
                 return Ok(());
             };
+            let pb = os::bounds(self.panel);
+            let origin_x = if pb.right > pb.left { pb.left } else { self.point.x };
+            let origin_y = if pb.bottom > pb.top { pb.top } else { self.point.y };
             let anchor = POINT {
-                x: self.point.x + (x * host.dpi).round() as i32,
-                y: self.point.y + (y * host.dpi).round() as i32,
+                x: origin_x + (x * host.dpi).round() as i32,
+                y: origin_y + (y * host.dpi).round() as i32,
             };
             let (work, dpi) = self.menu_screen(anchor);
             let (point, size, scale, above) = place(anchor, work, dpi, w, h);
             let mut c = Canvas::new(size.cx, size.cy, scale)?;
-            c.theme(os::dark(self.s.num("SettingsThemeMode")));
+            apply_canvas_theme(&mut c, &self.s);
             // 在同一个窗口切换更多选项或翻页，无需重播入场。
             self.flyout.motion = if self.flyout.canvas.is_none() {
                 Motion::new(self.s.num("AnimationDurationMs"), above)
@@ -162,6 +169,7 @@ impl App {
             c.start();
             file.draw_menu(c);
             c.end()?;
+            self.flyout.needs_upload = true;
         }
         Ok(())
     }
@@ -188,11 +196,17 @@ impl App {
         let Some(file) = &self.file else { return };
         let first = self.flyout.canvas.is_none();
         if file.menu_closing() {
-            if !self.flyout.motion.close(self.s.num("AnimationDurationMs")) {
+            if self.flyout.canvas.is_none()
+                || !self.flyout.motion.close(self.s.num("AnimationDurationMs"))
+            {
                 self.finish_file_menu();
                 return;
             }
         } else {
+            if !unsafe { IsWindowVisible(self.panel).as_bool() } {
+                self.finish_file_menu();
+                return;
+            }
             if let Err(e) = self.paint_file_menu() {
                 log(e);
                 self.finish_file_menu();
@@ -229,7 +243,12 @@ impl App {
         let (point, alpha, done) = layer.motion.frame(now, layer.point, c.dpi);
         layer.animating = !done;
         if !done || !layer.motion.closing() {
-            match c.present(layer.hwnd, point, alpha) {
+            let res = if std::mem::take(&mut layer.needs_upload) {
+                c.present(layer.hwnd, point, alpha)
+            } else {
+                c.reposition(layer.hwnd, point, alpha)
+            };
+            match res {
                 Ok(()) => return,
                 Err(e) => log(e),
             }

@@ -1,7 +1,11 @@
-//! 按当前显示器定位壁纸，转为半分辨率后只拷贝与顶栏或面板相交的区域。
+//! 按当前显示器定位壁纸，转为半分辨率后全局缓存整屏平面，顶栏与所有面板共享零解码切片。
 use super::{Pixel, Spec};
 use std::{
     path::PathBuf,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use windows::{
@@ -14,6 +18,165 @@ use windows::{
     core::{HSTRING, PWSTR, Result},
 };
 
+static WALLPAPER_EPOCH: AtomicU64 = AtomicU64::new(1);
+static WALLPAPER_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+static ASYNC_DECODING: AtomicBool = AtomicBool::new(false);
+static DOMINANT_CACHE: LazyLock<Mutex<Option<(u64, RECT, u32)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(super) fn set_wake(hwnd: windows::Win32::Foundation::HWND) {
+    WALLPAPER_WAKE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+pub(super) fn current_epoch() -> u64 {
+    WALLPAPER_EPOCH.load(Ordering::Relaxed)
+}
+
+pub(super) fn notify_changed() {
+    WALLPAPER_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut dom) = DOMINANT_CACHE.lock() {
+        *dom = None;
+    }
+    if let Ok(mut planes) = PLANE_CACHE.lock() {
+        planes.clear();
+    }
+}
+
+/// 若缓存缺失则在低优先级后台线程异步解码主屏壁纸并唤醒 UI，快照 `start_epoch` 防止换壁纸竞态覆写旧主色。
+fn schedule_async_decode(primary: RECT) {
+    if ASYNC_DECODING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let start_epoch = WALLPAPER_EPOCH.load(Ordering::Acquire);
+    let spawned = std::thread::Builder::new()
+        .name("YukiDesk WallpaperWarm".into())
+        .spawn(move || {
+            let init = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            }
+            .is_ok();
+            let mut desktop = None;
+            let mut wic = None;
+            let bg = Background::detect(primary, &mut desktop);
+            let plane = shared_plane(&bg, &mut wic);
+            let still_fresh = WALLPAPER_EPOCH.load(Ordering::Acquire) == start_epoch;
+            if still_fresh && !plane.pixels.is_empty() {
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        plane.pixels.as_ptr().cast::<u8>(),
+                        plane.pixels.len() * 4,
+                    )
+                };
+                let rgb = crate::draw::dominant_color(bytes, plane.width as u32, plane.height as u32);
+                if WALLPAPER_EPOCH.load(Ordering::Acquire) == start_epoch
+                    && let Ok(mut dom) = DOMINANT_CACHE.lock()
+                {
+                    *dom = Some((start_epoch, primary, rgb));
+                }
+            } else if !still_fresh {
+                // 解码期间发生了新壁纸切换：清理可能刚写入的过期平面缓存并重排一次
+                if let Ok(mut planes) = PLANE_CACHE.lock() {
+                    planes.clear();
+                }
+            }
+            drop(desktop);
+            drop(wic);
+            if init {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+            ASYNC_DECODING.store(false, Ordering::Release);
+            if !still_fresh {
+                schedule_async_decode(primary);
+                return;
+            }
+            let wake = WALLPAPER_WAKE_HWND.load(Ordering::Relaxed);
+            if wake != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(wake as _)),
+                        crate::WM_WAKE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        });
+    if spawned.is_err() {
+        ASYNC_DECODING.store(false, Ordering::Release);
+    }
+}
+
+/// 从主屏半分辨率壁纸缓存提取和谐强调主色（零主线程解码阻塞，按 WALLPAPER_EPOCH 精确缓存）。
+pub(super) fn dominant_color() -> Option<u32> {
+    let primary = crate::os::primary();
+    let epoch = WALLPAPER_EPOCH.load(Ordering::Relaxed);
+    if let Ok(dom) = DOMINANT_CACHE.lock()
+        && let Some((e, mon, rgb)) = *dom
+        && e == epoch
+        && mon == primary
+    {
+        return Some(rgb);
+    }
+    let cached_plane = PLANE_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.iter().find(|p| p.bg.monitor == primary).cloned());
+    let Some(plane) = cached_plane else {
+        schedule_async_decode(primary);
+        return None;
+    };
+    if plane.pixels.is_empty() {
+        return None;
+    }
+    let bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(plane.pixels.as_ptr().cast::<u8>(), plane.pixels.len() * 4)
+    };
+    let rgb = crate::draw::dominant_color(bytes, plane.width as u32, plane.height as u32);
+    if let Ok(mut dom) = DOMINANT_CACHE.lock() {
+        *dom = Some((epoch, primary, rgb));
+    }
+    Some(rgb)
+}
+
+/// 从主屏缓存壁纸切出顶边缩略区域（BGRA, w×h），供设置页真实壁纸光学预览舞台使用（绝不阻塞主线程）。
+pub(super) fn preview_slice(w: u32, h: u32) -> Option<Vec<u8>> {
+    let primary = crate::os::primary();
+    let cached_plane = PLANE_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.iter().find(|p| p.bg.monitor == primary).cloned());
+    let Some(plane) = cached_plane else {
+        schedule_async_decode(primary);
+        return None;
+    };
+    if plane.width <= 0 || plane.height <= 0 || plane.pixels.is_empty() || w == 0 || h == 0 {
+        return None;
+    }
+    let pw = plane.width as usize;
+    let ph = plane.height as usize;
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    // 采样屏幕顶部的宽幅区域（高度取壁纸顶部 35% 保持顶栏真实透底观感）。
+    let src_h = (ph * 35 / 100).max(1);
+    for y in 0..h as usize {
+        let sy = (y * src_h / h as usize).min(ph - 1);
+        for x in 0..w as usize {
+            let sx = (x * pw / w as usize).min(pw - 1);
+            let p = plane.pixels[sy * pw + sx];
+            let o = (y * w as usize + x) * 4;
+            out[o..o + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+    }
+    Some(out)
+}
+
 #[derive(Clone, PartialEq)]
 struct Background {
     monitor: RECT,
@@ -22,6 +185,16 @@ struct Background {
     position: DESKTOP_WALLPAPER_POSITION,
     modified: Option<SystemTime>,
 }
+
+struct DecodedPlane {
+    bg: Background,
+    width: i32,
+    height: i32,
+    pixels: Vec<Pixel>,
+}
+
+static PLANE_CACHE: LazyLock<Mutex<Vec<Arc<DecodedPlane>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn unbox_text(s: PWSTR) -> String {
     if s.is_null() {
@@ -39,8 +212,15 @@ fn bgr(color: u32) -> Pixel {
     [b, g, r, 255]
 }
 
+fn rect_contains(outer: RECT, inner: RECT) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
 impl Background {
-    fn detect(area: RECT) -> Self {
+    fn detect(area: RECT, cached_desktop: &mut Option<IDesktopWallpaper>) -> Self {
         unsafe {
             let center = POINT {
                 x: (area.left + area.right) / 2,
@@ -61,14 +241,21 @@ impl Background {
                 position: DWPOS_FILL,
                 modified: None,
             };
-            if let Ok(desktop) =
-                CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+            if cached_desktop.is_none() {
+                *cached_desktop =
+                    CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+                        .ok();
+            }
+            let mut desktop_ok = false;
+            if let Some(desktop) = cached_desktop.as_ref()
+                && let Ok(count) = desktop.GetMonitorDevicePathCount()
             {
+                desktop_ok = true;
                 if let Ok(c) = desktop.GetBackgroundColor() {
                     result.color = bgr(c.0)
                 }
                 result.position = desktop.GetPosition().unwrap_or(DWPOS_FILL);
-                for i in 0..desktop.GetMonitorDevicePathCount().unwrap_or(0) {
+                for i in 0..count {
                     let Ok(name) = desktop.GetMonitorDevicePathAt(i) else {
                         continue;
                     };
@@ -90,7 +277,9 @@ impl Background {
                         bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
                     };
                 }
-            } else {
+            }
+            if !desktop_ok {
+                *cached_desktop = None;
                 let mut path = [0u16; 1024];
                 if SystemParametersInfoW(
                     SPI_GETDESKWALLPAPER,
@@ -129,13 +318,35 @@ impl Background {
         )
     }
 
-    fn render(&self, spec: Spec, dst: &mut [Pixel]) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            return Ok(());
+    fn decode_plane(&self, cached_wic: &mut Option<IWICImagingFactory>) -> Result<DecodedPlane> {
+        let width = ((self.monitor.right - self.monitor.left).max(1) as usize).div_ceil(2) as i32;
+        let height = ((self.monitor.bottom - self.monitor.top).max(1) as usize).div_ceil(2) as i32;
+        let mut dst = vec![self.color; (width as usize).saturating_mul(height as usize)];
+        if self.path.as_os_str().is_empty() || dst.len() > 32_000_000 {
+            return Ok(DecodedPlane {
+                bg: self.clone(),
+                width,
+                height,
+                pixels: dst,
+            });
         }
+        crate::draw::perf::WALLPAPER_DECODES.fetch_add(1, Ordering::Relaxed);
         unsafe {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            if cached_wic.is_none() {
+                *cached_wic =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            let factory = match cached_wic.as_ref() {
+                Some(f) => f,
+                None => {
+                    return Ok(DecodedPlane {
+                        bg: self.clone(),
+                        width,
+                        height,
+                        pixels: dst,
+                    });
+                }
+            };
             let path = HSTRING::from(self.path.as_os_str());
             let decoder = factory.CreateDecoderFromFilename(
                 &path,
@@ -147,11 +358,21 @@ impl Background {
             let (mut w, mut h) = (0, 0);
             source.GetSize(&mut w, &mut h)?;
             if w == 0 || h == 0 || w as u64 * h as u64 > 160_000_000 {
-                return Ok(());
+                return Ok(DecodedPlane {
+                    bg: self.clone(),
+                    width,
+                    height,
+                    pixels: dst,
+                });
             }
             let (sw, sh) = self.scaled(w, h);
             if sw <= 0 || sh <= 0 || sw > 65536 || sh > 65536 {
-                return Ok(());
+                return Ok(DecodedPlane {
+                    bg: self.clone(),
+                    width,
+                    height,
+                    pixels: dst,
+                });
             }
             let scaler = factory.CreateBitmapScaler()?;
             scaler.Initialize(
@@ -169,28 +390,34 @@ impl Background {
                 0.,
                 WICBitmapPaletteTypeCustom,
             )?;
-            let width = spec.width() as i32;
-            let height = spec.height() as i32;
-            let ox = (spec.area.left - self.monitor.left) / 2;
-            let oy = (spec.area.top - self.monitor.top) / 2;
             if self.position == DWPOS_TILE {
                 let mut row = vec![0; sw as usize * 4];
                 for j in 0..height {
                     let region = WICRect {
                         X: 0,
-                        Y: (oy + j).rem_euclid(sh),
+                        Y: j.rem_euclid(sh),
                         Width: sw,
                         Height: 1,
                     };
                     pixels.CopyPixels(&region, sw as u32 * 4, &mut row)?;
                     for i in 0..width {
-                        let idx = (ox + i).rem_euclid(sw) as usize * 4;
-                        dst[(j * width + i) as usize].copy_from_slice(&row[idx..idx + 4]);
+                        let idx = i.rem_euclid(sw) as usize * 4;
+                        let p = &row[idx..idx + 4];
+                        let c = &mut dst[(j * width + i) as usize];
+                        if p[3] == 255 {
+                            c.copy_from_slice(p);
+                        } else {
+                            for k in 0..3 {
+                                c[k] = p[k].saturating_add(
+                                    ((255 - p[3]) as u16 * c[k] as u16 / 255) as u8,
+                                );
+                            }
+                        }
                     }
                 }
             } else {
-                let x = ox - ((self.monitor.right - self.monitor.left) / 2 - sw) / 2;
-                let y = oy - ((self.monitor.bottom - self.monitor.top) / 2 - sh) / 2;
+                let x = -((self.monitor.right - self.monitor.left) / 2 - sw) / 2;
+                let y = -((self.monitor.bottom - self.monitor.top) / 2 - sh) / 2;
                 let region = WICRect {
                     X: x.max(0),
                     Y: y.max(0),
@@ -221,45 +448,122 @@ impl Background {
                 }
             }
         }
-        Ok(())
+        Ok(DecodedPlane {
+            bg: self.clone(),
+            width,
+            height,
+            pixels: dst,
+        })
     }
+}
+
+impl DecodedPlane {
+    fn slice(&self, spec: Spec, dst: &mut Vec<Pixel>) {
+        let w = spec.width();
+        let h = spec.height();
+        dst.resize(w * h, self.bg.color);
+        dst.fill(self.bg.color);
+        let ox = (spec.area.left - self.bg.monitor.left) / 2;
+        let oy = (spec.area.top - self.bg.monitor.top) / 2;
+        let pw = self.width;
+        let ph = self.height;
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+        let src_x0 = ox.max(0).min(pw);
+        let src_x1 = (ox + w as i32).max(0).min(pw);
+        let src_y0 = oy.max(0).min(ph);
+        let src_y1 = (oy + h as i32).max(0).min(ph);
+        if src_x1 <= src_x0 || src_y1 <= src_y0 {
+            return;
+        }
+        let copy_w = (src_x1 - src_x0) as usize;
+        let dst_x0 = (src_x0 - ox) as usize;
+        for sy in src_y0..src_y1 {
+            let dy = (sy - oy) as usize;
+            let src_off = sy as usize * pw as usize + src_x0 as usize;
+            let dst_off = dy * w + dst_x0;
+            dst[dst_off..dst_off + copy_w]
+                .copy_from_slice(&self.pixels[src_off..src_off + copy_w]);
+        }
+    }
+}
+
+fn shared_plane(bg: &Background, cached_wic: &mut Option<IWICImagingFactory>) -> Arc<DecodedPlane> {
+    if let Ok(cache) = PLANE_CACHE.lock()
+        && let Some(hit) = cache.iter().find(|p| p.bg == *bg)
+    {
+        return hit.clone();
+    }
+    let plane = Arc::new(bg.decode_plane(cached_wic).unwrap_or_else(|_| {
+        let width = ((bg.monitor.right - bg.monitor.left).max(1) as usize).div_ceil(2) as i32;
+        let height = ((bg.monitor.bottom - bg.monitor.top).max(1) as usize).div_ceil(2) as i32;
+        DecodedPlane {
+            bg: bg.clone(),
+            width,
+            height,
+            pixels: vec![bg.color; (width as usize).saturating_mul(height as usize)],
+        }
+    }));
+    if let Ok(mut cache) = PLANE_CACHE.lock() {
+        cache.retain(|p| p.bg.monitor != bg.monitor);
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push(plane.clone());
+    }
+    plane
 }
 
 #[derive(Default)]
 pub(super) struct Wallpaper {
-    background: Option<Background>,
+    plane: Option<Arc<DecodedPlane>>,
+    desktop: Option<IDesktopWallpaper>,
+    wic: Option<IWICImagingFactory>,
     area: Option<RECT>,
     pixels: Vec<Pixel>,
     old: Vec<Pixel>,
     transition: Option<Instant>,
     checked: Option<Instant>,
+    epoch: u64,
 }
 
 impl Wallpaper {
     pub fn read(&mut self, spec: Spec, out: &mut Vec<Pixel>) -> bool {
         let moved = self.area != Some(spec.area);
-        if moved
+        let epoch = WALLPAPER_EPOCH.load(Ordering::Relaxed);
+        let same_monitor = self
+            .plane
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.bg.monitor, spec.area));
+        let need_detect = !same_monitor
+            || epoch != self.epoch
             || self
                 .checked
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            let bg = Background::detect(spec.area);
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+        if need_detect {
+            let bg = Background::detect(spec.area, &mut self.desktop);
             self.checked = Some(Instant::now());
-            if moved || self.background.as_ref() != Some(&bg) {
+            self.epoch = epoch;
+            let bg_changed = self.plane.as_ref().is_none_or(|p| p.bg != bg);
+            if moved || bg_changed {
                 self.old.clear();
                 self.transition = None;
-                if !moved && spec.fade > 0 {
+                if !moved && bg_changed && spec.fade > 0 {
                     std::mem::swap(&mut self.old, &mut self.pixels);
                     self.transition = Some(Instant::now());
                 }
-                self.pixels.resize(spec.width() * spec.height(), bg.color);
-                self.pixels.fill(bg.color);
-                if bg.render(spec, &mut self.pixels).is_err() {
-                    self.pixels.fill(bg.color)
-                }
+                let plane = shared_plane(&bg, &mut self.wic);
+                plane.slice(spec, &mut self.pixels);
+                self.plane = Some(plane);
                 self.area = Some(spec.area);
-                self.background = Some(bg);
             }
+        } else if moved && let Some(plane) = &self.plane {
+            // 同屏移动面板（例如鼠标在顶栏模块间切换）：直接从内存共享平面切片，0 磁盘读取、0 WIC 解码。
+            self.old.clear();
+            self.transition = None;
+            plane.slice(spec, &mut self.pixels);
+            self.area = Some(spec.area);
         }
         out.clone_from(&self.pixels);
         if let Some(start) = self.transition {

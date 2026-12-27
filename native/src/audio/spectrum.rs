@@ -4,20 +4,50 @@ use super::{Notify, Shared, enumerator, output};
 use std::{
     f32::consts::TAU,
     ptr::null_mut,
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{
             Com::{CLSCTX_ALL, CoTaskMemFree},
             Threading::{CreateEventW, WaitForSingleObject},
         },
     },
-    core::{GUID, Result},
+    core::{GUID, PCWSTR, Result, implement},
 };
+
+#[implement(IMMNotificationClient)]
+struct DeviceWatch(Arc<AtomicBool>);
+
+impl IMMNotificationClient_Impl for DeviceWatch_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eMultimedia {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
 
 const N: usize = 2048;
 const BANDS: usize = 16;
@@ -33,6 +63,8 @@ pub(super) struct State {
     bands: [f32; BANDS],
     last_sound: Instant,
     drawn: [f32; BANDS],
+    idle_animation: bool,
+    wake_hwnd: isize,
 }
 
 impl Default for State {
@@ -41,21 +73,37 @@ impl Default for State {
             bands: SILENCE,
             last_sound: Instant::now(),
             drawn: SILENCE,
+            idle_animation: true,
+            wake_hwnd: 0,
         }
     }
 }
 
 impl State {
+    pub(super) fn set_idle_animation(&mut self, enabled: bool) {
+        self.idle_animation = enabled;
+    }
+
+    pub(super) fn set_wake(&mut self, hwnd: isize) {
+        self.wake_hwnd = hwnd;
+    }
+
     fn publish(&mut self, bands: [f32; BANDS], now: Instant) {
+        let was_silent = self.bands == SILENCE;
         self.bands = bands;
         if bands != SILENCE {
             self.last_sound = now;
+            if was_silent {
+                super::wake_ui(self.wake_hwnd);
+            }
+        } else if !was_silent {
+            super::wake_ui(self.wake_hwnd);
         }
     }
 
     pub(super) fn interval(&self, now: Instant) -> Option<u32> {
         let elapsed = now.saturating_duration_since(self.last_sound);
-        if elapsed >= IDLE_AFTER {
+        if self.idle_animation && elapsed >= IDLE_AFTER {
             Some(IDLE_FRAME_MS)
         } else if self.drawn != SILENCE || (elapsed < NO_DATA && self.bands != SILENCE) {
             Some(33)
@@ -69,7 +117,7 @@ impl State {
         if elapsed < NO_DATA {
             return self.bands;
         }
-        if elapsed < IDLE_AFTER {
+        if !self.idle_animation || elapsed < IDLE_AFTER {
             return SILENCE;
         }
 
@@ -274,9 +322,7 @@ impl Loopback {
                         std::slice::from_raw_parts(ptr, frames as usize * self.format.stride);
                     self.format.decode(data, spectrum);
                 } else {
-                    for _ in 0..frames {
-                        spectrum.push(0.)
-                    }
+                    spectrum.push_silence(frames as usize);
                 }
                 self.capture.ReleaseBuffer(frames)?;
                 packet = true;
@@ -287,10 +333,24 @@ impl Loopback {
 }
 
 pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<State>) {
+    let mut consecutive_err = 0u32;
     while signal.strong_count() > 0 {
         let result = listen(&rx, &signal, &out);
         out.lock().unwrap().publish(SILENCE, Instant::now());
-        let backoff = if result.is_ok() { 150 } else { 3000 };
+        let backoff = match result {
+            Ok(()) => {
+                consecutive_err = 0;
+                150
+            }
+            Err(e) if e.code() == windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED => {
+                consecutive_err = consecutive_err.saturating_add(1);
+                if consecutive_err <= 2 { 200 } else { 1500 }
+            }
+            Err(_) => {
+                consecutive_err = consecutive_err.saturating_add(1);
+                3000
+            }
+        };
         if !matches!(
             rx.recv_timeout(Duration::from_millis(backoff)),
             Err(RecvTimeoutError::Timeout)
@@ -302,57 +362,68 @@ pub(super) fn run(rx: Receiver<()>, signal: Notify<()>, out: Shared<State>) {
 
 fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<State>) -> Result<()> {
     let devices = enumerator()?;
-    let (device, id) = output(&devices)?;
-    let client = Loopback::open(&device, true).or_else(|_| Loopback::open(&device, false))?;
-    let mut event = client.event.as_ref();
-    let mut fft = Spectrum::new(client.format.rate);
-    let mut probe = Instant::now();
-    let mut last_packet = probe;
-    while signal.strong_count() > 0 {
-        if probe.elapsed() >= Duration::from_secs(2) {
-            if output(&devices)?.1 != id {
-                break;
+    let changed = Arc::new(AtomicBool::new(false));
+    let watch: IMMNotificationClient = DeviceWatch(changed.clone()).into();
+    let registered = unsafe { devices.RegisterEndpointNotificationCallback(&watch) }.is_ok();
+    let result = (|| -> Result<()> {
+        let (device, id) = output(&devices)?;
+        let client = Loopback::open(&device, true).or_else(|_| Loopback::open(&device, false))?;
+        let mut event = client.event.as_ref();
+        let mut fft = Spectrum::new(client.format.rate);
+        let mut probe = Instant::now();
+        let mut last_packet = probe;
+        while signal.strong_count() > 0 {
+            if changed.swap(false, Ordering::Relaxed)
+                || (!registered && probe.elapsed() >= Duration::from_secs(5))
+            {
+                if output(&devices)?.1 != id {
+                    break;
+                }
+                probe = Instant::now();
             }
-            probe = Instant::now();
-        }
-        let idle = fft.bands == SILENCE;
-        let timed_out = if let Some(handle) = event {
-            unsafe { WaitForSingleObject(handle.0, if idle { 160 } else { 24 }) == WAIT_TIMEOUT }
-        } else {
-            let interval = if idle {
-                client.quiet_poll_ms
+            let idle = fft.bands == SILENCE;
+            let timed_out = if let Some(handle) = event {
+                unsafe { WaitForSingleObject(handle.0, if idle { 250 } else { 24 }) == WAIT_TIMEOUT }
             } else {
-                client.quiet_poll_ms.min(18)
+                let interval = if idle {
+                    client.quiet_poll_ms
+                } else {
+                    client.quiet_poll_ms.min(18)
+                };
+                if rx.recv_timeout(Duration::from_millis(interval))
+                    == Err(RecvTimeoutError::Disconnected)
+                {
+                    break;
+                }
+                false
             };
-            if rx.recv_timeout(Duration::from_millis(interval))
-                == Err(RecvTimeoutError::Disconnected)
-            {
-                break;
+            if last_packet.elapsed() >= NO_DATA && fft.silent < N {
+                fft.reset();
+                out.lock().unwrap().publish(SILENCE, Instant::now());
             }
-            false
-        };
-        if last_packet.elapsed() >= NO_DATA && fft.silent < N {
-            fft.reset();
-            out.lock().unwrap().publish(SILENCE, Instant::now());
-        }
-        if client.drain(&mut fft)? {
-            last_packet = Instant::now();
-            if timed_out
-                && let Some(handle) = event
-                && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT
-            {
-                // 个别驱动接受事件模式却不发送信号，回退到有界轮询。
-                event = None;
-            }
-            if fft.pending >= fft.hop {
-                fft.compute();
-                if !idle || fft.bands != SILENCE {
-                    out.lock().unwrap().publish(fft.bands, Instant::now());
+            if client.drain(&mut fft)? {
+                last_packet = Instant::now();
+                if timed_out
+                    && let Some(handle) = event
+                    && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT
+                {
+                    // 个别驱动接受事件模式却不发送信号，回退到有界轮询。
+                    event = None;
+                }
+                if fft.pending >= fft.hop {
+                    fft.compute();
+                    if !idle || fft.bands != SILENCE {
+                        out.lock().unwrap().publish(fft.bands, Instant::now());
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+    if registered {
+        let _ = unsafe { devices.UnregisterEndpointNotificationCallback(&watch) };
     }
-    Ok(())
+    result
 }
 
 struct Spectrum {
@@ -394,7 +465,8 @@ impl Spectrum {
             twiddle: std::array::from_fn(|i| (-TAU * i as f32 / N as f32).sin_cos()),
             index: 0,
             pending: 0,
-            hop: rate / 48,
+            // 顶栏渲染上限 30Hz，对齐 FFT 步长避免额外 37.5% 弃帧计算。
+            hop: (rate / 30).max(1),
             silent: N,
             peak: 0.,
             step,
@@ -420,6 +492,34 @@ impl Spectrum {
         } else {
             0
         };
+    }
+
+    fn push_silence(&mut self, frames: usize) {
+        let total = self.count + frames;
+        let samples = total / self.step;
+        self.count = total % self.step;
+        if samples == 0 {
+            return;
+        }
+        self.accum = 0.;
+        self.pending += samples;
+        if self.silent >= N {
+            self.index = (self.index + samples) & (N - 1);
+            return;
+        }
+        if samples >= N {
+            self.samples.fill(0.);
+            self.index = 0;
+            self.silent = N;
+            return;
+        }
+        let first = samples.min(N - self.index);
+        self.samples[self.index..self.index + first].fill(0.);
+        if samples > first {
+            self.samples[..samples - first].fill(0.);
+        }
+        self.index = (self.index + samples) & (N - 1);
+        self.silent = (self.silent + samples).min(N);
     }
 
     fn reset(&mut self) {
@@ -543,6 +643,9 @@ mod tests {
         assert_eq!(state.interval(later), Some(33));
         assert_eq!(state.draw(later), [0.2; BANDS]);
         assert_eq!(state.frame(later + Duration::from_secs(29)), SILENCE);
+        state.set_idle_animation(false);
+        assert_eq!(state.draw(later + Duration::from_secs(31)), SILENCE);
+        assert_eq!(state.interval(later + Duration::from_secs(31)), None);
     }
 
     #[test]

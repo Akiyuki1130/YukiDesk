@@ -13,10 +13,60 @@ impl App {
     pub fn panel_open(&self) -> bool {
         self.opened.is_some() || self.quick.is_some()
     }
+    pub fn step_panel_closing(&mut self, now: Instant) {
+        if self.panel_open() {
+            self.panel_closing = None;
+            return;
+        }
+        let Some(motion) = self.panel_closing.as_mut() else {
+            return;
+        };
+        let Some(c) = self.popup.as_ref() else {
+            self.panel_closing = None;
+            unsafe {
+                let _ = ShowWindow(self.panel, SW_HIDE);
+            }
+            return;
+        };
+        let (mut pos, alpha, done) = motion.frame(now, c.dpi);
+        // 面板退场采用轻微向上收起（相对于打开锚点上移 6 DIP）。
+        let dy = pos.y - self.point.y;
+        pos.y = self.point.y - dy;
+        let _ = c.reposition(self.panel, pos, alpha);
+        if done {
+            self.panel_closing = None;
+            unsafe {
+                let _ = ShowWindow(self.panel, SW_HIDE);
+            }
+            if self.hidden || self.covered {
+                self.popup = None;
+                self.pg = Default::default();
+            }
+        }
+    }
+    pub fn close_panel_immediate(&mut self) {
+        self.panel_closing = None;
+        self.panel_morph = None;
+        self.close_panel_inner(false);
+    }
     pub fn close_panel(&mut self) {
+        let animate = !self.store.isolated
+            && self.quick.is_none()
+            && self.s.num("AnimationDurationMs") > 0
+            && self.popup.is_some()
+            && unsafe { IsWindowVisible(self.panel).as_bool() };
+        self.close_panel_inner(animate);
+    }
+    fn close_panel_inner(&mut self, animate_close: bool) {
         self.hover_since = None;
         self.flyout.hide();
+        self.panel_morph = None;
         if !self.panel_open() {
+            if !animate_close && self.panel_closing.take().is_some() {
+                unsafe {
+                    let _ = ShowWindow(self.panel, SW_HIDE);
+                }
+            }
             return;
         }
         self.opened = None;
@@ -25,23 +75,49 @@ impl App {
             if GetCapture() == self.panel {
                 let _ = ReleaseCapture();
             }
-            let _ = ShowWindow(self.panel, SW_HIDE);
+            if animate_close {
+                let limit = self.s.num("AnimationDurationMs").min(110);
+                let bounds = RECT {
+                    left: self.point.x,
+                    top: self.point.y,
+                    ..Default::default()
+                };
+                self.panel_closing =
+                    window_motion::WindowMotion::begin(None, bounds, true, limit);
+                if self.panel_closing.is_none() {
+                    let _ = ShowWindow(self.panel, SW_HIDE);
+                }
+            } else {
+                self.panel_closing = None;
+                let _ = ShowWindow(self.panel, SW_HIDE);
+            }
         }
         self.audio.show_mixer(false);
+        self.metrics.set_detailed(false);
+        self.clock.on_close();
+        self.opened_screen = None;
         self.music = None;
         self.file = None;
+        self.shelf = None;
+        self.clip_panel = None;
         self.animating = false;
         self.panel_dirty = false;
         self.panel_time = Instant::now();
+        self.last_panel_sig = 0;
         self.outside = None;
         self.panel_target.update(vec![], false);
         self.backdrop_since = None;
-        if self.hidden || self.covered {
+        if !animate_close && (self.hidden || self.covered) {
             self.popup = None;
             self.pg = Default::default();
         }
+        // 关闭面板瞬间立刻刷新顶栏胶囊指示态，避免激活横条延迟 1 秒才熄灭
+        self.dirty = true;
+        if !self.store.isolated {
+            self.render_bar();
+        }
     }
-    fn links(&self) -> Vec<(String, String)> {
+    pub(super) fn links(&self) -> Vec<(String, String)> {
         let mut out = vec![];
         for item in self.store.s.items("DesktopLinks") {
             let target = item.str("Target");
@@ -68,25 +144,47 @@ impl App {
         }
         out
     }
+    fn current_overflow(&self) -> &[Pill] {
+        if self.panel_screen != self.screen
+            && let Some(sb) = self
+                .multi
+                .bars
+                .iter()
+                .find(|b| b.screen == self.panel_screen)
+        {
+            return &sb.overflow;
+        }
+        &self.overflow
+    }
     fn choices(&self, id: &str) -> Vec<String> {
         match id {
-            "power" => vec![
-                "关机",
-                "重新启动",
-                "睡眠",
-                "锁定",
-                "关闭显示器",
-                if self.awake.is_some() {
-                    "取消保持唤醒"
+            "power" => {
+                let awake_label = if let Some(until) = self.awake {
+                    let rem = until.saturating_duration_since(Instant::now()).as_secs();
+                    if rem > 86400 * 30 {
+                        "取消保持唤醒 · 直到取消".to_owned()
+                    } else {
+                        let mins = rem.div_ceil(60);
+                        if mins >= 60 {
+                            format!("取消保持唤醒 · 剩 {} 时 {} 分", mins / 60, mins % 60)
+                        } else {
+                            format!("取消保持唤醒 · 剩 {} 分钟", mins.max(1))
+                        }
+                    }
                 } else {
-                    "保持唤醒…"
-                },
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+                    "保持唤醒…".to_owned()
+                };
+                vec![
+                    "关机".into(),
+                    "重新启动".into(),
+                    "睡眠".into(),
+                    "锁定".into(),
+                    "关闭显示器".into(),
+                    awake_label,
+                ]
+            }
             "more" => self
-                .overflow
+                .current_overflow()
                 .iter()
                 .filter(|p| p.id != "spectrum")
                 .map(Pill::title)
@@ -115,9 +213,49 @@ impl App {
             self.close_panel();
             return;
         }
-        self.close_panel();
-        let r = self.screen;
-        let dpi = self.canvas.dpi;
+        // 灵动岛式跨面板形变：仅限同块显示器且合理距离内切换，避免跨多屏弹射飞窗。
+        let morph_from = (self.opened.is_some()
+            && self.opened_screen == Some(self.panel_screen)
+            && self.quick.is_none()
+            && !self.store.isolated
+            && self.s.num("AnimationDurationMs") > 0)
+            .then(|| {
+                let sz = self.popup.as_ref().map_or(SIZE { cx: 360, cy: 360 }, |c| c.dib.size);
+                (self.point.x, sz.cx, sz.cy)
+            });
+        let prev_morph = self.panel_morph.take();
+        self.panel_closing = None;
+        let next_detailed = matches!(
+            id,
+            "cpu" | "gpu" | "memory" | "network" | "performance" | "battery"
+        );
+        if morph_from.is_some() {
+            // 仅清理内部面板状态而不隐藏窗口；在性能面板间切换时不抖动 detailed 开关，
+            // 避免快速滑过 CPU/GPU 胶囊触发极短间隔重采导致 100% 尖峰或显示横杠。
+            self.hover_since = None;
+            self.flyout.hide();
+            self.opened = None;
+            self.audio.show_mixer(false);
+            if !next_detailed {
+                self.metrics.set_detailed(false);
+            }
+            self.music = None;
+            self.file = None;
+            self.shelf = None;
+            self.clip_panel = None;
+            self.panel_target.update(vec![], false);
+            self.backdrop_since = None;
+            self.last_panel_sig = 0;
+        } else {
+            self.close_panel_immediate();
+        }
+        let r = self.panel_screen;
+        let dpi = if r == self.screen {
+            self.canvas.dpi
+        } else {
+            os::dpi_for_rect(r) * self.s.dec("Scale")
+        };
+        let bar_px = (bar::bar_height(&self.s) * dpi).round() as i32;
         let file = matches!(id, "folders" | "recycle")
             .then(|| files::Panel::new(self.panel, &item.path, &self.store.s));
         let available = (r.bottom - r.top) as f32 / dpi;
@@ -126,8 +264,10 @@ impl App {
                 file.as_ref().unwrap().width(),
                 file.as_ref().unwrap().fitted_height(available),
             ),
-            "clock" => (400., 504.),
+            "clock" => (400., 556.),
             "music" | "volume" => (400., 390.),
+            "shelf" => (360., 380.),
+            "clipboard" => (390., 420.),
             "power" | "favorites" | "more" => {
                 (282., 66. + self.choices(id).len().min(10) as f32 * 42.)
             }
@@ -140,10 +280,11 @@ impl App {
             h
         };
         let scale = dpi
-            .min((r.bottom - r.top - self.canvas.dib.size.cy - 14) as f32 / max_h)
-            .min((r.right - r.left - 12) as f32 / w);
-        let width = (w * scale).round() as i32;
-        let height = (h * scale).round() as i32;
+            .min((r.bottom - r.top - bar_px - 14).max(1) as f32 / max_h.max(1.))
+            .min((r.right - r.left - 12).max(1) as f32 / w.max(1.))
+            .max(0.25);
+        let width = (w * scale).round().max(1.) as i32;
+        let height = (h * scale).round().max(1.) as i32;
         let mut c = match self.popup.take() {
             Some(c)
                 if c.dib.size
@@ -164,24 +305,48 @@ impl App {
             },
         };
         c.acrylic = true;
-        c.theme(os::dark(self.s.num("SettingsThemeMode")));
+        apply_canvas_theme(&mut c, &self.s);
         self.pg.reopen();
         self.file = file;
+        if id == "shelf" {
+            self.shelf = Some(shelf::ShelfPanel::default());
+        } else if id == "clipboard" {
+            self.clip_panel = Some(clipboard::ClipboardPanel::default());
+        }
         if matches!(id, "volume" | "music") {
             self.audio.show_mixer(id == "volume");
             self.music = Some(audio::Panel::new(id))
+        }
+        if matches!(id, "cpu" | "gpu" | "memory" | "network" | "performance" | "battery") {
+            self.metrics.set_detailed(true);
         }
         let center = if item.x < 1. {
             (r.right - r.left) / 2
         } else {
             ((item.x + item.width * 0.5) * dpi) as i32
         };
+        let max_x = (r.right - width - 5).max(r.left + 5);
         self.point = POINT {
-            x: (r.left + center - width / 2).clamp(r.left + 5, r.right - width - 5),
-            y: r.top + self.canvas.dib.size.cy + 3,
+            x: (r.left + center - width / 2).clamp(r.left + 5, max_x),
+            y: r.top + bar_px + 3,
         };
+        if let Some((from_x, from_w, from_h)) = morph_from
+            && (from_x - self.point.x).abs() <= 900
+        {
+            self.panel_morph = window_motion::PanelMorph::begin(
+                from_x,
+                self.point.x,
+                from_w,
+                width,
+                from_h,
+                height,
+                prev_morph.as_ref(),
+                self.s.num("AnimationDurationMs"),
+            );
+        }
         self.pg.sample(self.panel, self.point, &c, &self.s, true);
         self.opened = Some(item);
+        self.opened_screen = Some(self.panel_screen);
         self.popup = Some(c);
         self.open_time = Instant::now();
         self.outside = None;
@@ -191,8 +356,19 @@ impl App {
         }
         unsafe {
             if !self.store.isolated || IsWindowVisible(self.bar).as_bool() {
-                let _ = ShowWindow(self.panel, SW_SHOWNOACTIVATE);
+                if id == "clipboard" {
+                    let _ = ShowWindow(self.panel, SW_SHOW);
+                    let _ = SetForegroundWindow(self.panel);
+                    let _ = SetFocus(Some(self.panel));
+                } else {
+                    let _ = ShowWindow(self.panel, SW_SHOWNOACTIVATE);
+                }
             }
+        }
+        // 展开面板瞬间立刻重绘顶栏，让小胶囊的打开指示横条 0 延迟亮起
+        self.dirty = true;
+        if !self.store.isolated {
+            self.render_bar();
         }
         self.schedule()
     }
@@ -205,18 +381,24 @@ impl App {
         let Some(c) = &mut self.popup else { return };
         // 目录异步读完后再按可见行列更新画布，窗口始终贴住顶栏。
         if let Some(folder) = &self.file {
+            let scr = self.panel_screen;
+            let bar_dpi = if scr == self.screen {
+                self.canvas.dpi
+            } else {
+                os::dpi_for_rect(scr) * self.s.dec("Scale")
+            };
             let width = (folder.width() * c.dpi).round() as i32;
-            let available = (self.screen.bottom - self.screen.top) as f32 / self.canvas.dpi;
+            let available = (scr.bottom - scr.top) as f32 / bar_dpi;
             let height = (folder.fitted_height(available) * c.dpi).round() as i32;
             if (width != c.dib.size.cx || height != c.dib.size.cy)
-                && width <= self.screen.right - self.screen.left - 10
+                && width <= scr.right - scr.left - 10
                 && let Ok(mut next) = Canvas::new(width, height, c.dpi)
             {
                 next.acrylic = true;
-                next.theme(os::dark(self.s.num("SettingsThemeMode")));
+                apply_canvas_theme(&mut next, &self.s);
                 let mid = self.point.x + c.dib.size.cx / 2;
-                self.point.x =
-                    (mid - width / 2).clamp(self.screen.left + 5, self.screen.right - width - 5);
+                let max_x = (scr.right - width - 5).max(scr.left + 5);
+                self.point.x = (mid - width / 2).clamp(scr.left + 5, max_x);
                 *c = next;
                 self.pg.reopen();
                 self.backdrop_since = None;
@@ -225,6 +407,12 @@ impl App {
         }
         self.panel_dirty = false;
         self.panel_time = Instant::now();
+        self.last_panel_sig = match id {
+            "clock" => self.clock.panel_signature(),
+            "music" => self.audio.media_revision().0,
+            "volume" => self.audio.volume_revision(),
+            _ => 0,
+        };
         // 先提交完整的主题底色，再淡入模糊取景。取色变化不会反转文字和背景主题。
         let duration = self.s.num("AnimationDurationMs").clamp(0, 150);
         let fade = self.backdrop_since.map_or(0., |start| {
@@ -240,7 +428,29 @@ impl App {
         if glass {
             self.backdrop_since.get_or_insert(self.panel_time);
         }
-        c.tint(0., 0., c.w, c.h, 19., c.bg, 0.86 - 0.30 * fade);
+        let liquid = self.s.num("PillMaterial") == 4;
+        let overlay = if liquid {
+            0.84 - 0.36 * fade
+        } else {
+            0.86 - 0.30 * fade
+        };
+        c.tint(0., 0., c.w, c.h, 19., c.bg, overlay);
+        // 弹窗顶边精致 1px 内高光折光条 + 柔和轮廓边框
+        c.fill_linear_gradient(
+            18.,
+            1.,
+            (c.w - 36.).max(4.),
+            1.2,
+            0.6,
+            (18., 1.),
+            (c.w - 18., 1.),
+            &[
+                (0., 0xffffff, 0.),
+                (0.35, 0xffffff, if c.dark { 0.22 } else { 0.55 }),
+                (0.65, 0xffffff, if c.dark { 0.22 } else { 0.55 }),
+                (1., 0xffffff, 0.),
+            ],
+        );
         c.border(0.5, 0.5, c.w - 1., c.h - 1., 19., c.fg, 0.13, 1.);
         if let Some(sheet) = &self.quick {
             sheet.draw(c);
@@ -249,17 +459,32 @@ impl App {
             self.panel_target
                 .update(panel.zones(), self.s.yes("CopyOnFolderDrop"));
             feedback(c, &self.panel_target);
+        } else if let Some(shelf) = &mut self.shelf {
+            shelf.draw(c, &self.store.s);
+            let zone = RECT {
+                left: 0,
+                top: 0,
+                right: c.dib.size.cx,
+                bottom: c.dib.size.cy,
+            };
+            self.panel_target
+                .update(vec![(zone, files::SHELF_URI.into())], false);
+            feedback(c, &self.panel_target);
+        } else if let Some(clip_ui) = &mut self.clip_panel {
+            clip_ui.draw(c, &self.clipboard);
         } else if let Some(panel) = &mut self.music {
             panel.draw(c, &self.audio, &self.audio.snapshot())
         } else if id == "clock" {
             self.clock.draw(c, &self.s)
         } else if choices.is_empty() {
+            let pointer = pos(self.panel, c.dpi);
             metrics::draw(
                 c,
                 id,
                 &self.metrics,
                 &self.metrics.snapshot(),
                 self.s.str("MonitorGpuLuid"),
+                pointer,
             )
         } else if let Some(p) = &self.opened {
             c.text(&p.title(), 21., 9., 230., 38., 16., c.fg, true);
@@ -304,6 +529,12 @@ impl App {
         }
         let (point, alpha, done) = if let Some(sheet) = &mut self.quick {
             sheet.motion.frame(Instant::now(), self.point, c.dpi)
+        } else if let Some(morph) = &mut self.panel_morph {
+            let (pt, a, d) = morph.frame(Instant::now(), self.point.y);
+            if d {
+                self.panel_morph = None;
+            }
+            (pt, a, d)
         } else {
             let duration = self.s.num("AnimationDurationMs");
             let t = if duration > 0 {
@@ -337,21 +568,52 @@ impl App {
             return;
         }
         let p = os::cursor();
-        let over = unsafe { WindowFromPoint(p) == self.bar };
-        if !over && self.hover.take().is_some() {
-            self.hover_since = None;
-            self.dirty = true
+        let under = unsafe { WindowFromPoint(p) };
+        let over = under == self.bar;
+        if !over {
+            if self.hover.take().is_some() {
+                self.hover_since = None;
+                self.dirty = true;
+            }
+            if self.bar_pressed.take().is_some() {
+                self.dirty = true;
+            }
+        }
+        // 同步清理已离开副屏顶栏的悬停与按压态，并检查是否停留在打开该面板的副屏胶囊上。
+        let mut over_secondary_opened = false;
+        let mut secondary_cleared = false;
+        for sb in &mut self.multi.bars {
+            if under != sb.hwnd {
+                if sb.hover.take().is_some() || sb.pressed.take().is_some() {
+                    sb.dirty = true;
+                    secondary_cleared = true;
+                }
+            } else if let Some(item) = self.opened.as_ref()
+                && self.panel_screen == sb.screen
+                && sb
+                    .hover
+                    .and_then(|i| sb.pills.get(i))
+                    .is_some_and(|v| v.id == item.id && v.path == item.path)
+            {
+                over_secondary_opened = true;
+            }
+        }
+        if secondary_cleared {
+            self.render_bar();
         }
         if let Some(start) = self.hover_since
             && now.saturating_duration_since(start) >= ms(48)
         {
             self.hover_since = None;
+            let bar_h = bar::bar_height(&self.s);
             if let Some(pill) = self.hover.and_then(|idx| self.pills.get(idx)).cloned()
-                && pill.hit(
+                && pill.hit_in(
                     (p.x - self.screen.left) as f32 / self.canvas.dpi,
                     (p.y - self.screen.top) as f32 / self.canvas.dpi,
+                    bar_h,
                 )
             {
+                self.panel_screen = self.screen;
                 self.show_panel(pill);
             }
         }
@@ -362,12 +624,18 @@ impl App {
             }
             return;
         };
-        let stay = self.file.as_ref().is_some_and(files::Panel::pinned)
+        let stay = self.dragging_out
+            || self.shelf.is_some()
+            || self.clip_panel.is_some()
+            || self.clock.dragging_volume()
+            || self.file.as_ref().is_some_and(files::Panel::pinned)
             || self.music.as_ref().is_some_and(audio::Panel::dragging)
             || self.panel_target.active().is_some()
             || self.target.active().is_some()
             || os::contains(os::bounds(self.panel), p)
+            || over_secondary_opened
             || over
+                && self.panel_screen == self.screen
                 && self
                     .hover
                     .and_then(|i| self.pills.get(i))
@@ -405,14 +673,38 @@ impl App {
                 .popup
                 .as_ref()
                 .is_some_and(|c| self.pg.sample(self.panel, self.point, c, &self.s, true));
-        let period = match self.opened.as_ref().map(|v| v.id) {
-            Some("music" | "clock") => 115,
-            Some("volume") => 250,
-            Some("power" | "more" | "favorites" | "folders" | "recycle") => 60000,
-            _ => 990,
+        let (period, panel_changed) = match self.opened.as_ref().map(|v| v.id) {
+            Some("clock") => {
+                let anim = self.clock.animating();
+                (
+                    if anim { 16 } else { 60000 },
+                    anim || self.clock.panel_signature() != self.last_panel_sig,
+                )
+            }
+            Some("music") => {
+                let (rev, playing) = self.audio.media_revision();
+                let animating = self.music.as_ref().is_some_and(audio::Panel::animating);
+                (
+                    if animating {
+                        33
+                    } else if playing {
+                        500
+                    } else {
+                        60000
+                    },
+                    rev != self.last_panel_sig,
+                )
+            }
+            Some("volume") => (
+                60000,
+                self.audio.volume_revision() != self.last_panel_sig,
+            ),
+            Some("power" | "more" | "favorites" | "folders" | "recycle" | "shelf" | "clipboard") => (60000, false),
+            _ => (990, false),
         };
         if files_changed
             || moved
+            || panel_changed
             || self.panel_dirty
             || self.animating
             || glass_changed
@@ -430,7 +722,7 @@ impl App {
             let sheet = if id == "favorites" {
                 quick::Sheet::favorites(self.links())
             } else {
-                quick::Sheet::more(&self.overflow)
+                quick::Sheet::more(self.current_overflow())
             };
             self.show_quick(sheet, self.opened.clone());
             return;
@@ -456,7 +748,7 @@ impl App {
             }
             "more" => {
                 if let Some(p) = self
-                    .overflow
+                    .current_overflow()
                     .iter()
                     .filter(|p| p.id != "spectrum")
                     .nth(i)
@@ -488,8 +780,12 @@ impl App {
                 | WM_MOUSEMOVE
                 | WM_LBUTTONDBLCLK
                 | WM_RBUTTONUP
+                | WM_XBUTTONUP
                 | WM_MOUSEWHEEL
                 | WM_CHAR
+                | WM_IME_STARTCOMPOSITION
+                | WM_IME_ENDCOMPOSITION
+                | WM_IME_CHAR
                 | WM_KEYDOWN
                 | WM_KILLFOCUS
                 | WM_TIMER
@@ -513,14 +809,68 @@ impl App {
         if msg == WM_MOUSEMOVE && self.file.as_ref().is_some_and(|f| !f.needs_motion(x, y)) {
             return true;
         }
+        // IME 组合启停消息仅记录状态并放行给 DefWindowProcW，防止截断中文输入法候选窗链路。
+        if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION) {
+            if let Some(f) = &mut self.file {
+                f.event(msg, w, l, 0., 0., &mut self.store.s);
+            }
+            return false;
+        }
         let before = (!matches!(
             msg,
-            WM_MOUSEMOVE | files::WM_DRAG | WM_CAPTURECHANGED | WM_MOUSEWHEEL
-        ))
-        .then(|| self.store.s.clone());
+            WM_MOUSEMOVE | files::WM_DRAG | WM_CAPTURECHANGED
+        ) && (msg != WM_MOUSEWHEEL || id == "clock"))
+            .then(|| self.store.s.clone());
         let mut close = false;
         if let Some(f) = &mut self.file {
+            if msg == files::WM_CHANGED
+                && let Some((path, names)) = self.panel_target.take_dropped()
+                && self.s.str("InboxFolder").eq_ignore_ascii_case(&path)
+            {
+                files::record_arrivals(&mut self.store.s, &path, &names);
+                self.save_later = true;
+            }
             close = f.event(msg, w, l, x, y, &mut self.store.s)
+        } else if let Some(sh) = &mut self.shelf {
+            if msg == files::WM_CHANGED
+                && let Some((uri, paths)) = self.panel_target.take_dropped()
+                && uri == files::SHELF_URI
+            {
+                shelf::ShelfPanel::add_paths(&mut self.store.s, &paths);
+                sh.sync(&self.store.s);
+                self.save_later = true;
+            } else {
+                let cw = c.w;
+                close = sh.event(msg, w, x, y, cw, &mut self.store.s);
+                let open_req = sh.open_request.take();
+                let copy_req = sh.copy_all_request.take();
+                if let Some(paths) = copy_req {
+                    let ok = clipboard::copy_files_hdrop(self.bar, &paths);
+                    sh.set_copy_result(ok);
+                }
+                if let Some(open_p) = open_req {
+                    let _ = self.open_target(open_p, true);
+                }
+            }
+        } else if let Some(clip_ui) = &mut self.clip_panel {
+            if msg == WM_KILLFOCUS && self.open_time.elapsed() >= ms(80) {
+                close = true;
+            } else {
+                let cw = c.w;
+                close = clip_ui.event(msg, w, x, y, cw, &mut self.clipboard);
+                if clip_ui.pasted_id.take().is_some() {
+                    // 必须立即隐藏面板并归还焦点至原前台窗口，再触发 Ctrl+V，彻底解决 110ms 动画竞态失败。
+                    let target_hwnd = self.prev_foreground;
+                    self.close_panel_immediate();
+                    unsafe {
+                        if !target_hwnd.is_invalid() && IsWindow(Some(target_hwnd)).as_bool() {
+                            let _ = SetForegroundWindow(target_hwnd);
+                        }
+                    }
+                    clipboard::simulate_ctrl_v(target_hwnd);
+                    return true;
+                }
+            }
         } else if let Some(a) = &mut self.music {
             if msg == WM_MOUSEMOVE && !a.needs_motion(x, y) {
                 return true;
@@ -545,10 +895,63 @@ impl App {
                 }
             }
         } else if id == "clock" {
-            close = self.clock.event(msg, w, l, x, y, &mut self.store.s)
+            let dragging = self.clock.dragging_volume();
+            close = self.clock.event(msg, w, l, x, y, &mut self.store.s);
+            unsafe {
+                if !dragging && self.clock.dragging_volume() && IsWindowVisible(self.panel).as_bool()
+                {
+                    let _ = SetForegroundWindow(self.panel);
+                    let _ = SetCapture(self.panel);
+                } else if dragging
+                    && !self.clock.dragging_volume()
+                    && GetCapture() == self.panel
+                {
+                    let _ = ReleaseCapture();
+                }
+            }
         } else if msg == WM_LBUTTONUP {
-            if id == "battery" && y > 286. && y < 328. {
-                os::open("ms-settings:powersleep");
+            if id == "battery" && (248. ..278.).contains(&y) && (20. ..366.).contains(&x) {
+                let offset = x - 20.;
+                let idx = (offset / 118.) as usize;
+                if idx < 3 && offset % 118. < 110. {
+                    let bar_raw = self.bar.0 as isize;
+                    let icon_raw = self.icon.0 as isize;
+                    let metrics_wake = self.metrics.clone_wake();
+                    let _ = std::thread::Builder::new()
+                        .name("YukiDesk PowerPlan".into())
+                        .spawn(move || {
+                            let ok = os::set_power_scheme(idx);
+                            let label = ["节能模式", "平衡模式", "高性能模式"][idx];
+                            if ok {
+                                let _ = metrics_wake.try_send(());
+                            }
+                            os::toast_notify_async(
+                                HWND(bar_raw as _),
+                                HICON(icon_raw as _),
+                                "YukiDesk 电源计划",
+                                if ok {
+                                    format!("已切换至 Windows {label}")
+                                } else {
+                                    format!("系统未启用 {label} 电源方案")
+                                },
+                            );
+                        });
+                    close = true
+                }
+            } else if id == "battery" && y > 286. && y < 328. {
+                let _ = self.open_target("ms-settings:powersleep".into(), false);
+                close = true
+            } else if matches!(id, "cpu" | "gpu" | "memory" | "performance")
+                && (20. ..366.).contains(&x)
+                && (304. ..338.).contains(&y)
+            {
+                let _ = self.open_target("taskmgr.exe".into(), false);
+                close = true
+            } else if id == "network"
+                && (20. ..366.).contains(&x)
+                && (304. ..338.).contains(&y)
+            {
+                let _ = self.open_target("ms-settings:network".into(), false);
                 close = true
             } else if matches!(id, "more" | "favorites" | "power") && y >= 50. {
                 self.choose_panel(id, ((y - 50.) / 42.) as usize);
@@ -577,6 +980,16 @@ impl App {
         {
             close = false;
         }
+        if let Some(ql_path) = self.file.as_mut().and_then(files::Panel::take_quicklook) {
+            self.quicklook.open(&ql_path, &self.s);
+        }
+        if let Some(f) = &mut self.file {
+            let to_shelf = f.take_shelf_add();
+            if !to_shelf.is_empty() {
+                shelf::ShelfPanel::add_paths(&mut self.store.s, &to_shelf);
+                self.save_later = true;
+            }
+        }
         if before.is_some_and(|b| b != self.store.s) {
             self.save_later = true;
             for k in [
@@ -585,6 +998,8 @@ impl App {
                 "RecentDesktopTargets",
                 "ShowFavorites",
                 "FocusToday",
+                "AmbientVolume",
+                "DropShelfItems",
             ] {
                 self.s[k] = self.store.s[k].clone()
             }
@@ -611,8 +1026,17 @@ impl App {
     pub(super) fn activate(&mut self, p: Pill) {
         match p.id {
             "settings" => self.show_settings(false),
-            "thispc" => os::open(os::PC),
+            "thispc" => {
+                let _ = self.open_target(os::PC.into(), false);
+            }
             "favorites" if !p.path.is_empty() => self.launch(&p.path),
+            "plugin" => {
+                if !p.path.is_empty() && os::supported(&p.path) {
+                    let _ = self.open_target(p.path, false);
+                } else {
+                    os::copy_text(self.bar, &p.name);
+                }
+            }
             "volume" => self.audio.set_mute(!self.audio.snapshot().muted),
             "music" if self.audio.bar_snapshot().has_session => self.audio.control(0),
             _ => self.show_panel(p),
@@ -623,8 +1047,17 @@ impl App {
             return;
         }
         let (x, y) = pos(self.bar, self.canvas.dpi);
-        let hit = self.pills.iter().position(|v| v.hit(x, y));
+        let hit = self
+            .pills
+            .iter()
+            .position(|v| v.hit_in(x, y, bar::bar_height(&self.s)));
         if msg == files::WM_CHANGED {
+            if let Some((path, names)) = self.target.take_dropped()
+                && self.s.str("InboxFolder").eq_ignore_ascii_case(&path)
+            {
+                files::record_arrivals(&mut self.store.s, &path, &names);
+                self.save_later = true;
+            }
             self.list();
             if let Some(f) = &mut self.file {
                 f.event(msg, w, LPARAM(0), x, y, &mut self.store.s);
@@ -634,13 +1067,30 @@ impl App {
         }
         if self.covered {
             self.covered = false;
+            self.covered_since = None;
             self.configure()
         }
         let changed = self.hover != hit;
         if changed {
             self.hover_since = None;
+            if self.bar_pressed.is_some() && self.bar_pressed != hit {
+                self.bar_pressed = None;
+            }
         }
         self.hover = hit;
+        if msg == WM_LBUTTONDOWN {
+            self.suppress_bar_up = false;
+            self.bar_pressed = hit;
+            self.render_bar();
+            return;
+        }
+        if msg == WM_LBUTTONUP {
+            self.bar_pressed = None;
+            if std::mem::take(&mut self.suppress_bar_up) {
+                self.render_bar();
+                return;
+            }
+        }
         if let Some(p) = hit.and_then(|i| self.pills.get(i)).cloned() {
             match msg {
                 WM_MOUSEMOVE if changed => {
@@ -653,13 +1103,18 @@ impl App {
                         self.close_panel()
                     }
                 }
-                WM_RBUTTONUP => self.show_quick(quick::Sheet::for_pill(&p, self.hidden), Some(p)),
+                WM_RBUTTONUP => {
+                    self.panel_screen = self.screen;
+                    self.show_quick(quick::Sheet::for_pill(&p, self.hidden), Some(p))
+                }
                 _ if p.id == "spectrum" => {}
                 WM_LBUTTONUP => {
                     self.hover_since = None;
+                    self.panel_screen = self.screen;
                     self.activate(p)
                 }
                 WM_LBUTTONDBLCLK if matches!(p.id, "folders" | "recycle") => {
+                    self.suppress_bar_up = true;
                     if self.open_target(p.path, false) {
                         self.close_panel();
                     }

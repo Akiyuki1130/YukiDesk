@@ -1,14 +1,11 @@
 use std::sync::OnceLock;
 use windows::Win32::{
-    Foundation::{GlobalFree, HANDLE, HWND, POINT, SYSTEMTIME},
+    Foundation::{FILETIME, HWND, POINT, SYSTEMTIME},
     System::{
-        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-        Ole::CF_UNICODETEXT,
         SystemInformation::GetSystemTime,
         Threading::GetCurrentProcessId,
         Time::{
-            DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation,
+            DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, SystemTimeToFileTime,
             SystemTimeToTzSpecificLocalTimeEx,
         },
     },
@@ -18,6 +15,7 @@ use windows::Win32::{
 struct Zone {
     id: String,
     name: String,
+    daylight: String,
     data: DYNAMIC_TIME_ZONE_INFORMATION,
 }
 fn all() -> &'static [Zone] {
@@ -36,7 +34,13 @@ fn all() -> &'static [Zone] {
                 continue;
             }
             let name = string(&data.StandardName);
-            zones.push(Zone { id, name, data });
+            let daylight = string(&data.DaylightName);
+            zones.push(Zone {
+                id,
+                name,
+                daylight,
+                data,
+            });
         }
         zones.sort_by_key(|z| -z.data.Bias);
         zones
@@ -58,13 +62,26 @@ pub fn zones() -> Vec<(String, String)> {
         })
         .collect()
 }
+fn ticks(st: &SYSTEMTIME) -> Option<i64> {
+    let mut ft = FILETIME::default();
+    unsafe { SystemTimeToFileTime(st, &mut ft).ok()? };
+    Some((((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as i64)
+}
 fn convert(id: &str, utc: SYSTEMTIME) -> Option<(&'static str, SYSTEMTIME)> {
     let z = all().iter().find(|z| z.id.eq_ignore_ascii_case(id))?;
     let mut local = SYSTEMTIME::default();
     unsafe {
         SystemTimeToTzSpecificLocalTimeEx(Some(&z.data), &utc, &mut local).ok()?;
     }
-    Some((&z.name, local))
+    let is_dst = ticks(&utc)
+        .zip(ticks(&local))
+        .is_some_and(|(u, l)| (l - u) / 600_000_000 != -i64::from(z.data.Bias));
+    let label = if is_dst && !z.daylight.is_empty() {
+        &z.daylight
+    } else {
+        &z.name
+    };
+    Some((label, local))
 }
 pub(super) fn secondary(id: &str) -> Option<String> {
     if id.is_empty() {
@@ -82,7 +99,6 @@ pub(super) fn copy_time(mut hwnd: HWND, local: SYSTEMTIME) -> bool {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
     );
-    let units = text.encode_utf16().chain([0]).collect::<Vec<_>>();
     unsafe {
         if hwnd.is_invalid() {
             let mut p = POINT::default();
@@ -96,30 +112,8 @@ pub(super) fn copy_time(mut hwnd: HWND, local: SYSTEMTIME) -> bool {
         if pid != GetCurrentProcessId() {
             return false;
         }
-        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&*units)) else {
-            return false;
-        };
-        let ptr = GlobalLock(memory).cast::<u16>();
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(memory));
-            return false;
-        }
-        ptr.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        let _ = GlobalUnlock(memory);
-        let copied = if OpenClipboard(Some(hwnd)).is_ok() {
-            let ok = EmptyClipboard().is_ok()
-                && SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok();
-            let _ = CloseClipboard();
-            ok
-        } else {
-            false
-        };
-        // SetClipboardData 成功后内存所有权属于系统。
-        if !copied {
-            let _ = GlobalFree(Some(memory));
-        }
-        copied
     }
+    crate::os::copy_text(hwnd, &text)
 }
 
 #[cfg(test)]
@@ -136,8 +130,11 @@ mod tests {
         };
         assert!(zones().iter().any(|(id, _)| id == "China Standard Time"));
         assert_eq!(convert("China Standard Time", utc(1)).unwrap().1.wHour, 20);
-        assert_eq!(convert("Pacific Standard Time", utc(1)).unwrap().1.wHour, 4);
-        assert_eq!(convert("Pacific Standard Time", utc(7)).unwrap().1.wHour, 5);
+        let (winter_name, winter) = convert("Pacific Standard Time", utc(1)).unwrap();
+        let (summer_name, summer) = convert("Pacific Standard Time", utc(7)).unwrap();
+        assert_eq!(winter.wHour, 4);
+        assert_eq!(summer.wHour, 5);
+        assert_ne!(winter_name, summer_name);
         assert!(convert("Invalid ID", utc(1)).is_none());
     }
 }

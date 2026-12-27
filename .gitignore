@@ -24,3 +24,6 @@ publish/
 
 # Rust native build
 /native/target/
+
+# Local multi-AI collaboration handoff log
+AGENT_HANDOFF.md

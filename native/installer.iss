@@ -121,17 +121,15 @@ begin
     and FileExists(PreviewDir + '\unins000.exe');
   PreviewStartup := Preview and RegQueryStringValue(HKCU, RunKey, 'YukiDesk.Native', Value)
     and (CompareText(RemoveQuotes(Value), PreviewDir + '\YukiDesk.exe') = 0);
-  if Preview then begin
-    Window := FindYukiWindow('YukiDesk.Native.3', 'YukiDesk');
-    if Window <> 0 then begin
-      PostMessage(Window, $0010, 0, 0);
-      for I := 1 to 60 do begin
-        if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') = 0 then Break;
-        Sleep(50);
-      end;
-      if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') <> 0 then
-        Result := '请先完成正在进行的文件操作，并从托盘退出 YukiDesk。';
+  Window := FindYukiWindow('YukiDesk.Native.3', 'YukiDesk');
+  if Window <> 0 then begin
+    PostMessage(Window, $0010, 0, 0);
+    for I := 1 to 60 do begin
+      if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') = 0 then Break;
+      Sleep(50);
     end;
+    if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') <> 0 then
+      Result := '请先完成正在进行的文件操作，并从托盘退出 YukiDesk。';
   end;
 end;
 
@@ -201,4 +199,5 @@ begin
   if RegQueryStringValue(HKCU, RunKey, 'YukiDesk', Value)
     and (CompareText(RemoveQuotes(Value), ExpandConstant('{app}\YukiDesk.exe')) = 0) then
     RegDeleteValue(HKCU, RunKey, 'YukiDesk');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\Akiyuki1130.YukiDesk');
 end;

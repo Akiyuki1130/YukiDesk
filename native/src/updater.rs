@@ -98,29 +98,107 @@ fn checksum(text: &str, name: &str) -> Result<String, String> {
     found.ok_or_else(|| "SHA-256 清单中没有对应的安装包".into())
 }
 
+/// 严格校验 SemVer 预发布后缀，禁止斜杠、`..`、空白或空段，杜绝 URL 路径穿越。
+fn valid_prerelease(pre: &str) -> bool {
+    !pre.is_empty()
+        && pre.len() <= 48
+        && !pre.contains("..")
+        && pre.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// SemVer 预发布标识符比较（`beta.1 < beta.2 < rc.1`）。
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<([u32; 4], Option<&str>)> {
+    let (core, pre) = match raw.split_once('-') {
+        Some((c, p)) => {
+            if !valid_prerelease(p) {
+                return None;
+            }
+            (c, Some(p))
+        }
+        None => (raw, None),
+    };
+    Some((version_tuple(core)?, pre))
+}
+
+fn cmp_semver(a: ([u32; 4], Option<&str>), b: ([u32; 4], Option<&str>)) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match a.0.cmp(&b.0) {
+        Ordering::Equal => match (a.1, b.1) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(pa), Some(pb)) => cmp_prerelease(pa, pb),
+        },
+        other => other,
+    }
+}
+
+#[cfg(test)]
 fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, String> {
-    if root["prerelease"] != false || root["draft"] != false {
+    select_with_beta(root, current, arch, false)
+}
+
+fn select_with_beta(
+    root: &Value,
+    current: &str,
+    arch: &str,
+    allow_prerelease: bool,
+) -> Result<Option<Release>, String> {
+    if root["draft"] != false || (!allow_prerelease && root["prerelease"] != false) {
         return Ok(None);
     }
     let tag = root["tag_name"].as_str().ok_or("发行版缺少版本号")?;
-    let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
-    let Some(num) = version_tuple(version) else {
+    let raw_version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let Some((num, tgt_pre_str)) = parse_semver(raw_version) else {
         return Ok(None);
     };
-    if num <= version_tuple(current).ok_or("当前版本号无效")? {
+    let (cur_num, cur_pre_str) = parse_semver(current).ok_or("当前版本号无效")?;
+    let tgt_pre = tgt_pre_str.or_else(|| (root["prerelease"] == true).then_some("pre"));
+    if cmp_semver((num, tgt_pre), (cur_num, cur_pre_str)) != std::cmp::Ordering::Greater {
         return Ok(None);
     }
     let assets = root["assets"].as_array().ok_or("发行版缺少资源信息")?;
     let short = format!("{}.{}.{}", num[0], num[1], num[2]);
     let long = format!("{short}.{}", num[3]);
+    let version = raw_version.split('-').next().unwrap_or(raw_version);
     let find = |name: &str| {
-        // 从受限的数字版本和固定名称重建 URL，不把 API 中的任意地址交给下载器。
+        // 从严格受限的版本号和固定名称重建 URL，绝不把 API 中任意地址交给下载器。
         let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
         assets
             .iter()
             .find(|a| a["name"] == name && a["browser_download_url"] == url)
     };
     let Some(asset) = [
+        format!("YukiDesk-Setup-{arch}-{raw_version}.exe"),
         format!("YukiDesk-Setup-{arch}-{short}.exe"),
         format!("YukiDesk-Setup-{arch}-{long}.exe"),
         // 旧发行版使用带 native 的名称。
@@ -147,6 +225,7 @@ fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, St
         None => None,
     };
     let manifest = [
+        format!("SHA256SUMS-{raw_version}-{arch}.txt"),
         format!("SHA256SUMS-{long}-{arch}.txt"),
         format!("SHA256SUMS-{short}-{arch}.txt"),
         format!("SHA256SUMS-{long}.txt"),
@@ -157,8 +236,13 @@ fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, St
     if manifest.is_none() && digest.is_none() {
         return Err("发行版缺少 SHA-256 校验信息".into());
     }
+    let display_ver = if tgt_pre_str.is_some() {
+        raw_version.to_owned()
+    } else {
+        version.to_owned()
+    };
     Ok(Some(Release {
-        version: version.to_owned(),
+        version: display_ver,
         notes: root["body"].as_str().unwrap_or_default().to_owned(),
         tag: tag.to_owned(),
         name,
@@ -189,12 +273,13 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn get(
+fn get_range(
     host: PCWSTR,
     path: &str,
     limit: u64,
+    resume_from: u64,
     cancel: &AtomicBool,
-    mut write: impl FnMut(&[u8], u64) -> Result<(), String>,
+    mut write: impl FnMut(&[u8], u64, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let start = Instant::now();
     let timeout = Duration::from_secs(if limit > 2 * 1024 * 1024 { 900 } else { 30 });
@@ -239,7 +324,12 @@ fn get(
             Some(&WINHTTP_DISABLE_COOKIES.to_ne_bytes()),
         )
         .map_err(error)?;
-        WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(error)?;
+        let headers: Option<Vec<u16>> = (resume_from > 0).then(|| {
+            format!("Range: bytes={resume_from}-\r\n")
+                .encode_utf16()
+                .collect()
+        });
+        WinHttpSendRequest(req.0, headers.as_deref(), None, 0, 0, 0).map_err(error)?;
         WinHttpReceiveResponse(req.0, null_mut()).map_err(error)?;
         let mut status = 0u32;
         let mut n = 4;
@@ -252,11 +342,16 @@ fn get(
             null_mut(),
         )
         .map_err(error)?;
-        if status != 200 {
+        let resumed = status == 206 && resume_from > 0;
+        if status == 416 && resume_from > 0 {
+            return Err("RANGE_416".into());
+        }
+        if status != 200 && !resumed {
             return Err(format!("GitHub 返回 HTTP {status}"));
         }
-        let mut total = 0u64;
+        let mut total = if resumed { resume_from } else { 0u64 };
         let mut buf = vec![0u8; 65536];
+        let mut first_chunk = true;
         loop {
             if cancel.load(Relaxed) {
                 return Err("下载已取消".into());
@@ -274,10 +369,23 @@ fn get(
             if total > limit {
                 return Err("下载内容超过预期大小".into());
             }
-            write(&buf[..read as usize], total)?;
+            write(&buf[..read as usize], total, first_chunk && !resumed)?;
+            first_chunk = false;
         }
     }
     Ok(())
+}
+
+fn get(
+    host: PCWSTR,
+    path: &str,
+    limit: u64,
+    cancel: &AtomicBool,
+    mut write: impl FnMut(&[u8], u64) -> Result<(), String>,
+) -> Result<(), String> {
+    get_range(host, path, limit, 0, cancel, |data, total, _| {
+        write(data, total)
+    })
 }
 
 fn text(host: PCWSTR, path: &str, cancel: &AtomicBool) -> Result<String, String> {
@@ -289,13 +397,55 @@ fn text(host: PCWSTR, path: &str, cancel: &AtomicBool) -> Result<String, String>
     String::from_utf8(bytes).map_err(error)
 }
 
-pub fn check() -> Result<Option<Release>, String> {
+pub fn check_with_channel(beta: bool) -> Result<Option<Release>, String> {
+    if !beta {
+        let json = text(
+            w!("api.github.com"),
+            &format!("/repos/{REPO}/releases/latest"),
+            &AtomicBool::new(false),
+        )?;
+        return select_with_beta(&serde_json::from_str(&json).map_err(error)?, CURRENT, ARCH, false);
+    }
     let json = text(
         w!("api.github.com"),
-        &format!("/repos/{REPO}/releases/latest"),
+        &format!("/repos/{REPO}/releases?per_page=10"),
         &AtomicBool::new(false),
     )?;
-    select(&serde_json::from_str(&json).map_err(error)?, CURRENT, ARCH)
+    let list: Value = serde_json::from_str(&json).map_err(error)?;
+    let Some(arr) = list.as_array() else {
+        return Ok(None);
+    };
+    let mut best: Option<Release> = None;
+    let mut last_err: Option<String> = None;
+    for item in arr {
+        match select_with_beta(item, CURRENT, ARCH, true) {
+            Ok(Some(rel)) => {
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => match (parse_semver(&rel.version), parse_semver(&prev.version)) {
+                        (Some(a), Some(b)) => cmp_semver(a, b) == std::cmp::Ordering::Greater,
+                        _ => false,
+                    },
+                };
+                if replace {
+                    best = Some(rel);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+    if best.is_some() {
+        Ok(best)
+    } else if let Some(e) = last_err {
+        Err(e)
+    } else {
+        Ok(None)
+    }
 }
 
 struct Sha256(BCRYPT_HASH_HANDLE);
@@ -406,46 +556,108 @@ impl Release {
         let digest = self.expected()?;
         let dir = std::env::temp_dir().join("YukiDeskUpdate");
         fs::create_dir_all(&dir).map_err(error)?;
-        let mut random = [0u8; 16];
+        // 基于目标版本和摘要前 16 位定位断点续传缓存，并清理陈旧临时文件防止无限累积。
+        let part_name = format!("YukiDesk-Part-{}.part", &digest[..16.min(digest.len())]);
+        let part_path = dir.join(&part_name);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let now = std::time::SystemTime::now();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(part_name.as_str()) {
+                    continue;
+                }
+                let stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_none_or(|age| age > Duration::from_secs(7 * 86400));
+                if stale || p.extension().is_some_and(|e| e == "part") {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut existing_len = fs::metadata(&part_path).ok().map_or(0, |m| m.len());
+        // 若 .part 已完整下载，先直接验哈希通过则秒过，避免误截断重新下载。
+        if existing_len == self.size {
+            if verify(&part_path, self.size, &digest).is_ok() {
+                existing_len = self.size;
+            } else {
+                let _ = fs::remove_file(&part_path);
+                existing_len = 0;
+            }
+        } else if existing_len > self.size {
+            let _ = fs::remove_file(&part_path);
+            existing_len = 0;
+        }
+        if existing_len < self.size {
+            let download_once = |resume_at: u64| -> Result<(), String> {
+                use std::io::{Seek, SeekFrom};
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(resume_at == 0)
+                    .share_mode(0)
+                    .open(&part_path)
+                    .map_err(error)?;
+                if resume_at > 0 {
+                    file.seek(SeekFrom::Start(resume_at)).map_err(error)?;
+                }
+                get_range(
+                    w!("github.com"),
+                    &self.path(&self.name),
+                    self.size,
+                    resume_at,
+                    &transfer.cancelled,
+                    |data, total, restart| {
+                        if restart && resume_at > 0 {
+                            // 服务端不支持 Range（返回 200），重置长度并回卷偏移从头写入。
+                            file.set_len(0).map_err(error)?;
+                            file.seek(SeekFrom::Start(0)).map_err(error)?;
+                        }
+                        file.write_all(data).map_err(error)?;
+                        transfer
+                            .progress
+                            .store((99 * total / self.size.max(1)) as u8, Relaxed);
+                        Ok(())
+                    },
+                )?;
+                file.sync_all().map_err(error)?;
+                drop(file);
+                verify(&part_path, self.size, &digest)?;
+                if transfer.cancelled.load(Relaxed) {
+                    return Err("下载已取消".into());
+                }
+                Ok(())
+            };
+            let result = match download_once(existing_len) {
+                Err(ref e) if e == "RANGE_416" && existing_len > 0 => {
+                    // 416 Range Not Satisfiable：自动删除陈旧缓存并从 0 重新下载，杜绝死循环。
+                    let _ = fs::remove_file(&part_path);
+                    download_once(0)
+                }
+                other => other,
+            };
+            if let Err(e) = result {
+                // 若校验失败删除坏包；网络中断/取消保留 .part 供下次断点续传。
+                if e.contains("SHA-256") || e.contains("签名") || e.contains("超过预期") {
+                    let _ = fs::remove_file(&part_path);
+                }
+                return Err(e);
+            }
+        }
+        if transfer.cancelled.load(Relaxed) {
+            return Err("下载已取消".into());
+        }
+        let mut random = [0u8; 8];
         unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
             .ok()
             .map_err(error)?;
         let path = dir.join(format!(
-            "YukiDesk-Update-{:032x}.exe",
-            u128::from_ne_bytes(random)
+            "YukiDesk-Update-{:016x}.exe",
+            u64::from_ne_bytes(random)
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .open(&path)
-            .map_err(error)?;
-        let result = (|| {
-            get(
-                w!("github.com"),
-                &self.path(&self.name),
-                self.size,
-                &transfer.cancelled,
-                |data, total| {
-                    file.write_all(data).map_err(error)?;
-                    transfer
-                        .progress
-                        .store((99 * total / self.size) as u8, Relaxed);
-                    Ok(())
-                },
-            )?;
-            file.sync_all().map_err(error)?;
-            drop(file);
-            verify(&path, self.size, &digest)?;
-            if transfer.cancelled.load(Relaxed) {
-                return Err("下载已取消".into());
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&path);
-            return Err(e);
-        }
+        fs::rename(&part_path, &path).map_err(error)?;
         if let Some((old, _)) = ready.replace((path.clone(), digest)) {
             let _ = fs::remove_file(old);
         }
@@ -541,5 +753,18 @@ mod tests {
         assert!(r.download().unwrap_err().contains("取消"));
         assert_eq!(r.progress(), 0);
         assert!(r.install(Path::new("missing")).is_err());
+    }
+    #[test]
+    fn rejects_prerelease_path_traversal_and_compares_semver() {
+        assert!(!valid_prerelease("../evil"));
+        assert!(!valid_prerelease("beta/1"));
+        assert!(!valid_prerelease("beta..1"));
+        assert!(valid_prerelease("beta.1"));
+        assert!(parse_semver("3.2.0-../../evil").is_none());
+        let b2 = parse_semver("3.2.0-beta.2").unwrap();
+        let b10 = parse_semver("3.2.0-beta.10").unwrap();
+        let rel = parse_semver("3.2.0").unwrap();
+        assert_eq!(cmp_semver(b2, b10), std::cmp::Ordering::Less);
+        assert_eq!(cmp_semver(b10, rel), std::cmp::Ordering::Less);
     }
 }

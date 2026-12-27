@@ -1,5 +1,6 @@
 //! 音频后台。COM 接口始终归创建它的工作线程所有，绘制只读取快照。
 //! 每种需求独立启停，媒体来源超时不会阻塞混音器或频谱。
+pub mod devices;
 mod media;
 mod panel;
 mod spectrum;
@@ -27,14 +28,27 @@ pub struct AppVolume {
     pub name: String,
     pub volume: f32,
     pub muted: bool,
+    pub peak: f32,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Cover {
+    pub id: u64,
     pub width: u32,
     pub height: u32,
     /// 预乘 BGRA，最长边不超过 384 像素。
     pub bgra: Vec<u8>,
+}
+
+impl Cover {
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self {
+            id: crate::draw::next_bitmap_id(),
+            width,
+            height,
+            bgra,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,6 +57,9 @@ pub struct Snapshot {
     pub muted: bool,
     pub output: String,
     pub apps: Vec<AppVolume>,
+    pub devices: Vec<devices::AudioDevice>,
+    pub mic_muted: Option<bool>,
+    pub bt_batteries: Vec<devices::BluetoothBattery>,
     pub bands: [f32; 16],
     pub has_session: bool,
     pub title: String,
@@ -99,6 +116,19 @@ fn notify<M>(target: &Notify<M>, command: M) {
     }
 }
 
+fn wake_ui(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
+                crate::WM_WAKE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
@@ -134,11 +164,46 @@ pub struct Audio {
     spectrum: Option<Worker<(), spectrum::State>>,
     preferred: String,
     mixer: bool,
+    spectrum_idle: bool,
+    wake_hwnd: isize,
 }
 
 impl Audio {
     pub fn start() -> Self {
         Self::default()
+    }
+
+    pub fn set_wake(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        self.wake_hwnd = hwnd.0 as isize;
+        if let Some(v) = &self.volume {
+            v.state.lock().unwrap().wake_hwnd = self.wake_hwnd;
+        }
+        if let Some(m) = &self.music {
+            m.state.lock().unwrap().wake_hwnd = self.wake_hwnd;
+        }
+        if let Some(spec) = &self.spectrum {
+            spec.state.lock().unwrap().set_wake(self.wake_hwnd);
+        }
+    }
+
+    pub fn media_revision(&self) -> (u64, bool) {
+        self.music.as_ref().map_or((0, false), |m| {
+            let s = m.state.lock().unwrap();
+            (s.rev, s.playing())
+        })
+    }
+
+    pub fn volume_revision(&self) -> u64 {
+        self.volume
+            .as_ref()
+            .map_or(0, |v| v.state.lock().unwrap().panel_rev)
+    }
+
+    pub fn set_spectrum_idle(&mut self, enabled: bool) {
+        self.spectrum_idle = enabled;
+        if let Some(spec) = &self.spectrum {
+            spec.state.lock().unwrap().set_idle_animation(enabled);
+        }
     }
 
     /// 可反复调用。不可见的模块不保留设备、会话或 FFT 缓冲区。
@@ -147,10 +212,11 @@ impl Audio {
             self.volume = None;
         } else if self.volume.is_none() {
             self.volume = Worker::new("YukiDesk CoreAudio", volume::run);
-            if self.mixer
-                && let Some(v) = &self.volume
-            {
-                v.send(volume::Command::Mixer(true));
+            if let Some(v) = &self.volume {
+                v.state.lock().unwrap().wake_hwnd = self.wake_hwnd;
+                if self.mixer {
+                    v.send(volume::Command::Mixer(true));
+                }
             }
         }
         if !music {
@@ -161,6 +227,9 @@ impl Audio {
             self.music = Worker::new("YukiDesk SMTC", move |rx, n, s| {
                 media::run(rx, n, s, source)
             });
+            if let Some(m) = &self.music {
+                m.state.lock().unwrap().wake_hwnd = self.wake_hwnd;
+            }
         } else if self.preferred != preferred_source
             && let Some(m) = &self.music
         {
@@ -171,6 +240,11 @@ impl Audio {
             self.spectrum = None;
         } else if self.spectrum.is_none() {
             self.spectrum = Worker::new("YukiDesk WASAPI", spectrum::run);
+            if let Some(spec) = &self.spectrum {
+                let mut st = spec.state.lock().unwrap();
+                st.set_idle_animation(self.spectrum_idle);
+                st.set_wake(self.wake_hwnd);
+            }
         }
     }
 
@@ -219,8 +293,11 @@ impl Audio {
             out.muted = state.muted;
             if !bar {
                 out.output.clone_from(&state.output);
+                out.mic_muted = state.mic_muted;
                 if self.mixer {
-                    out.apps.clone_from(&state.apps)
+                    out.apps.clone_from(&state.apps);
+                    out.devices.clone_from(&state.devices);
+                    out.bt_batteries.clone_from(&state.bt_batteries);
                 }
             }
         }
@@ -280,6 +357,29 @@ impl Audio {
 
     pub fn app_mute(&self, pid: u32, value: bool) {
         self.change(Some(pid), volume::Edit::Mute(value))
+    }
+
+    pub fn refresh_devices(&self) {
+        if let Some(v) = &self.volume {
+            v.send(volume::Command::RefreshDevices);
+        }
+    }
+
+    pub fn set_output_device(&self, id: String) {
+        if let Some(v) = &self.volume {
+            v.send(volume::Command::SetOutputDevice(id));
+        }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        if let Some(v) = &self.volume {
+            {
+                let mut st = v.state.lock().unwrap();
+                st.mic_muted = Some(muted);
+                st.panel_rev = st.panel_rev.wrapping_add(1);
+            }
+            v.send(volume::Command::SetMicMuted(muted));
+        }
     }
 
     pub fn control(&self, direction: i32) {

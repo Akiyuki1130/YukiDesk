@@ -3,16 +3,22 @@ mod icons;
 mod preload;
 pub(super) use icons::fill_cached;
 pub use preload::Preloader;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     os::windows::fs::MetadataExt,
     ptr,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     time::Duration,
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, FILETIME, PROPERTYKEY, SIZE, SYSTEMTIME, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, E_INVALIDARG, FILETIME, HANDLE, PROPERTYKEY, SIZE, SYSTEMTIME,
+            WAIT_FAILED, WAIT_OBJECT_0,
+        },
         Graphics::Gdi::*,
         Storage::FileSystem::*,
         System::{
@@ -20,7 +26,7 @@ use windows::{
             Ole::*,
             SystemInformation::GetSystemTimeAsFileTime,
             SystemServices::SFGAO_FOLDER,
-            Threading::WaitForSingleObject,
+            Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
             Time::*,
         },
         UI::{
@@ -51,18 +57,23 @@ impl Item {
 
     fn from_entry(entry: fs::DirEntry, prefetch: bool) -> Option<Self> {
         let meta = entry.metadata().ok()?;
-        let offline = meta.file_attributes()
+        let attrs = meta.file_attributes();
+        // 隐藏系统元数据文件（如 desktop.ini、Thumbs.db），保持小文件夹整洁。
+        if attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+            return None;
+        }
+        let offline = attrs
             & (FILE_ATTRIBUTE_OFFLINE.0
                 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
                 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0)
             != 0;
-        if prefetch && (offline || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0) {
+        if prefetch && (offline || attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0) {
             return None;
         }
         Some(Self {
             name: entry.file_name().into_string().ok()?,
             path: entry.path().into_os_string().into_string().ok()?,
-            folder: meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            folder: attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
             modified: meta.last_write_time(),
             created: meta.creation_time(),
             size: meta.file_size(),
@@ -199,8 +210,10 @@ fn recycled() -> Result<Vec<Item>> {
         let iter: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
         let mut from = PROPERTYKEY::default();
         let mut deleted = PROPERTYKEY::default();
+        let mut size_key = PROPERTYKEY::default();
         let _ = PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut from);
         let _ = PSGetPropertyKeyFromName(w!("System.Recycle.DateDeleted"), &mut deleted);
+        let _ = PSGetPropertyKeyFromName(w!("System.Size"), &mut size_key);
         loop {
             let mut next = [None];
             iter.Next(&mut next, None)?;
@@ -236,7 +249,10 @@ fn recycled() -> Result<Vec<Item>> {
                     .and_then(|i| i.GetFileTime(&deleted).ok())
                     .map(ft)
                     .unwrap_or_default(),
-                size: 0,
+                size: props
+                    .as_ref()
+                    .and_then(|i| i.GetUInt64(&size_key).ok())
+                    .unwrap_or_default(),
                 offline: false,
             });
         }
@@ -255,13 +271,43 @@ fn bin_state() -> Option<(i64, i64)> {
 
 pub type Image = Arc<Pixels>;
 pub struct Pixels {
+    pub id: u64,
     pub bytes: Vec<u8>,
     pub w: u32,
     pub h: u32,
 }
+impl Pixels {
+    pub fn new(w: u32, h: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            id: crate::draw::next_bitmap_id(),
+            bytes,
+            w,
+            h,
+        }
+    }
+}
+pub fn preview_file_raw(path: &str) -> Option<Image> {
+    let item = Item {
+        name: std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path)
+            .to_owned(),
+        path: path.to_owned(),
+        recycled: None,
+        folder: false,
+        created: 0,
+        modified: 0,
+        size: 0,
+        offline: false,
+    };
+    extract(&item, true)
+}
+
 fn image(item: &Item, preview: bool) -> Option<Image> {
     if item.offline {
-        return None;
+        // 离线按需文件（OneDrive 等）不触发云端下载，直接使用 L1 扩展名图标。
+        return (!preview).then(|| icons::load_class(item)).flatten();
     }
     if preview || item.recycled.is_some() {
         return extract(item, preview);
@@ -364,11 +410,7 @@ fn read_pixels(bitmap: HBITMAP, limit: i32) -> Option<Image> {
             return None;
         }
         premultiply(&mut bytes);
-        Some(Arc::new(Pixels {
-            bytes,
-            w: width as u32,
-            h: height as u32,
-        }))
+        Some(Arc::new(Pixels::new(width as u32, height as u32, bytes)))
     }
 }
 
@@ -383,12 +425,68 @@ pub enum Update {
     Error(String),
 }
 
-/// 按面板生命周期启动 STA。用监视句柄捕获目录变化，图标只提取视口内的项目。
+struct WakeEvent(isize);
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut _));
+            }
+        }
+    }
+}
+
+/// 附带 Win32 Event 唤醒能力的任务发送端：目录线程在空闲时以 INFINITE 深度睡眠，零 350ms 空轮询。
+#[derive(Clone)]
+pub struct JobSender {
+    tx: Option<Sender<Job>>,
+    wake: Arc<WakeEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl JobSender {
+    pub fn send(&self, job: Job) -> std::result::Result<(), mpsc::SendError<Job>> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(mpsc::SendError(job));
+        };
+        let res = tx.send(job);
+        if res.is_ok() && self.wake.0 != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.wake.0 as *mut _));
+            }
+        }
+        res
+    }
+}
+
+impl Drop for JobSender {
+    fn drop(&mut self) {
+        // 先关闭发送通道，再标记停止并唤醒工作线程，彻底杜绝线程醒来仍见到未关闭通道再睡死的竞态。
+        drop(self.tx.take());
+        if Arc::strong_count(&self.stop) == 2 {
+            self.stop.store(true, Ordering::Release);
+            if self.wake.0 != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(self.wake.0 as *mut _));
+                }
+            }
+        }
+    }
+}
+
+/// 按面板生命周期启动 STA。事件驱动等待任务与目录变更，空闲 0 唤醒、变更 <10ms 响应。
 pub(super) type DirectorySnapshot = Arc<Mutex<Option<Update>>>;
 
-pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot) {
-    let (send, jobs) = mpsc::channel();
+pub fn watch(path: String) -> (JobSender, Receiver<Update>, DirectorySnapshot) {
+    let (tx, jobs) = mpsc::channel();
     let (events, receive) = mpsc::channel();
+    let wake_raw = unsafe { CreateEventW(None, false, false, None) }
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    let wake = Arc::new(WakeEvent(wake_raw));
+    let worker_wake = wake.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
     // 菜单打开时面板保留旧条目用于命中。后台只保留最新快照。
     let snapshot: DirectorySnapshot = Arc::default();
     let latest = snapshot.clone();
@@ -398,7 +496,7 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot)
             return;
         }
         let bin = path == BIN;
-        let handle = if bin {
+        let mut handle = if bin {
             None
         } else {
             unsafe {
@@ -419,10 +517,12 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot)
         let mut valid = false;
         let mut reload = true;
         let mut last = std::time::Instant::now();
-        let mut checked = last;
         let mut pending = Vec::new();
+        let mut dirty_since: Option<std::time::Instant> = None;
+        let mut disconnected = false;
         loop {
             if reload {
+                dirty_since = None;
                 if bin {
                     totals = bin_state();
                 }
@@ -452,60 +552,102 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot)
                     *latest.lock().unwrap() = Some(message);
                 }
                 last = std::time::Instant::now();
-                checked = last;
                 reload = false;
             }
-            // 快速滚动时仅处理最新视口。每取一个图标后检查有无新请求，
-            // 避免拖动滚动条后等待所有已滚出屏幕的项读取完成。
-            let timeout = if pending.is_empty() {
-                Duration::from_millis(350)
-            } else {
-                Duration::ZERO
-            };
-            match jobs.recv_timeout(timeout) {
-                Err(RecvTimeoutError::Disconnected) => break,
-                Ok(Job::Reload) => reload = true,
-                Ok(Job::Icons(id, mut indices)) if id == revision => {
-                    indices.reverse();
-                    pending = indices;
-                }
-                Ok(Job::Preview(id, i)) if id == revision && i < items.len() => {
-                    let pixels = image(&items[i], true);
-                    if events.send(Update::Icon(id, i, true, pixels)).is_err() {
-                        break;
+            loop {
+                match jobs.try_recv() {
+                    Ok(Job::Reload) => reload = true,
+                    Ok(Job::Icons(id, mut indices)) if id == revision => {
+                        indices.reverse();
+                        pending = indices;
                     }
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(i) = pending.pop()
-                        && let Some(item) = items.get(i)
-                    {
-                        let pixels = image(item, false);
-                        if events
-                            .send(Update::Icon(revision, i, false, pixels))
-                            .is_err()
-                        {
+                    Ok(Job::Preview(id, i)) if id == revision && i < items.len() => {
+                        let pixels = image(&items[i], true);
+                        if events.send(Update::Icon(id, i, true, pixels)).is_err() {
+                            disconnected = true;
                             break;
                         }
                     }
-                }
-                _ => {}
-            }
-            if !reload && last.elapsed() >= Duration::from_millis(300) {
-                if let Some(h) = handle {
-                    if unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
-                        unsafe {
-                            let _ = FindNextChangeNotification(h);
-                        }
-                        reload = true;
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
-                } else if bin {
-                    if checked.elapsed() >= Duration::from_secs(2) {
-                        checked = std::time::Instant::now();
-                        reload = totals != bin_state() || last.elapsed() >= Duration::from_secs(30);
+                }
+            }
+            if disconnected || worker_stop.load(Ordering::Acquire) {
+                break;
+            }
+            if reload {
+                continue;
+            }
+            if let Some(i) = pending.pop()
+                && let Some(item) = items.get(i)
+            {
+                let pixels = image(item, false);
+                if events
+                    .send(Update::Icon(revision, i, false, pixels))
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            // 对高频写入（如下载文件）做 150ms 防抖合并；空闲时事件驱动 INFINITE 休眠。
+            let wait_ms = if let Some(since) = dirty_since {
+                let rem = Duration::from_millis(150).saturating_sub(since.elapsed());
+                if rem.is_zero() {
+                    reload = true;
+                    continue;
+                }
+                rem.as_millis() as u32
+            } else if handle.is_some() {
+                INFINITE
+            } else if bin {
+                2000
+            } else {
+                5000
+            };
+            if worker_wake.0 != 0 {
+                let wake_h = HANDLE(worker_wake.0 as *mut _);
+                if let Some(dir_h) = handle {
+                    let handles = [wake_h, dir_h];
+                    let res = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                    if res == WAIT_FAILED {
+                        // 目录句柄失效（如 U 盘拔出或目录被删除）时降级为低频轮询，防止 100% CPU 死循环。
+                        unsafe {
+                            let _ = FindCloseChangeNotification(dir_h);
+                        }
+                        handle = None;
+                        std::thread::sleep(Duration::from_millis(200));
+                    } else if res.0 == WAIT_OBJECT_0.0 + 1 {
+                        if unsafe { FindNextChangeNotification(dir_h) }.is_err() {
+                            unsafe {
+                                let _ = FindCloseChangeNotification(dir_h);
+                            }
+                            handle = None;
+                        }
+                        if last.elapsed() >= Duration::from_millis(150) {
+                            reload = true;
+                        } else {
+                            dirty_since.get_or_insert_with(std::time::Instant::now);
+                        }
                     }
                 } else {
-                    reload = last.elapsed() >= Duration::from_secs(5);
+                    let handles = [wake_h];
+                    let res = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                    if res == WAIT_FAILED {
+                        std::thread::sleep(Duration::from_millis(wait_ms.min(500) as u64));
+                    }
+                    if bin {
+                        reload = totals != bin_state() || last.elapsed() >= Duration::from_secs(30);
+                    } else {
+                        reload = last.elapsed() >= Duration::from_secs(5);
+                    }
                 }
+            } else {
+                std::thread::sleep(Duration::from_millis(wait_ms.min(250) as u64));
             }
         }
         unsafe {
@@ -515,7 +657,15 @@ pub fn watch(path: String) -> (Sender<Job>, Receiver<Update>, DirectorySnapshot)
             OleUninitialize();
         }
     });
-    (send, receive, snapshot)
+    (
+        JobSender {
+            tx: Some(tx),
+            wake,
+            stop,
+        },
+        receive,
+        snapshot,
+    )
 }
 
 fn object<T: Interface>(owner: HWND, items: &[&Item]) -> Result<T> {
@@ -749,11 +899,7 @@ mod icon_tests {
     }
     #[test]
     fn only_retry_padded_icons() {
-        let mut icon = Pixels {
-            w: 72,
-            h: 72,
-            bytes: vec![0; 72 * 72 * 4],
-        };
+        let mut icon = Pixels::new(72, 72, vec![0; 72 * 72 * 4]);
         for i in 0..72 {
             for pos in [i, 71 * 72 + i, i * 72, i * 72 + 71] {
                 icon.bytes[pos * 4 + 3] = 51;

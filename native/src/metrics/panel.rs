@@ -1,9 +1,16 @@
 use super::{Metrics, Snapshot};
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
 use std::sync::Arc;
 
 fn num(v: Option<f64>, unit: &str) -> String {
     v.map_or_else(|| "—".into(), |x| format!("{x:.0}{unit}"))
+}
+fn freq(v: Option<f64>) -> String {
+    match v {
+        Some(mhz) if mhz >= 1000. => format!("{:.2} GHz", mhz / 1000.),
+        Some(mhz) => format!("{mhz:.0} MHz"),
+        None => "—".into(),
+    }
 }
 fn rate(v: Option<f64>) -> String {
     let Some(v) = v else { return "—".into() };
@@ -34,37 +41,69 @@ impl Series {
         let max = points.iter().filter_map(|(_, v)| *v).reduce(f64::max);
         Self { points, max }
     }
-    fn paint(&self, c: &Canvas, rect: [f32; 4], max: f64, color: u32) {
+    fn paint(&self, c: &Canvas, rect: [f32; 4], max: f64, color: u32, fill_alpha: f32) {
         let [x, y, w, h] = rect;
-        let mut last = None;
+        let mut segment: Vec<(f32, f32)> = Vec::new();
+        let mut last: Option<(f32, f32)> = None;
         for &(t, v) in &self.points {
             let Some(v) = v else {
-                last = None;
+                if segment.len() >= 2 {
+                    c.draw_area_curve(&segment, y, y + h, color, fill_alpha, 2.0);
+                }
+                segment.clear();
                 continue;
             };
             let nx = x + w * t;
             let ny = y + h * (1. - (v / max).clamp(0., 1.) as f32);
-            // 暂停、恢复和传感器失联留下的空档不应画成连续读数。
-            if let Some((px, py)) = last
-                && nx - px < w * 0.06
+            if let Some(&(px, _)) = segment.last()
+                && nx - px >= w * 0.06
             {
-                c.stroke(px, py, nx, ny, 1.9, color);
+                if segment.len() >= 2 {
+                    c.draw_area_curve(&segment, y, y + h, color, fill_alpha, 2.0);
+                }
+                segment.clear();
             }
+            segment.push((nx, ny));
             last = Some((nx, ny));
         }
-        if let Some((x, y)) = last {
-            c.fill(x - 3., y - 3., 6., 6., 3., color);
+        if segment.len() >= 2 {
+            c.draw_area_curve(&segment, y, y + h, color, fill_alpha, 2.0);
+        }
+        if let Some((lx, ly)) = last {
+            c.tint(lx - 6.5, ly - 6.5, 13., 13., 6.5, color, 0.24);
+            c.fill(lx - 3.2, ly - 3.2, 6.4, 6.4, 3.2, color);
         }
     }
 }
 
-fn detail(c: &Canvas, x: f32, label: &str, value: &str, color: u32) {
-    c.fill(x, 237., 169., 94., 16., c.card);
-    c.text(label, x + 16., 249., 140., 24., 13., c.sub, false);
-    c.text(value, x + 16., 276., 141., 41., 21., color, true);
+fn detail(c: &Canvas, x: f32, y: f32, h: f32, label: &str, value: &str, color: u32) {
+    c.fill(x, y, 169., h, 14., c.card);
+    c.border(x + 0.5, y + 0.5, 168., h - 1., 13.5, c.fg, 0.07, 1.);
+    c.text(label, x + 16., y + 9., 140., 22., 12.5, c.sub, false);
+    c.text_num(value, x + 16., y + 32., 141., 34., 19.5, color, true);
 }
 
-fn battery(c: &Canvas, s: &Snapshot) {
+fn action_button(c: &Canvas, y: f32, label: &str, pointer: (f32, f32)) {
+    let hover = (20. ..366.).contains(&pointer.0) && (y..y + 34.).contains(&pointer.1);
+    c.fill(
+        20.,
+        y,
+        346.,
+        34.,
+        11.,
+        if hover {
+            mix(c.card, c.accent, 0.16)
+        } else {
+            c.card
+        },
+    );
+    if hover {
+        c.border(20.5, y + 0.5, 345., 33., 10.5, c.accent, 0.45, 1.);
+    }
+    c.center(label, 20., y, 346., 34., 13., c.accent, true);
+}
+
+fn battery(c: &Canvas, s: &Snapshot, pointer: (f32, f32)) {
     c.text("电池与供电", 22., 15., 342., 36., 19., c.fg, true);
     let Some(p) = s.battery else {
         c.center("未检测到系统电池", 20., 122., 346., 48., 16., c.sub, false);
@@ -75,39 +114,89 @@ fn battery(c: &Canvas, s: &Snapshot) {
     } else {
         c.accent
     };
-    c.fill(18., 64., 350., 201., 18., c.card);
+    // 电池仪表卡片底部止于 y=240，与下方三档电源计划按钮（y=248..278）留足 8px 呼吸间距零重叠。
+    c.fill(18., 64., 350., 176., 18., c.card);
+    c.border(18.5, 64.5, 349., 175., 17.5, c.fg, 0.07, 1.);
     // 半环仪表由独立等距刻度组成，缩放时不依赖位图资源。
     for i in 0..50 {
         let theta = std::f32::consts::PI * (i as f32 / 49. - 1.);
         let (dy, dx) = theta.sin_cos();
         let color = if 2 * i < p.percent { hue } else { c.line };
         c.stroke(
-            193. + 91. * dx,
-            181. + 91. * dy,
-            193. + 103. * dx,
-            181. + 103. * dy,
-            3.4,
+            193. + 84. * dx,
+            168. + 84. * dy,
+            193. + 95. * dx,
+            168. + 95. * dy,
+            3.3,
             color,
         );
     }
-    c.center(
+    c.center_num(
         &format!("{}%", p.percent),
         113.,
-        117.,
+        106.,
         160.,
-        61.,
-        35.,
+        58.,
+        34.,
         c.fg,
         true,
     );
-    c.center(&p.status(), 28., 199., 330., 35., 14., c.fg, false);
-    c.fill(20., 286., 346., 42., 13., c.card);
+    c.center(&p.status(), 28., 190., 330., 28., 13.5, c.fg, false);
+    // 三档系统电源计划一键切换（节能 / 平衡 / 性能），当前激活档高亮呈现
+    for (i, label) in ["节能", "平衡", "性能"].iter().enumerate() {
+        let bx = 20. + i as f32 * 118.;
+        let by = 248.;
+        let bw = 110.;
+        let bh = 30.;
+        let active = p.active_scheme == Some(i);
+        let hot = (bx..bx + bw).contains(&pointer.0) && (by..by + bh).contains(&pointer.1);
+        c.fill(
+            bx,
+            by,
+            bw,
+            bh,
+            10.,
+            if active {
+                mix(c.card, c.accent, if hot { 0.34 } else { 0.24 })
+            } else if hot {
+                mix(c.card, c.accent, 0.16)
+            } else {
+                c.card
+            },
+        );
+        if active {
+            c.border(bx + 0.5, by + 0.5, bw - 1., bh - 1., 9.5, c.accent, 0.72, 1.);
+        }
+        c.center(
+            label,
+            bx,
+            by,
+            bw,
+            bh,
+            12.5,
+            if active || hot { c.accent } else { c.fg },
+            active || hot,
+        );
+    }
+    let hover = (20. ..366.).contains(&pointer.0) && (288. ..328.).contains(&pointer.1);
+    c.fill(
+        20.,
+        288.,
+        346.,
+        40.,
+        13.,
+        if hover {
+            mix(c.card, c.accent, 0.16)
+        } else {
+            c.card
+        },
+    );
     c.center(
         "Windows 电源设置",
         20.,
-        286.,
+        288.,
         346.,
-        42.,
+        40.,
         14.,
         c.accent,
         true,
@@ -124,9 +213,9 @@ fn reading(id: &str, s: &Snapshot, luid: &str) -> Option<f64> {
     }
 }
 
-fn overview(c: &Canvas, s: &Snapshot, luid: &str, history: &History) {
-    c.text("性能概览", 22., 13., 220., 36., 19., c.fg, true);
-    c.center("最近 60 秒", 270., 16., 96., 30., 12., c.sub, false);
+fn overview(c: &Canvas, s: &Snapshot, luid: &str, history: &History, pointer: (f32, f32)) {
+    c.text("性能概览", 22., 11., 220., 34., 19., c.fg, true);
+    c.center("最近 60 秒", 270., 14., 96., 28., 12., c.sub, false);
     for (i, (id, label)) in [
         ("cpu", "处理器"),
         ("gpu", "显卡"),
@@ -136,34 +225,43 @@ fn overview(c: &Canvas, s: &Snapshot, luid: &str, history: &History) {
     .iter()
     .enumerate()
     {
-        let y = 61. + i as f32 * 69.;
-        c.fill(18., y, 350., 61., 14., c.card);
-        c.text(label, 33., y + 10., 57., 41., 14., c.sub, false);
+        let y = 52. + i as f32 * 62.;
+        c.fill(18., y, 350., 54., 14., c.card);
+        c.border(18.5, y + 0.5, 349., 53., 13.5, c.fg, 0.06, 1.);
+        c.text(label, 33., y + 7., 57., 40., 14., c.sub, false);
         let v = reading(id, s, luid);
         let current = if *id == "network" {
             rate(v)
         } else {
             num(v, "%")
         };
-        c.text(&current, 91., y + 10., 116., 41., 16., c.fg, true);
+        c.text_num(&current, 91., y + 7., 116., 40., 16., c.fg, true);
         let series = Series::from(history, |sample| reading(id, sample, luid));
         let limit = if *id == "network" {
             series.max.unwrap_or(0.).max(1024.)
         } else {
             100.
         };
-        c.stroke(211., y + 46., 349., y + 46., 1., c.line);
-        series.paint(c, [211., y + 14., 138., 32.], limit, c.accent);
+        c.stroke_alpha(211., y + 41., 349., y + 41., 1., c.line, 0.65);
+        series.paint(c, [211., y + 11., 138., 30.], limit, c.accent, 0.22);
     }
+    action_button(c, 304., "打开任务管理器", pointer);
 }
 
-pub fn draw(c: &Canvas, id: &str, metrics: &Metrics, s: &Snapshot, luid: &str) {
+pub fn draw(
+    c: &Canvas,
+    id: &str,
+    metrics: &Metrics,
+    s: &Snapshot,
+    luid: &str,
+    pointer: (f32, f32),
+) {
     if id == "battery" {
-        return battery(c, s);
+        return battery(c, s, pointer);
     }
     let history = metrics.trend();
     if id == "performance" {
-        return overview(c, s, luid, &history);
+        return overview(c, s, luid, &history, pointer);
     }
     let gpu = s.gpu(luid);
     let (title, subtitle, first, second) = match id {
@@ -178,17 +276,28 @@ pub fn draw(c: &Canvas, id: &str, metrics: &Metrics, s: &Snapshot, luid: &str) {
             }
             .to_owned(),
             ("温度", num(s.cpu_temp, " °C")),
-            ("当前频率", num(s.cpu_mhz, " MHz")),
+            ("当前频率", freq(s.cpu_mhz)),
         ),
         "gpu" => (
             "显卡",
             gpu.map_or_else(|| "未检测到显卡".into(), |g| g.name.clone()),
             ("核心温度", num(gpu.and_then(|g| g.temp), " °C")),
-            ("图形频率", num(gpu.and_then(|g| g.mhz), " MHz")),
+            ("图形频率", freq(gpu.and_then(|g| g.mhz))),
         ),
         "memory" => (
             "物理内存",
-            if s.mem_total > 0 {
+            if let Some(top) = s.top_procs.first() {
+                format!(
+                    "最高占用: {} ({} MB)  ·  {}",
+                    top.name,
+                    top.mem_mb,
+                    if let Some(d) = s.disk {
+                        format!("{}: {:.0}/{:.0}G", d.letter, d.used_gb, d.total_gb)
+                    } else {
+                        size(s.mem_total)
+                    }
+                )
+            } else if s.mem_total > 0 {
                 format!("{}  ·  {}", size(s.mem_total), num(s.mem_speed, " MT/s"))
             } else {
                 "正在读取内存信息".into()
@@ -212,22 +321,26 @@ pub fn draw(c: &Canvas, id: &str, metrics: &Metrics, s: &Snapshot, luid: &str) {
         ),
         "network" => (
             "网络流量",
-            "所有网络接口".into(),
+            s.nic
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("所有网络接口")
+                .to_owned(),
             ("下载", rate(s.down)),
             ("上传", rate(s.up)),
         ),
         _ => return,
     };
     let network = id == "network";
-    c.text(title, 22., 11., 170., 34., 19., c.fg, true);
-    c.text(&subtitle, 22., 43., 344., 23., 12., c.sub, false);
+    c.text(title, 22., 10., 170., 32., 19., c.fg, true);
+    c.text(&subtitle, 22., 40., 344., 22., 12., c.sub, false);
     if !network {
-        c.center(
+        c.center_num(
             &num(reading(id, s, luid), "%"),
             253.,
-            7.,
+            6.,
             115.,
-            42.,
+            40.,
             26.,
             c.accent,
             true,
@@ -236,46 +349,75 @@ pub fn draw(c: &Canvas, id: &str, metrics: &Metrics, s: &Snapshot, luid: &str) {
     let primary = Series::from(&history, |sample| reading(id, sample, luid));
     let secondary = network.then(|| Series::from(&history, |sample| sample.up));
     let upload = if c.bg & 255 > 140 { 0x137d85 } else { 0x73cbd0 };
-    c.fill(18., 78., 350., 146., 16., c.card);
-    c.text("最近 60 秒", 34., 88., 125., 24., 12., c.sub, false);
+    c.fill(18., 70., 350., 140., 16., c.card);
+    c.border(18.5, 70.5, 349., 139., 15.5, c.fg, 0.07, 1.);
+    c.text("最近 60 秒", 34., 79., 125., 22., 12., c.sub, false);
     let peak = if network {
         format!("下载峰值  {}", rate(primary.max))
     } else {
         format!("峰值  {}", num(primary.max, "%"))
     };
-    c.center(&peak, 191., 88., 163., 24., 12., c.sub, false);
-    for y in [127., 167., 207.] {
-        c.stroke(34., y, 352., y, 1., c.line);
+    c.center_num(&peak, 191., 79., 163., 22., 12., c.sub, false);
+    for (gy, tick) in [(114., if network { "" } else { "100" }), (154., if network { "" } else { "50" }), (194., "")] {
+        c.stroke_alpha(34., gy, 352., gy, 1., c.line, 0.55);
+        if !tick.is_empty() {
+            c.text_num(tick, 34., gy - 14., 32., 14., 10., c.sub, false);
+        }
     }
-    let rect = [34., 127., 318., 80.];
+    let rect = [34., 114., 318., 80.];
     let max = if let Some(series) = &secondary {
         let cap = primary
             .max
             .unwrap_or(0.)
             .max(series.max.unwrap_or(0.))
             .max(1024.);
-        series.paint(c, rect, cap, upload);
+        series.paint(c, rect, cap, upload, 0.14);
         cap
     } else {
         100.
     };
-    primary.paint(c, rect, max, c.accent);
+    primary.paint(c, rect, max, c.accent, 0.26);
     if primary.max.is_none() {
-        c.center("等待读数", 34., 133., 318., 27., 12., c.sub, false);
+        c.center("等待读数", 34., 126., 318., 27., 12., c.sub, false);
     }
+    let hot_temp = match id {
+        "cpu" => s.cpu_temp.is_some_and(|t| t >= 85.),
+        "gpu" => gpu.and_then(|g| g.temp).is_some_and(|t| t >= 85.),
+        _ => false,
+    };
     detail(
         c,
         18.,
+        220.,
+        76.,
         first.0,
         &first.1,
-        if network { c.accent } else { c.fg },
+        if hot_temp {
+            0xf87171
+        } else if network {
+            c.accent
+        } else {
+            c.fg
+        },
     );
     detail(
         c,
         199.,
+        220.,
+        76.,
         second.0,
         &second.1,
         if network { upload } else { c.fg },
+    );
+    action_button(
+        c,
+        304.,
+        if network {
+            "Windows 网络设置"
+        } else {
+            "打开任务管理器"
+        },
+        pointer,
     );
 }
 
@@ -288,5 +430,7 @@ mod tests {
         assert_eq!(rate(Some(0.)), "0 B/s");
         assert_eq!(rate(Some(4096.)), "4 KB/s");
         assert_eq!(rate(Some(1_572_864.)), "1.5 MB/s");
+        assert_eq!(freq(Some(4516.)), "4.52 GHz");
+        assert_eq!(freq(Some(800.)), "800 MHz");
     }
 }

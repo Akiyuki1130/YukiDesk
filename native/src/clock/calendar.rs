@@ -40,7 +40,11 @@ impl Date {
         Self { d: 1, ..self }
     }
     pub fn month(self, delta: i32) -> Self {
-        let id = (self.y * 12 + self.m - 1 + delta).clamp(1901 * 12, 2101 * 12 - 1);
+        let cur = self.y * 12 + self.m - 1;
+        let id = (cur + delta).clamp(1901 * 12, 2101 * 12 - 1);
+        if id == cur {
+            return self;
+        }
         Self {
             y: id / 12,
             m: id % 12 + 1,
@@ -196,8 +200,8 @@ const TERMS: [&str; 24] = [
     "小暑", "大暑", "立秋", "处暑", "白露", "秋分", "寒露", "霜降", "立冬", "小雪", "大雪", "冬至",
 ];
 
-// 沿用 2.x 的太阳黄经迭代算法。所有节气均按北京时间归日。
-fn solar_term(year: i32, index: i32) -> i32 {
+// 沿用 2.x 的太阳黄经迭代算法。所有节气均按北京时间归日，按年份缓存避免重复迭代。
+fn compute_solar_term(year: i32, index: i32) -> i32 {
     fn longitude(day: f64) -> f64 {
         let t = (day - year_start(2000) as f64 - 0.5) / 36525.;
         let mean = 280.46646 + 36000.76983 * t + 0.0003032 * t * t;
@@ -218,6 +222,24 @@ fn solar_term(year: i32, index: i32) -> i32 {
         }
     }
     (day + 8. / 24.).floor() as i32
+}
+
+fn solar_term(year: i32, index: i32) -> i32 {
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<Vec<(i32, [i32; 24])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    if let Ok(mut cache) = CACHE.lock() {
+        if let Some((_, terms)) = cache.iter().find(|(y, _)| *y == year) {
+            return terms[index as usize];
+        }
+        let terms: [i32; 24] = std::array::from_fn(|i| compute_solar_term(year, i as i32));
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        let val = terms[index as usize];
+        cache.push((year, terms));
+        return val;
+    }
+    compute_solar_term(year, index)
 }
 
 #[cfg(test)]

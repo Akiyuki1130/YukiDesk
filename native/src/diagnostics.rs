@@ -245,6 +245,17 @@ pub fn smoke(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     bar::paint(&preview, &sample, &Default::default(), &pills, None, &short);
     preview.end()?;
     bmp(&preview, out.join("bar-media-short.bmp"))?;
+    // 校验 4 种顶栏形态（独立胶囊/分段多岛/悬浮长岛/贴边极简整条）与主题预设渲染
+    for style in 0..4 {
+        sample["BarStyle"] = style.into();
+        sample["ThemePreset"] = (style % 6).into();
+        preview.start();
+        bar::paint(&preview, &sample, &Default::default(), &pills, Some(0), &short);
+        preview.end()?;
+        bmp(&preview, out.join(format!("bar-style-{style}.bmp")))?;
+    }
+    sample["BarStyle"] = 0.into();
+    sample["ThemePreset"] = 0.into();
     for (theme, dpi, name) in [(1, 1., "light"), (2, 1.5, "dark")] {
         app.store.s["SettingsThemeMode"] = theme.into();
         app.view = Some(Canvas::new((900. * dpi) as _, (642. * dpi) as _, dpi)?);
@@ -381,6 +392,238 @@ pub fn smoke(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         out.join("passed.txt"),
         concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),
     )?;
+    Ok(())
+}
+
+/// --bench 仅限独立测试配置，输出可量化的渲染、动画、空闲调度与内存/句柄基线指标。
+pub fn bench(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::draw::perf;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    let out = app.store.dir.join("render");
+    fs::create_dir_all(&out)?;
+
+    // 1. 静态顶栏 120 帧渲染（包含媒体与监控）
+    let mut sample = app.s.clone();
+    sample["ShowDate"] = true.into();
+    sample["ShowWeekday"] = true.into();
+    sample["ShowMusic"] = true.into();
+    sample["ShowSpectrum"] = true.into();
+    sample["ShowVolume"] = true.into();
+    let media = audio::Snapshot {
+        has_session: true,
+        title: "性能基准测试 · 长标题媒体跑马灯".into(),
+        volume: Some(0.8),
+        cover: Some(std::sync::Arc::new(audio::Cover::new(
+            128,
+            128,
+            vec![200u8; 128 * 128 * 4],
+        ))),
+        bands: [0.4; 16],
+        ..Default::default()
+    };
+    let preview = Canvas::new(1920, 46, 1.)?;
+    perf::reset();
+    let t0 = Instant::now();
+    for _ in 0..120 {
+        let items = bar::build(
+            &preview,
+            &sample,
+            &[r"C:\示例\工作文件".into(), r"C:\示例\常用工具".into()],
+            &media,
+            &app.metrics.snapshot(),
+            &app.clock,
+        );
+        let (pills, _) = bar::arrange(items, preview.w);
+        preview.start();
+        bar::paint(&preview, &sample, &Default::default(), &pills, None, &media);
+        preview.end()?;
+    }
+    let bar_120_ms = t0.elapsed().as_secs_f64() * 1000.;
+    let bar_bmp_creates = perf::BITMAP_CREATES.load(Relaxed);
+    let bar_bmp_hits = perf::BITMAP_HITS.load(Relaxed);
+    let bar_layout_creates = perf::LAYOUT_CREATES.load(Relaxed);
+
+    // 2. 设置页山景悬停 60 帧重绘 + 窗口开关位移动画 30 帧
+    app.store.s["SettingsThemeMode"] = 2.into();
+    app.s["AnimationDurationMs"] = 180.into();
+    app.show_settings(false);
+    perf::reset();
+    let t1 = Instant::now();
+    for i in 0..60 {
+        app.ui.hover = if i % 2 == 0 {
+            "preset:0".into()
+        } else {
+            "preset:1".into()
+        };
+        app.draw_settings();
+    }
+    let settings_hover_60_ms = t1.elapsed().as_secs_f64() * 1000.;
+    let settings_hover_ulw_full = perf::ULW_FULL.load(Relaxed);
+
+    perf::reset();
+    let t2 = Instant::now();
+    app.hide_settings();
+    while app.prefs_motion.is_some() {
+        app.animate_settings();
+        std::thread::sleep(ms(5));
+    }
+    let settings_motion_ms = t2.elapsed().as_secs_f64() * 1000.;
+    let settings_motion_ulw_full = perf::ULW_FULL.load(Relaxed);
+    let settings_motion_ulw_repos = perf::ULW_REPOS.load(Relaxed);
+
+    // 3. 小文件夹 40 文件平滑滚动 60 帧
+    let folder = out.join("bench-folder");
+    fs::create_dir_all(&folder)?;
+    for i in 0..40 {
+        let name = format!("测试文档-{i:02}.txt");
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(folder.join(name));
+    }
+    app.s["AnimationDurationMs"] = 0.into();
+    app.s["WallpaperOnlyCapture"] = true.into();
+    app.show_panel(Pill {
+        id: "folders",
+        path: folder.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    let wait_start = Instant::now();
+    loop {
+        app.outside = None;
+        app.poll_panel(Instant::now());
+        if app.file.as_ref().is_some_and(|f| f.revision() > 0) {
+            break;
+        }
+        if wait_start.elapsed() > ms(5000) {
+            break;
+        }
+        std::thread::sleep(ms(10));
+    }
+    // 等待首屏图标就绪
+    let icon_wait = Instant::now();
+    while icon_wait.elapsed() < ms(400) {
+        app.outside = None;
+        app.poll_panel(Instant::now());
+        std::thread::sleep(ms(16));
+    }
+    perf::reset();
+    let t3 = Instant::now();
+    for i in 0..60 {
+        let delta: i16 = if i % 2 == 0 { -120 } else { 120 };
+        let w = WPARAM((delta as u16 as usize) << 16);
+        let _ = app.panel_event(WM_MOUSEWHEEL, w, LPARAM(0));
+        app.draw_panel();
+    }
+    let folder_60_ms = t3.elapsed().as_secs_f64() * 1000.;
+    let folder_bmp_creates = perf::BITMAP_CREATES.load(Relaxed);
+    let folder_bmp_hits = perf::BITMAP_HITS.load(Relaxed);
+    let folder_layout_creates = perf::LAYOUT_CREATES.load(Relaxed);
+    app.close_panel();
+
+    // 4. 空闲调度检测（无秒显 + 纯色 + 无声频谱，先排空启动期目录枚举以测真实稳态空闲）
+    let drain = Instant::now();
+    while (app.listing.is_some() || app.preloader.pending()) && drain.elapsed() < ms(3000) {
+        app.poll_folders(Instant::now());
+        std::thread::sleep(ms(16));
+    }
+    let empty_audio = audio::Snapshot::default();
+    preview.start();
+    bar::paint(&preview, &sample, &Default::default(), &[], None, &empty_audio);
+    preview.end()?;
+    app.s["ShowSeconds"] = false.into();
+    app.s["ShowMonitorCpu"] = false.into();
+    app.s["ShowMonitorGpu"] = false.into();
+    app.s["ShowMonitorMemory"] = false.into();
+    app.s["ShowMonitorNetwork"] = false.into();
+    app.s["ShowBattery"] = false.into();
+    app.s["ShowMusic"] = false.into();
+    app.s["ShowSpectrum"] = false.into();
+    app.s["SpectrumIdleAnimation"] = false.into();
+    app.s["PillMaterial"] = 0.into();
+    app.s["RevealOnTopEdge"] = false.into();
+    app.s["EcoWhenCovered"] = false.into();
+    app.covered = false;
+    app.covered_since = None;
+    app.configure();
+    app.render_bar();
+    app.schedule();
+    let idle_timer_ms = app.interval;
+    perf::reset();
+    for _ in 0..3 {
+        app.last = Instant::now() - ms(1000);
+        app.tick();
+    }
+    let idle_3s_bar_paints = perf::BAR_PAINTS.load(Relaxed);
+
+    // 5. 内存与句柄统计
+    let mut mem = PROCESS_MEMORY_COUNTERS::default();
+    let ws_kb = unsafe {
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut mem,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .is_ok()
+        {
+            mem.WorkingSetSize / 1024
+        } else {
+            0
+        }
+    };
+    let gdi_objs = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+    let user_objs = unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) };
+
+    // 5. M4 GPU HLSL 液态玻璃 60 帧硬件渲染基线
+    let gpu_backend = crate::render_gpu::backend_status();
+    let gpu_glass_60_ms = crate::render_gpu::with_engine(|eng| {
+        let sharp = vec![128u8; 320 * 46 * 4];
+        let mut out_buf = Vec::new();
+        let uniforms = crate::render_gpu::GlassUniforms {
+            rect_size_radius_edge: [160., 38., 19., 10.0],
+            uv_origin_extent: [0., 0., 0.5, 1.],
+            tint_rgb_amount: [0.95, 0.92, 0.9, 0.14],
+            optics: [0.9, 0.55, 0.55, 0.3],
+            extra: [0.2, 0.5, 320., 46.],
+        };
+        let t_gpu = Instant::now();
+        for _ in 0..60 {
+            let _ = eng.render_liquid_glass(&sharp, 320, 46, 18., 160, 38, uniforms, &mut out_buf);
+        }
+        t_gpu.elapsed().as_secs_f64() * 1000.
+    })
+    .unwrap_or(-1.);
+
+    let report = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "portable_mode": app.store.portable,
+        "gpu_backend": gpu_backend,
+        "gpu_hlsl_glass_60_ms": (gpu_glass_60_ms * 100.).round() / 100.,
+        "bar_120_ms": (bar_120_ms * 100.).round() / 100.,
+        "bar_bmp_creates": bar_bmp_creates,
+        "bar_bmp_hits": bar_bmp_hits,
+        "bar_layout_creates": bar_layout_creates,
+        "settings_hover_60_ms": (settings_hover_60_ms * 100.).round() / 100.,
+        "settings_hover_ulw_full": settings_hover_ulw_full,
+        "settings_motion_ms": (settings_motion_ms * 100.).round() / 100.,
+        "settings_motion_ulw_full": settings_motion_ulw_full,
+        "settings_motion_ulw_repos": settings_motion_ulw_repos,
+        "folder_60_ms": (folder_60_ms * 100.).round() / 100.,
+        "folder_bmp_creates": folder_bmp_creates,
+        "folder_bmp_hits": folder_bmp_hits,
+        "folder_layout_creates": folder_layout_creates,
+        "idle_timer_ms": idle_timer_ms,
+        "idle_3s_bar_paints": idle_3s_bar_paints,
+        "working_set_kb": ws_kb,
+        "gdi_objects": gdi_objs,
+        "user_objects": user_objs,
+    });
+    fs::write(out.join("bench.json"), serde_json::to_vec_pretty(&report)?)?;
     Ok(())
 }
 

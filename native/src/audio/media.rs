@@ -119,6 +119,8 @@ impl Timeline {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub rev: u64,
+    pub wake_hwnd: isize,
     source: String,
     sources: Vec<(String, String)>,
     title: String,
@@ -126,23 +128,31 @@ pub(super) struct State {
     track: u64,
     timeline: Timeline,
     cover: Option<Arc<Cover>>,
+    cover_size: u64,
 }
 
 impl State {
+    pub fn playing(&self) -> bool {
+        self.timeline.playing
+    }
+    fn bump(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        super::wake_ui(self.wake_hwnd);
+    }
     pub fn fill(&self, out: &mut Snapshot, bar: bool) {
         out.has_session = !self.source.is_empty();
         out.title.clone_from(&self.title);
         out.track = self.track;
         out.playing = self.timeline.playing;
         out.cover = self.cover.clone();
+        out.position = self.timeline.position();
+        out.duration = self.timeline.duration;
         if bar {
             return;
         }
         out.source.clone_from(&self.source);
         out.sources.clone_from(&self.sources);
         out.artist.clone_from(&self.artist);
-        out.position = self.timeline.position();
-        out.duration = self.timeline.duration;
         out.seekable = self.timeline.seekable && self.track != 0;
     }
 }
@@ -182,24 +192,34 @@ macro_rules! wait {
     }};
 }
 
-fn decode_cover(props: &Props) -> Result<Option<Arc<Cover>>> {
+fn decode_cover(
+    props: &Props,
+    existing: Option<(u64, Arc<Cover>)>,
+) -> Result<Option<(u64, Arc<Cover>)>> {
     let Ok(reference) = props.Thumbnail() else {
         return Ok(None);
     };
-    // IRandomAccessStreamWithContentType 不能跨线程传送，仅在此读取完成后取回。
+    // IRandomAccessStreamWithContentType 不能跨线程传送：通过 .when 零轮询等待完成信号，在本线程取结果。
     let opening = reference.OpenReadAsync()?;
-    let start = Instant::now();
-    while opening.Status()?.0 == 0 {
-        if start.elapsed() > Duration::from_secs(3) {
-            let _ = opening.Cancel();
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(8));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    opening.when(move |_| {
+        let _ = done_tx.send(());
+    })?;
+    if done_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+        let _ = opening.Cancel();
+        return Ok(None);
     }
     let stream = opening.GetResults()?;
     let result = (|| {
-        if !(1..=20_000_000).contains(&stream.Size()?) {
+        let size = stream.Size()?;
+        if !(1..=20_000_000).contains(&size) {
             return Ok(None);
+        }
+        // 同曲且封面流字节数未变：直接复用原 Arc<Cover>，跳过 WIC 解码并保持 Arc::ptr_eq 命中缩略图缓存。
+        if let Some((prev_size, prev_cover)) = existing
+            && prev_size == size
+        {
+            return Ok(Some((size, prev_cover)));
         }
         let decoder = wait!(BitmapDecoder::CreateAsync(&stream))?;
         let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
@@ -223,11 +243,10 @@ fn decode_cover(props: &Props) -> Result<Option<Arc<Cover>>> {
         if pixels.len() != width as usize * height as usize * 4 {
             return Ok(None);
         }
-        Ok(Some(Arc::new(Cover {
-            width,
-            height,
-            bgra: pixels.to_vec(),
-        })))
+        Ok(Some((
+            size,
+            Arc::new(Cover::new(width, height, pixels.to_vec())),
+        )))
     })();
     let _ = stream.Close();
     result
@@ -280,7 +299,13 @@ impl ManagerWatch {
             let title = source_title(&id);
             sources.push((id, title));
         }
-        state.lock().unwrap().sources = sources;
+        {
+            let mut data = state.lock().unwrap();
+            if data.sources != sources {
+                data.sources = sources;
+                data.bump();
+            }
+        }
         // 固定了来源却未运行时，保持空闲，避免操控别的播放器。
         if preferred.is_empty() {
             selected = self.manager.GetCurrentSession().ok()
@@ -363,18 +388,47 @@ impl SessionWatch {
         props.TrackNumber().unwrap_or_default().hash(&mut hash);
         let track = hash.finish().max(1);
         let timeline = Timeline::read(&self.session).unwrap_or_default();
-        {
+        let existing = {
             let mut data = state.lock().unwrap();
+            let same = data.track == track;
             data.title = title;
             data.artist = artist;
-            if data.track != track {
-                data.cover = None
+            if !same {
+                data.cover = None;
+                data.cover_size = 0;
             }
             data.track = track;
             data.timeline = timeline;
-        }
-        if let Ok(cover) = decode_cover(&props) {
-            state.lock().unwrap().cover = cover;
+            data.bump();
+            if same {
+                data.cover.as_ref().map(|c| (data.cover_size, c.clone()))
+            } else {
+                None
+            }
+        };
+        if let Ok(decoded) = decode_cover(&props, existing) {
+            let mut data = state.lock().unwrap();
+            if data.track == track {
+                match decoded {
+                    Some((size, cover)) => {
+                        let changed = data
+                            .cover
+                            .as_ref()
+                            .is_none_or(|old| !Arc::ptr_eq(old, &cover));
+                        data.cover = Some(cover);
+                        data.cover_size = size;
+                        if changed {
+                            data.bump();
+                        }
+                    }
+                    None => {
+                        if data.cover.take().is_some() {
+                            data.cover_size = 0;
+                            data.bump();
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -402,6 +456,7 @@ impl SessionWatch {
             let mut data = state.lock().unwrap();
             data.timeline.position = ticks as f64 / TICKS - data.timeline.start;
             data.timeline.observed = Some(Instant::now());
+            data.bump();
         }
         Ok(())
     }
@@ -475,7 +530,9 @@ pub(super) fn run(
                 if let Some(w) = &watch
                     && let Ok(t) = Timeline::read(&w.session)
                 {
-                    state.lock().unwrap().timeline = t;
+                    let mut s = state.lock().unwrap();
+                    s.timeline = t;
+                    s.bump();
                 }
             }
             Command::Preferred(_) | Command::Sessions => {
@@ -501,11 +558,16 @@ pub(super) fn run(
                         .unwrap_or_default()
                         .to_string();
                     let mut s = state.lock().unwrap();
+                    let wake_hwnd = s.wake_hwnd;
+                    let rev = s.rev;
                     *s = State {
+                        rev,
+                        wake_hwnd,
                         source,
                         sources: std::mem::take(&mut s.sources),
                         ..Default::default()
                     };
+                    s.bump();
                 }
                 let mut next = 30;
                 if let Some(w) = &watch {

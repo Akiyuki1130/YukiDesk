@@ -1,6 +1,128 @@
-//! 设置窗口沿固定的屏幕坐标移动，开关反转时从上一帧继续。
+//! 设置窗口与主弹窗的物理动效引擎：支持固定坐标淡入退场、阻尼弹簧与灵动岛式跨面板形变。
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{POINT, RECT};
+
+/// 阻尼谐振子弹簧（半隐式固定步长积分，任意帧率稳定不发散且支持中途换目标速度继承）。
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+impl Spring {
+    pub fn new(initial: f32, stiffness: f32, damping: f32) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.,
+            target: initial,
+            stiffness,
+            damping,
+        }
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    #[allow(dead_code)]
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.velocity = 0.;
+    }
+
+    pub fn settled(&self) -> bool {
+        (self.target - self.value).abs() < 0.35 && self.velocity.abs() < 2.0
+    }
+
+    pub fn advance(&mut self, dt_secs: f32) -> bool {
+        let mut remaining = dt_secs.clamp(0., 0.08);
+        while remaining > 0. {
+            let h = remaining.min(1. / 240.);
+            let force = (self.target - self.value) * self.stiffness;
+            let accel = force - self.velocity * self.damping;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+            remaining -= h;
+        }
+        if self.settled() {
+            self.value = self.target;
+            self.velocity = 0.;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 灵动岛式跨面板形变动画 2.0：水平弹簧位移 + 垂直微弹性 + 内容平滑 Cross-fade。
+pub(super) struct PanelMorph {
+    spring_x: Spring,
+    spring_h: Spring,
+    last: Instant,
+    fade_start: Instant,
+    fade_ms: f32,
+}
+
+impl PanelMorph {
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        from_x: i32,
+        to_x: i32,
+        _from_w: i32,
+        _to_w: i32,
+        from_h: i32,
+        to_h: i32,
+        prev: Option<&Self>,
+        duration_ms: i32,
+    ) -> Option<Self> {
+        if duration_ms <= 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut spring_x = prev
+            .map(|p| p.spring_x)
+            .unwrap_or_else(|| Spring::new(from_x as f32, 340., 34.));
+        let mut spring_h = prev
+            .map(|p| p.spring_h)
+            .unwrap_or_else(|| Spring::new(from_h as f32, 320., 33.));
+        spring_x.set_target(to_x as f32);
+        spring_h.set_target(to_h as f32);
+        Some(Self {
+            spring_x,
+            spring_h,
+            last: now,
+            fade_start: now,
+            fade_ms: (duration_ms as f32 * 0.72).clamp(60., 160.),
+        })
+    }
+
+    pub fn frame(&mut self, now: Instant, target_y: i32) -> (POINT, u8, bool) {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = now;
+        let sx = self.spring_x.advance(dt);
+        let sh = self.spring_h.advance(dt);
+        let settled = sx && sh;
+        let fade_t = (now.saturating_duration_since(self.fade_start).as_secs_f32() * 1000.
+            / self.fade_ms)
+            .clamp(0., 1.);
+        let alpha = (180. + 75. * (1. - (1. - fade_t).powi(2))).round() as u8;
+        let done = settled && fade_t >= 1.;
+        // 结合高度形变带来极轻微垂直微弹性（≤4px）
+        let dy = ((self.spring_h.target - self.spring_h.value) * 0.025).clamp(-4., 4.) as i32;
+        (
+            POINT {
+                x: self.spring_x.value.round() as i32,
+                y: target_y - dy,
+            },
+            if done { 255 } else { alpha },
+            done,
+        )
+    }
+}
 
 pub(super) struct WindowMotion {
     anchor: POINT,
@@ -62,6 +184,29 @@ impl WindowMotion {
 mod tests {
     use super::*;
     use crate::ms;
+
+    #[test]
+    fn spring_converges_and_preserves_velocity_on_retarget() {
+        let mut sp = Spring::new(0., 340., 34.);
+        sp.set_target(100.);
+        for _ in 0..8 {
+            sp.advance(1. / 60.);
+        }
+        assert!(sp.value > 20. && sp.velocity > 0.);
+        let mid_v = sp.velocity;
+        sp.set_target(40.);
+        sp.advance(1. / 120.);
+        // 换目标瞬间不会跳变位置，速度连续过渡
+        assert!(sp.velocity < mid_v);
+        let mut settled = false;
+        for _ in 0..180 {
+            if sp.advance(1. / 60.) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && (sp.value - 40.).abs() < 0.01);
+    }
 
     #[test]
     fn duration_limit_and_absolute_position() {

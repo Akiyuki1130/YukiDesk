@@ -12,7 +12,7 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, HMODULE, HWND, RECT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
             Dwm::*,
             Dxgi::{Common::*, *},
@@ -160,18 +160,38 @@ impl Source {
     }
 }
 
+/// 2×2 Box Filter 抗锯齿下采样：消除软件窗口细字/细线跳行采样产生的混叠与拖动闪烁。
 fn downsample(src: &[u8], stride: usize, w: usize, h: usize, out: &mut Vec<Pixel>, opaque: bool) {
     out.clear();
-    out.reserve(w.div_ceil(2) * h.div_ceil(2));
-    for y in (0..h).step_by(2) {
-        let row = &src[y * stride..][..w * 4];
-        for pixel in row.as_chunks::<4>().0.iter().step_by(2) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let out_w = w.div_ceil(2);
+    let out_h = h.div_ceil(2);
+    out.reserve(out_w * out_h);
+    for oy in 0..out_h {
+        let y0 = oy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        let r0 = &src[y0 * stride..][..w * 4];
+        let r1 = &src[y1 * stride..][..w * 4];
+        let p0 = r0.as_chunks::<4>().0;
+        let p1 = r1.as_chunks::<4>().0;
+        for ox in 0..out_w {
+            let x0 = ox * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let a = p0[x0];
+            let b = p0[x1];
+            let c = p1[x0];
+            let d = p1[x1];
+            let avg = |ch: usize| {
+                ((a[ch] as u16 + b[ch] as u16 + c[ch] as u16 + d[ch] as u16 + 2) >> 2) as u8
+            };
             out.push([
-                pixel[0],
-                pixel[1],
-                pixel[2],
-                if opaque { 255 } else { pixel[3] },
-            ])
+                avg(0),
+                avg(1),
+                avg(2),
+                if opaque { 255 } else { avg(3) },
+            ]);
         }
     }
 }
@@ -184,11 +204,20 @@ struct Gpu {
 
 impl Gpu {
     fn new() -> Result<Self> {
+        Self::on_adapter(None)
+    }
+
+    fn on_adapter(adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let (mut device, mut context) = (None, None);
+        let driver = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -283,26 +312,37 @@ struct Desktop {
 
 impl Desktop {
     fn new(area: RECT) -> Result<Self> {
-        let gpu = Gpu::new()?;
+        // 枚举所有 DXGI 适配器与输出，支持混合双显卡外接显示器直连采集。
         unsafe {
-            let adapter = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?;
-            for i in 0..16 {
-                let output = adapter.EnumOutputs(i)?;
-                let desc = output.GetDesc()?;
-                if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
-                    || intersect(area, desc.DesktopCoordinates) != Some(area)
-                {
-                    continue;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            for a in 0..16 {
+                let Ok(adapter) = factory.EnumAdapters1(a) else {
+                    break;
+                };
+                for i in 0..16 {
+                    let Ok(output) = adapter.EnumOutputs(i) else {
+                        break;
+                    };
+                    let Ok(desc) = output.GetDesc() else {
+                        continue;
+                    };
+                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                        || intersect(area, desc.DesktopCoordinates) != Some(area)
+                    {
+                        continue;
+                    }
+                    let base: IDXGIAdapter = adapter.cast()?;
+                    let gpu = Gpu::on_adapter(Some(&base))?;
+                    let dup = output
+                        .cast::<IDXGIOutput1>()?
+                        .DuplicateOutput(&gpu.device)?;
+                    return Ok(Self {
+                        gpu,
+                        dup,
+                        bounds: desc.DesktopCoordinates,
+                        first: true,
+                    });
                 }
-                let dup = output
-                    .cast::<IDXGIOutput1>()?
-                    .DuplicateOutput(&gpu.device)?;
-                return Ok(Self {
-                    gpu,
-                    dup,
-                    bounds: desc.DesktopCoordinates,
-                    first: true,
-                });
             }
         }
         Err(E_FAIL.into())
@@ -593,8 +633,11 @@ impl Layers {
             self.scanned = Some(now);
             let mut old = std::mem::take(&mut self.active);
             for window in windows_below(spec) {
-                let item = if let Some(i) = old.iter().position(|layer| layer.window == window) {
-                    old.swap_remove(i)
+                // 仅按 HWND 复用 WGC 会话，窗口拖动平移时不反复销毁重建显存池。
+                let item = if let Some(i) = old.iter().position(|layer| layer.window.hwnd == window.hwnd) {
+                    let mut existing = old.swap_remove(i);
+                    existing.window = window;
+                    existing
                 } else {
                     Layer {
                         window,
@@ -669,9 +712,9 @@ mod tests {
         assert_eq!(
             dst,
             vec![
-                [0, 1, 2, 255],
-                [8, 9, 10, 255],
-                [64, 65, 66, 255],
+                [18, 19, 20, 255],
+                [24, 25, 26, 255],
+                [66, 67, 68, 255],
                 [72, 73, 74, 255]
             ]
         );

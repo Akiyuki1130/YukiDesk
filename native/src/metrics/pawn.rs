@@ -101,6 +101,8 @@ fn read_device(h: &Handle) -> Option<f64> {
 pub(super) struct Probe {
     handle: Option<Handle>,
     retry: Option<Instant>,
+    shared: Option<(Handle, View)>,
+    shared_retry: Option<Instant>,
 }
 impl Probe {
     pub(super) fn temperature(&mut self) -> Option<f64> {
@@ -116,6 +118,31 @@ impl Probe {
         if value.is_none() {
             self.handle = None;
             self.retry = Some(now + Duration::from_secs(2));
+        }
+        value
+    }
+
+    pub(super) fn shared_temperature(&mut self) -> Option<f64> {
+        let now = Instant::now();
+        if self.shared.is_none() {
+            if self.shared_retry.is_some_and(|t| t > now) {
+                return None;
+            }
+            self.shared_retry = Some(now + Duration::from_secs(5));
+            let handle =
+                Handle(unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, SHARED) }.ok()?);
+            let addr = unsafe { MapViewOfFile(handle.0, FILE_MAP_READ, 0, 0, size_of::<Record>()) };
+            if addr.Value.is_null() {
+                return None;
+            }
+            self.shared = Some((handle, View(addr)));
+        }
+        let (_, view) = self.shared.as_ref()?;
+        let data = unsafe { view.0.Value.cast::<Record>().read_volatile() };
+        let value = data.temperature(utc_ticks());
+        if value.is_none() {
+            self.shared = None;
+            self.shared_retry = Some(now + Duration::from_secs(2));
         }
         value
     }
@@ -161,11 +188,9 @@ impl Drop for View {
     }
 }
 
+// 采样循环通过 Probe 持久持有映射视图；设置检测按需调用一次性读取。
 pub(super) fn shared_temperature() -> Option<f64> {
-    let handle = Handle(unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, SHARED) }.ok()?);
-    let view = View::new(handle, FILE_MAP_READ)?;
-    let data = unsafe { view.0.Value.cast::<Record>().read_volatile() };
-    data.temperature(utc_ticks())
+    Probe::default().shared_temperature()
 }
 
 fn running() -> bool {

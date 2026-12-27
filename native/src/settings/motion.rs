@@ -53,7 +53,7 @@ pub(super) struct Switches {
 
 fn toggle(c: &Canvas, x: f32, y: f32, progress: f32, hover: bool) {
     let off = mix(c.line, c.fg, if hover { 0.33 } else { 0.12 });
-    let thumb = if c.bg == 0x1d1d21 {
+    let thumb = if c.dark {
         mix(0xffffff, 0x522811, progress)
     } else {
         0xffffff
@@ -78,7 +78,7 @@ impl Settings {
         self.anim.is_some() || !self.switches.moves.is_empty()
     }
     pub fn needs_frame(&self) -> bool {
-        self.animating() || self.input.blink_due()
+        self.animating() || self.input.blink_due() || self.toast_needs_redraw()
     }
     pub fn stop_motion(&mut self) {
         self.anim = None;

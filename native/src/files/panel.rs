@@ -1,18 +1,14 @@
-use super::shell::{DirectorySnapshot, Image, Item, Job, Update};
+use super::shell::{DirectorySnapshot, Image, Item, Job, JobSender, Update};
 use super::*;
 use crate::draw::Canvas;
 use serde_json::json;
 use std::sync::Arc;
-use std::{
-    collections::HashMap,
-    sync::mpsc::{Receiver, Sender},
-};
+use std::{collections::HashMap, sync::mpsc::Receiver};
 use windows::{
     Win32::{
         Graphics::Gdi::InvalidateRect,
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, w},
 };
 
 mod context;
@@ -50,16 +46,16 @@ fn sort_items(
     pins: &HashSet<String>,
     sort: &str,
     arrivals: &Value,
-    recycle_newest: Option<bool>,
+    recycle_sort: Option<&str>,
 ) {
     indices.sort_by_cached_key(|&i| {
         let item = &items[i];
         let name = item.name.to_lowercase();
         let pinned = pins.contains(&name);
-        let order = match (recycle_newest, sort) {
-            (Some(true), _) | (None, "modified") => u64::MAX - item.modified,
-            (Some(false), _) | (None, "type" | "arrived") => 0,
-            (None, "size") => u64::MAX - item.size,
+        let order = match (recycle_sort, sort) {
+            (Some("newest"), _) | (None, "modified") => u64::MAX - item.modified,
+            (Some("size"), _) | (None, "size") => u64::MAX - item.size,
+            (Some(_), _) | (None, "type" | "arrived") => 0,
             _ => u64::from(!item.folder),
         };
         let suffix = if sort == "type" && !item.folder {
@@ -264,7 +260,7 @@ pub struct FileDrag {
     owner: HWND,
     items: Vec<Item>,
     bin: bool,
-    jobs: Sender<Job>,
+    jobs: JobSender,
 }
 
 impl FileDrag {
@@ -286,7 +282,7 @@ pub struct Panel {
     hwnd: HWND,
     root: String,
     path: String,
-    jobs: Sender<Job>,
+    jobs: JobSender,
     events: Receiver<Update>,
     snapshot: DirectorySnapshot,
     revision: u64,
@@ -298,6 +294,7 @@ pub struct Panel {
     selecting: bool,
     query: String,
     typing: bool,
+    composing: bool,
     replace_text: bool,
     rename: Option<(usize, String)>,
     viewport: Viewport,
@@ -309,13 +306,15 @@ pub struct Panel {
     days: u64,
     copy: bool,
     inbox: bool,
-    newest: bool,
+    bin_sort: String,
     error: String,
     hover: Control,
     menu: Option<context::Menu>,
     down: Option<(Control, f32, f32)>,
     drag: Option<FileDrag>,
     open_request: Option<(String, bool)>,
+    quicklook_request: Option<String>,
+    shelf_add: Vec<String>,
     zones: Vec<(RECT, String)>,
     icons: HashMap<usize, Option<Image>>,
     requested: Vec<usize>,
@@ -378,6 +377,7 @@ impl Panel {
             selecting: false,
             query: String::new(),
             typing: false,
+            composing: false,
             replace_text: false,
             rename: None,
             viewport,
@@ -389,13 +389,19 @@ impl Panel {
             days: 0,
             copy: settings["CopyOnFolderDrop"].as_bool().unwrap_or(false),
             inbox,
-            newest: settings["RecycleNewestFirst"].as_bool().unwrap_or(true),
+            bin_sort: if settings["RecycleNewestFirst"].as_bool().unwrap_or(true) {
+                "newest".into()
+            } else {
+                "name".into()
+            },
             error: String::new(),
             hover: Control::None,
             menu: None,
             down: None,
             drag: None,
             open_request: None,
+            quicklook_request: None,
+            shelf_add: vec![],
             zones: vec![],
             icons: HashMap::new(),
             requested: vec![],
@@ -433,6 +439,7 @@ impl Panel {
             n => now.saturating_sub(n * 86400 * 10_000_000),
         };
         let today = shell::local_day(now);
+        let query = SearchQuery::new(&self.query);
         self.filtered = self
             .items
             .iter()
@@ -442,8 +449,7 @@ impl Panel {
                     && (self.days != 1
                         || (item.modified != 0 && shell::local_day(item.modified) == today))
                     && kind_matches(item, self.kind)
-                    && (matches(&item.name, &self.query)
-                        || (self.bin() && matches(&item.path, &self.query)))
+                    && (query.matches(&item.name) || (self.bin() && query.matches(&item.path)))
             })
             .map(|(i, _)| i)
             .collect();
@@ -452,14 +458,14 @@ impl Panel {
         } else {
             &Value::Null
         };
-        let recycle_newest = self.bin().then_some(self.newest);
+        let recycle_sort = self.bin().then_some(self.bin_sort.as_str());
         sort_items(
             &mut self.filtered,
             &self.items,
             &self.pins,
             &self.sort,
             arrivals,
-            recycle_newest,
+            recycle_sort,
         );
         self.viewport.clamp(self.filtered.len());
     }
@@ -630,7 +636,11 @@ impl Panel {
         }
         if (10.0..52.).contains(&y) {
             return if x < 50. {
-                Control::Up
+                if self.path != self.root || self.preview.is_some() {
+                    Control::Up
+                } else {
+                    Control::None
+                }
             } else if x >= right - 52. {
                 Control::Browse
             } else if self.preview.is_some() {
@@ -752,7 +762,8 @@ impl Panel {
             if let Some(image) = &self.preview_image {
                 let scale = ((right - 50.) / image.w as f32).min((area - 18.) / image.h as f32);
                 let (w, h) = (image.w as f32 * scale, image.h as f32 * scale);
-                c.image(
+                c.image_cached(
+                    image.id,
                     &image.bytes,
                     image.w,
                     image.h,
@@ -821,17 +832,17 @@ impl Panel {
             .as_ref()
             .map(|(_, s)| s.as_str())
             .unwrap_or(&self.query);
+        let box_w = (right - 189.).max(40.);
         let text = if self.typing && !self.replace_text {
-            // 仅末尾输入时始终显示光标附近的文本，不让长名称遮住正在键入的字符。
-            let tail = query
-                .chars()
-                .rev()
-                .take(16)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<String>();
-            format!("{tail}│")
+            // 按实际像素宽度从右侧保留末尾字符，不再硬截断 16 字符。
+            let mut slice = query;
+            let caret_w = c.measure("│", 13.);
+            while !slice.is_empty() && c.measure(slice, 13.) + caret_w > box_w {
+                let mut iter = slice.chars();
+                iter.next();
+                slice = iter.as_str();
+            }
+            format!("{slice}│")
         } else if query.is_empty() {
             "搜索名称或拼音首字母".into()
         } else {
@@ -889,7 +900,7 @@ impl Panel {
         }
         let range = v.visible(self.filtered.len());
         let visible = &self.filtered[range.clone()];
-        if self.icons.len() > 96 {
+        if self.icons.len() > 384 {
             self.icons.retain(|i, _| visible.contains(i));
         }
         if visible != self.requested {
@@ -929,7 +940,7 @@ impl Panel {
                 (x + (w - 40.) * 0.5, y + (h - 74.) * 0.5, 40.)
             };
             if let Some(Some(image)) = self.icons.get(&i) {
-                c.image(&image.bytes, image.w, image.h, ix, iy, side, side);
+                c.image_cached(image.id, &image.bytes, image.w, image.h, ix, iy, side, side);
             } else {
                 c.icon(
                     if item.folder { "\u{e838}" } else { "\u{e8a5}" },
@@ -947,7 +958,11 @@ impl Panel {
                 let text_w = w - date_w - 74.;
                 c.text(&item.name, x + 49., y + 1., text_w, 23., 13., c.fg, false);
                 let info = if self.bin() {
-                    trim(&item.path, 40)
+                    if item.size > 0 {
+                        format!("{}  ·  {}", size(item.size), trim(&item.path, 32))
+                    } else {
+                        trim(&item.path, 40)
+                    }
                 } else if item.folder {
                     "文件夹".into()
                 } else {
@@ -1011,16 +1026,47 @@ impl Panel {
         c.unclip();
         if let Some((y, height)) = v.thumb(self.filtered.len()) {
             let active = self.hover == Control::Scroll || self.thumb_grab.is_some();
-            c.tint(right - 8., TOP, 4., v.body_height(), 2., c.fg, 0.06);
+            // Fluent 自适应滚动条：静息 3px，悬停/拖拽平滑展宽至 6px 并显现浅轨道。
+            let bar_w = if active { 6. } else { 3. };
+            let bar_x = right - 4. - bar_w;
+            if active {
+                c.tint(bar_x, TOP, bar_w, v.body_height(), bar_w * 0.5, c.fg, 0.08);
+            }
             c.tint(
-                right - 8.,
+                bar_x,
                 y,
-                4.,
+                bar_w,
                 height,
-                2.,
-                c.fg,
-                if active { 0.66 } else { 0.36 },
+                bar_w * 0.5,
+                if active { c.accent } else { c.fg },
+                if active { 0.82 } else { 0.34 },
             );
+            // 顶部/底部轻微滚出提示渐隐线
+            if y > TOP + 2. {
+                c.fill_linear_gradient(
+                    14.,
+                    TOP,
+                    right - 28.,
+                    8.,
+                    0.,
+                    (0., TOP),
+                    (0., TOP + 8.),
+                    &[(0., c.bg, 0.42), (1., c.bg, 0.)],
+                );
+            }
+            if y + height < TOP + v.body_height() - 2. {
+                let by = TOP + v.body_height() - 8.;
+                c.fill_linear_gradient(
+                    14.,
+                    by,
+                    right - 28.,
+                    8.,
+                    0.,
+                    (0., by),
+                    (0., by + 8.),
+                    &[(0., c.bg, 0.), (1., c.bg, 0.42)],
+                );
+            }
         }
         c.tint(17., footer - 7., right - 34., 1., 0., c.fg, 0.1);
         c.fill(16., footer + 3., 63., 28., 12., soft);
@@ -1047,7 +1093,12 @@ impl Panel {
         } else if self.kind != 0 {
             format!("{} · {} 项", CATEGORIES[self.kind].0, self.filtered.len())
         } else if self.bin() {
-            format!("共 {} 项", self.filtered.len())
+            let total: u64 = self.filtered.iter().map(|&i| self.items[i].size).sum();
+            if total > 0 {
+                format!("共 {} 项  ·  {}", self.filtered.len(), size(total))
+            } else {
+                format!("共 {} 项", self.filtered.len())
+            }
         } else if v.scroll && self.filtered.len() > v.capacity() {
             format!(
                 "{}–{} / {} 项  ·  拖入{}",
@@ -1086,14 +1137,7 @@ impl Panel {
     }
 
     fn error(&self, text: &str) {
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(text),
-                w!("YukiDesk"),
-                MB_ICONWARNING | MB_OK,
-            );
-        }
+        crate::os::notice(self.hwnd, text);
     }
     fn open(&mut self, i: usize, settings: &mut Value) -> bool {
         if self.bin() {
@@ -1111,6 +1155,27 @@ impl Panel {
 
     pub fn take_open(&mut self) -> Option<(String, bool)> {
         self.open_request.take()
+    }
+    pub fn take_quicklook(&mut self) -> Option<String> {
+        self.quicklook_request.take()
+    }
+    pub fn take_shelf_add(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shelf_add)
+    }
+    fn create_new_folder(&mut self) {
+        if self.bin() {
+            return;
+        }
+        let base = std::path::Path::new(&self.path);
+        let mut name = "新建文件夹".to_owned();
+        let mut n = 2u32;
+        while base.join(&name).exists() && n < 999 {
+            name = format!("新建文件夹 ({n})");
+            n += 1;
+        }
+        if std::fs::create_dir(base.join(&name)).is_ok() {
+            let _ = self.jobs.send(Job::Reload);
+        }
     }
 
     fn targets(&self, index: Option<usize>) -> Vec<&Item> {
@@ -1154,7 +1219,16 @@ impl Panel {
         self.rename = Some((i, self.items[i].name.clone()));
     }
     fn preview(&mut self, i: usize) {
-        if self.items[i].folder || self.bin() {
+        if self.items[i].folder {
+            return;
+        }
+        let path = self.items[i].path.clone();
+        if !self.bin() && !path.is_empty() && std::path::Path::new(&path).exists() {
+            self.focus = Some(i);
+            self.quicklook_request = Some(path);
+            return;
+        }
+        if self.bin() {
             return;
         }
         self.preview = Some(i);
@@ -1229,6 +1303,9 @@ impl Panel {
             self.anchor = Some(i);
             if !self.selected.insert(i) {
                 self.selected.remove(&i);
+                if self.selected.is_empty() {
+                    self.selecting = false;
+                }
             }
         }
         self.focus = Some(i);
@@ -1287,6 +1364,11 @@ impl Panel {
                     self.select(i, shift, ctrl);
                 } else if self.bin() {
                     self.focus = Some(i);
+                } else if settings["SingleClickSelect"] == true {
+                    self.focus = Some(i);
+                    self.selected.clear();
+                    self.selected.insert(i);
+                    self.anchor = Some(i);
                 } else {
                     return self.open(i, settings);
                 }
@@ -1333,10 +1415,19 @@ impl Panel {
                     }
                 }
                 VK_RETURN => {
-                    if let Some((i, name)) = &self.rename {
-                        if shell::rename(self.hwnd, &self.items[*i], name).is_err() {
+                    if let Some((i, name)) = self.rename.clone() {
+                        let old_lower = self.items[i].name.to_lowercase();
+                        if shell::rename(self.hwnd, &self.items[i], &name).is_err() {
                             self.error("无法重命名，请检查名称或权限。");
                         } else {
+                            // 若被重命名项目已置顶，同步更新置顶列表防止置顶丢失。
+                            if self.pins.remove(&old_lower) {
+                                let new_lower = name.to_lowercase();
+                                self.pins.insert(new_lower);
+                                let mut list: Vec<_> = self.pins.iter().cloned().collect();
+                                list.sort();
+                                safe_view(settings, &self.path)["Pinned"] = json!(list);
+                            }
                             self.rename = None;
                             self.typing = false;
                             let _ = self.jobs.send(Job::Reload);
@@ -1386,7 +1477,7 @@ impl Panel {
         // 滚动后悬停项可能不在选择内，键盘批处理始终作用于已选项目。
         let target = index.filter(|_| self.selected.is_empty());
         match key {
-            VK_ESCAPE if self.selecting => {
+            VK_ESCAPE if self.selecting || !self.selected.is_empty() => {
                 self.selecting = false;
                 self.selected.clear();
                 self.anchor = None;
@@ -1398,6 +1489,24 @@ impl Panel {
             VK_A if ctrl => {
                 self.selecting = true;
                 self.selected = self.filtered.iter().copied().collect();
+            }
+            VK_C if ctrl && pressed(VK_SHIFT) => {
+                let paths: Vec<String> = self
+                    .targets(target)
+                    .into_iter()
+                    .map(|it| it.path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    crate::os::copy_text(self.hwnd, &paths.join("\r\n"));
+                }
+            }
+            VK_N if ctrl && pressed(VK_SHIFT) && !self.bin() => self.create_new_folder(),
+            VK_S if ctrl && pressed(VK_SHIFT) && !self.bin() => {
+                self.shelf_add = self
+                    .targets(target)
+                    .into_iter()
+                    .map(|it| it.path.clone())
+                    .collect();
             }
             VK_C if ctrl => self.command("copy", target),
             VK_X if ctrl && !self.bin() => self.command("cut", target),
@@ -1446,6 +1555,21 @@ impl Panel {
                         .min(last),
                 };
                 self.focus = self.filtered.get(next).copied();
+                if pressed(VK_SHIFT) {
+                    if let Some(item_idx) = self.focus {
+                        self.selecting = true;
+                        self.selected.insert(item_idx);
+                    }
+                } else if !self.selecting && !self.selected.is_empty() {
+                    // 单击选中模式或非多选态下用方向键移动焦点时同步更新单选目标，避免误删旧项。
+                    self.selected.clear();
+                    if let Some(item_idx) = self.focus {
+                        if settings["SingleClickSelect"] == true {
+                            self.selected.insert(item_idx);
+                            self.anchor = Some(item_idx);
+                        }
+                    }
+                }
                 self.hover = Control::None;
                 self.viewport.reveal(next);
             }
@@ -1563,10 +1687,18 @@ impl Panel {
                 }
             }
             WM_LBUTTONDBLCLK => {
-                if self.bin()
-                    && let Control::Item(i) = at
-                {
-                    self.command("undelete", Some(i));
+                if let Control::Item(i) = at {
+                    if self.bin() {
+                        self.command("undelete", Some(i));
+                    } else if settings["SingleClickSelect"] == true {
+                        return self.open(i, settings);
+                    }
+                }
+            }
+            WM_XBUTTONUP => {
+                // 鼠标侧键后退直接返回上级目录
+                if ((w.0 >> 16) & 0xFFFF) == 1 {
+                    return self.up(settings);
                 }
             }
             WM_LBUTTONUP => {
@@ -1613,8 +1745,12 @@ impl Panel {
                     self.hover = self.hit(x, y);
                 }
             }
-            WM_KEYDOWN if self.key(VIRTUAL_KEY(w.0 as u16), settings) => return true,
-            WM_CHAR => self.character(w.0 as u16, settings),
+            WM_IME_STARTCOMPOSITION => self.composing = true,
+            WM_IME_ENDCOMPOSITION => self.composing = false,
+            WM_KEYDOWN if !self.composing && self.key(VIRTUAL_KEY(w.0 as u16), settings) => {
+                return true;
+            }
+            WM_CHAR | WM_IME_CHAR => self.character(w.0 as u16, settings),
             _ => {}
         }
         // 从按下到抬起（或菜单关闭）保持同一帧，避免点击过程中换成另一项。
