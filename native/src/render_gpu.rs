@@ -426,7 +426,7 @@ fn compile_shader(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob>
     blob.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-/// 枚举 DXGI 显卡并优先选择核显/低功耗集成显卡，避免双显卡本常驻唤醒独显。
+/// 枚举 DXGI 显卡并优先选择实际连接主显示器的硬件适配器（笔记本双显卡自动命中核显，台式独显直连自动命中独显，避开虚拟/无屏适配器）。
 fn pick_preferred_adapter() -> Option<(IDXGIAdapter1, String, bool)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -446,16 +446,42 @@ fn pick_preferred_adapter() -> Option<(IDXGIAdapter1, String, bool)> {
                 .position(|&c| c == 0)
                 .unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]);
+            let lower = name.to_ascii_lowercase();
+            let virtual_hint = lower.contains("virtual")
+                || lower.contains("gameviewer")
+                || lower.contains("parsec")
+                || lower.contains("idd")
+                || lower.contains("basic render");
+            let mut has_output = false;
+            let mut has_primary = false;
+            for oi in 0..8 {
+                let Ok(out) = adapter.EnumOutputs(oi) else {
+                    break;
+                };
+                has_output = true;
+                if let Ok(od) = out.GetDesc()
+                    && od.AttachedToDesktop.as_bool()
+                    && od.DesktopCoordinates.left == 0
+                    && od.DesktopCoordinates.top == 0
+                {
+                    has_primary = true;
+                    break;
+                }
+            }
             let dedicated_mb = desc.DedicatedVideoMemory / (1024 * 1024);
-            let is_igpu = desc.VendorId == 0x8086 || dedicated_mb < 1024;
-            // 核显优先得分 100（Intel 核显 110），独显得分 50。
-            let score = if desc.VendorId == 0x8086 && dedicated_mb < 2048 {
-                110
+            let is_igpu = !virtual_hint && (desc.VendorId == 0x8086 || dedicated_mb < 1024);
+            let mut score = if virtual_hint {
+                10u32
             } else if is_igpu {
                 100
             } else {
-                50
+                70
             };
+            if has_primary {
+                score += 200;
+            } else if has_output {
+                score += 80;
+            }
             if best.as_ref().is_none_or(|(s, ..)| score > *s) {
                 best = Some((score, adapter, name, is_igpu));
             }
@@ -1160,7 +1186,8 @@ impl GpuEngine {
             self.ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
 
             let hr = surface.swapchain.Present(0, Default::default());
-            if hr.is_err() {
+            // DXGI_STATUS_OCCLUDED (0x087A0001) 在锁屏或全屏独占时属正常状态，不应摧毁 SwapChain。
+            if hr.is_err() && hr.0 != 0x087A_0001u32 as i32 {
                 return Err(windows::core::Error::from(hr));
             }
             if let Some(dcomp) = &self.dcomp {
@@ -1572,6 +1599,15 @@ pub fn backend_status() -> String {
         format!("{mode} ({})", e.adapter_name)
     })
     .unwrap_or_else(|| "Software Direct2D Fallback".into())
+}
+
+/// 主动重置线程局部 GPU 引擎与 DirectComposition 设备（供异常恢复后彻底重建）。
+pub fn reset_engine() {
+    let _ = GPU_ENGINE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
 }
 
 /// 在 `OleUninitialize()` 之前显式释放全部线程局部 D3D11 / DirectComposition COM 资源。

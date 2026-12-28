@@ -51,6 +51,10 @@ fn local(r: RECT, b: RECT) -> RECT {
     }
 }
 
+fn is_all_black(pixels: &[Pixel]) -> bool {
+    pixels.is_empty() || !pixels.iter().any(|p| (p[0] | p[1] | p[2]) != 0)
+}
+
 #[derive(Default)]
 pub(super) struct Source {
     pub pixels: Vec<Pixel>,
@@ -85,34 +89,43 @@ impl Source {
         // 短时面板只读当前矩形，避免快速划过目录时反复创建整屏 DXGI 复制会话。
         if spec.mode == Mode::Panel && self.gdi_capture(spec).is_ok() {
             // 部分合成器对排除捕获的窗口返回黑色，退回壁纸，避免闪黑。
-            if self.pixels.iter().any(|p| p[0] | p[1] | p[2] != 0) {
+            if !is_all_black(&self.pixels) {
                 return false;
             }
+            self.pixels.clear();
         }
         if spec.mode == Mode::Screen {
             if self.desktop.is_none()
                 && self
                     .failed
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
             {
                 self.desktop = Desktop::new(spec.area).ok();
                 if self.desktop.is_none() {
                     self.failed = Some(Instant::now())
                 }
             }
+            let mut dxgi_waiting = false;
             if let Some(desktop) = &mut self.desktop {
                 match desktop.capture(spec, &mut self.pixels) {
                     Ok(()) if !self.pixels.is_empty() => return false,
-                    Ok(()) => (),
+                    Ok(()) => {
+                        dxgi_waiting = true;
+                    }
                     Err(_) => {
                         self.desktop = None;
                         self.failed = Some(Instant::now())
                     }
                 }
             }
-            if self.gdi_capture(spec).is_ok() {
-                return false;
+            // GDI BitBlt 对带 WDA_EXCLUDEFROMCAPTURE 的 DComp 窗口下方区域常返回全黑，
+            // 必须严格拦截全黑帧并退回壁纸，绝不把纯黑送入液态玻璃导致顶栏黑底。
+            if self.gdi_capture(spec).is_ok() && !is_all_black(&self.pixels) {
+                return dxgi_waiting;
             }
+            self.pixels.clear();
+            let fading = self.wallpaper.read(spec, &mut self.pixels);
+            return dxgi_waiting || fading;
         }
         let fading = self.wallpaper.read(spec, &mut self.pixels);
         if spec.mode == Mode::Windows {
@@ -401,7 +414,8 @@ impl Desktop {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            if let Err(e) = self.dup.AcquireNextFrame(0, &mut info, &mut resource) {
+            let timeout_ms = if self.first { 16 } else { 0 };
+            if let Err(e) = self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
                 return if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     Ok(())
                 } else {
@@ -743,5 +757,11 @@ mod tests {
                 bottom: 100
             }
         );
+    }
+    #[test]
+    fn detects_all_black_capture_without_rejecting_dark_wallpaper() {
+        assert!(is_all_black(&[]));
+        assert!(is_all_black(&[[0, 0, 0, 255]; 16]));
+        assert!(!is_all_black(&[[0, 0, 0, 255], [1, 0, 0, 255]]));
     }
 }

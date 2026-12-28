@@ -203,7 +203,7 @@ impl App {
                 return;
             }
         } else {
-            if !unsafe { IsWindowVisible(self.panel).as_bool() } {
+            if !self.store.isolated && !unsafe { IsWindowVisible(self.panel).as_bool() } {
                 self.finish_file_menu();
                 return;
             }

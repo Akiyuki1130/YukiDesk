@@ -1,3 +1,24 @@
+# YukiDesk 3.1.1
+
+YukiDesk 3.1.1 是面向 3.1.0 硬件合成（DirectComposition）与液态玻璃视觉体验的关键稳定性与渲染修复版本，建议所有 3.1.0 用户直接覆盖升级。
+
+## 稳定性与液态玻璃核心修复
+
+- **根治顶栏偶发卡死（单核满载）与无响应**：将 `WS_EX_NOREDIRECTIONBITMAP` DirectComposition 顶栏窗口的 `WM_PAINT` 处理由 `ValidateRect` 改为标准 `BeginPaint` / `EndPaint`，彻底清除 Windows 内核 `WFINTERNALPAINT` 脏标记，避免系统合成无限 `WM_PAINT` 饿死 `WM_TIMER` 与悬停/点击响应。
+- **彻底杜绝液态玻璃背景突然变黑**：
+  - 在 `Mode::Screen` 捕获路径下，为回退 GDI `BitBlt` 补齐全黑帧拦截（`is_all_black`）并退回缓存壁纸，同时放宽 DXGI 首帧等待至 `16ms`、失败重建退避缩短至 `2s`，防止 `WDA_EXCLUDEFROMCAPTURE` 下拍出全黑帧把顶栏染黑。
+  - 45 秒遮挡休眠改用轻量 `Glass::sleep()`，仅释放后台采集线程与临时缓冲，保留窗口捕获亲和力与末帧底图，消除解除遮挡瞬间闪黑及反复翻转亲和力触发 DWM 异常重绘。
+  - 优化多显卡/虚拟显示器适配器挑选逻辑（优先连接主显示器的物理显卡，规避虚拟显示驱动），`Present` 宽容锁屏/全屏独占下的 `DXGI_STATUS_OCCLUDED` 状态，异常时自动重置 D3D11/DirectComposition 引擎并带 500ms 退避自愈。
+
+## 媒体胶囊视觉与隔离校验修复
+
+- **修复媒体胶囊跑马灯滚动时的方形遮罩异常**：移除原先在文字裁剪框两端绘制的 `bg_hint` 直角矩形渐变补丁，改用 Direct2D `PushLayer` + `opacityBrush` 真透明度遮罩层对文字自身 alpha 做两端平滑羽化（随滚动偏移 `0 → 14px` 动态展开），使滚动文字无缝溶入清透液态玻璃，完全不再出现只覆盖文字区域的方形阴影块。
+- **修复隔离冒烟校验右键浮窗守卫**：在 `sync_file_menu` 的宿主面板可见性检查中放行隔离测试模式，保证 `--smoke` 全链路校验稳定通过。
+
+## 安装与升级
+
+已安装 2.x / 3.0.x / 3.1.0 的用户可直接通过「设置 → 关于 → 检查更新」或运行 `YukiDesk-Setup-x64-3.1.1.exe` 原地覆盖升级，保留原有配置与小文件夹；亦提供免安装绿色便携包 `YukiDesk-Portable-x64-3.1.1.zip` 与 `SHA256SUMS-3.1.1-x64.txt` 校验文件。
+
 # YukiDesk 3.1.0
 
 YukiDesk 3.1.0 是一次跨越渲染引擎、设计系统、多屏生态、生产力套件与低功耗架构的大体量更新。安装包仍保持单文件零依赖，可直接覆盖升级旧版并保留现有配置与小文件夹。

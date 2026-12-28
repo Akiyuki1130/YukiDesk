@@ -664,6 +664,17 @@ impl Glass {
         self.idle = 0;
         self.cache.get_mut().clear();
     }
+    /// 遮挡/锁屏休眠时释放后台采集线程与临时缓冲，但保留 `WDA_EXCLUDEFROMCAPTURE` 与末帧底图，
+    /// 避免解除遮挡瞬间闪黑及反复切换亲和力触发 DWM 异常重绘。
+    pub fn sleep(&mut self) {
+        self.worker = None;
+        self.pending = false;
+        self.next = None;
+        self.idle = 0;
+        self.waiting = false;
+        self.recycle = Frame::default();
+        self.cache.get_mut().clear();
+    }
     /// 顶栏或面板玻璃采样；`use_dcomp_batch` 仅在确实走 DComp GPU 批量路径时跳过后台 CPU 模糊。
     pub fn sample(&mut self, hwnd: HWND, p: POINT, c: &Canvas, s: &Value, panel: bool) -> bool {
         self.sample_with_batch(hwnd, p, c, s, panel, false)

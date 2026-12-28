@@ -806,6 +806,89 @@ impl Canvas {
     pub fn pop_rounded_clip(&self) {
         unsafe { self.rt.PopLayer() }
     }
+    /// 开启水平两侧透明度羽化层（通过 `opacityBrush` 仅衰减层内前景文字自身 alpha，不在透明玻璃上绘制矩形色块）。
+    pub fn push_horizontal_fade_layer(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        left_fade: f32,
+        right_fade: f32,
+    ) -> bool {
+        let lf = left_fade.clamp(0., w * 0.49);
+        let rf = right_fade.clamp(0., w * 0.49);
+        if w <= 0. || h <= 0. || (lf <= 0.01 && rf <= 0.01) {
+            return false;
+        }
+        let mut stops = Vec::with_capacity(4);
+        if lf > 0.01 {
+            stops.push(D2D1_GRADIENT_STOP {
+                position: 0.,
+                color: color(0xffffff, 0.),
+            });
+            stops.push(D2D1_GRADIENT_STOP {
+                position: (lf / w).clamp(0.001, 0.49),
+                color: color(0xffffff, 1.),
+            });
+        } else {
+            stops.push(D2D1_GRADIENT_STOP {
+                position: 0.,
+                color: color(0xffffff, 1.),
+            });
+        }
+        if rf > 0.01 {
+            stops.push(D2D1_GRADIENT_STOP {
+                position: (1. - rf / w).clamp(0.51, 0.999),
+                color: color(0xffffff, 1.),
+            });
+            stops.push(D2D1_GRADIENT_STOP {
+                position: 1.,
+                color: color(0xffffff, 0.),
+            });
+        } else {
+            stops.push(D2D1_GRADIENT_STOP {
+                position: 1.,
+                color: color(0xffffff, 1.),
+            });
+        }
+        unsafe {
+            let Ok(coll) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return false;
+            };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: x, Y: y },
+                    endPoint: Vector2 { X: x + w, Y: y },
+                },
+                None,
+                &coll,
+            ) else {
+                return false;
+            };
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect(x, y, w, h),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(brush.into())),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, None);
+            let mut params = params;
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+            true
+        }
+    }
+    pub fn pop_layer(&self) {
+        unsafe { self.rt.PopLayer() }
+    }
     pub fn fill_linear_gradient(
         &self,
         x: f32,

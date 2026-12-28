@@ -131,12 +131,10 @@ impl Song {
         c: &Canvas,
         p: &Pill,
         fg: u32,
-        bg_hint: u32,
         bar_y: f32,
         pill_h: f32,
         y_off: f32,
         animate: bool,
-        glass: bool,
     ) {
         let x = p.x;
         let thumb_y = bar_y + (pill_h - 24.) * 0.5 + y_off;
@@ -158,6 +156,23 @@ impl Song {
         let clip_y = bar_y + 2.;
         let clip_h = (pill_h - 4.).max(16.);
         c.clip(x + MEDIA_LEFT, clip_y, width, clip_h);
+        // 长标题跑马灯使用 Direct2D 透明度遮罩层对文字自身做两端平滑羽化，
+        // 绝不在透明液态玻璃上绘制 bg_hint 矩形渐变补丁。
+        let faded = if animate && self.width > width + 1. {
+            let fade_w = 14f32.min(width * 0.22);
+            let left_fade = self.offset.clamp(0., fade_w);
+            let right_fade = (self.width - width - self.offset).clamp(0., fade_w);
+            c.push_horizontal_fade_layer(
+                x + MEDIA_LEFT,
+                clip_y,
+                width,
+                clip_h,
+                left_fade,
+                right_fade,
+            )
+        } else {
+            false
+        };
         let extent = if animate {
             self.width.max(width) + 3.
         } else {
@@ -173,35 +188,8 @@ impl Song {
             fg,
             false,
         );
-        // 长标题跑马灯两侧添加羽化渐隐；玻璃材质下降低遮罩不透明度避免纯色补丁。
-        if animate && self.width > width + 1. {
-            let fade_w = 12f32.min(width * 0.2);
-            let peak = if glass { 0.42 } else { 0.88 };
-            if self.offset > 0.5 {
-                c.fill_linear_gradient(
-                    x + MEDIA_LEFT,
-                    clip_y,
-                    fade_w,
-                    clip_h,
-                    0.,
-                    (x + MEDIA_LEFT, 0.),
-                    (x + MEDIA_LEFT + fade_w, 0.),
-                    &[(0., bg_hint, peak), (1., bg_hint, 0.)],
-                );
-            }
-            if self.offset + width < self.width - 0.5 {
-                let rx = x + MEDIA_LEFT + width - fade_w;
-                c.fill_linear_gradient(
-                    rx,
-                    clip_y,
-                    fade_w,
-                    clip_h,
-                    0.,
-                    (rx, 0.),
-                    (rx + fade_w, 0.),
-                    &[(0., bg_hint, 0.), (1., bg_hint, peak)],
-                );
-            }
+        if faded {
+            c.pop_layer();
         }
         c.unclip();
     }
@@ -275,10 +263,8 @@ impl NowPlaying {
         c: &Canvas,
         p: &Pill,
         fg: u32,
-        bg_hint: u32,
         bar_y: f32,
         pill_h: f32,
-        glass: bool,
         a: &audio::Snapshot,
         duration: Duration,
     ) {
@@ -303,7 +289,7 @@ impl NowPlaying {
         {
             let t = elapsed.as_secs_f32() / duration.as_secs_f32();
             y_off = slide * (1. - t * t * (3. - 2. * t));
-            old.draw(c, p, fg, bg_hint, bar_y, pill_h, y_off - slide, true, glass);
+            old.draw(c, p, fg, bar_y, pill_h, y_off - slide, true);
             self.animating = true;
         } else {
             self.previous = None
@@ -320,7 +306,7 @@ impl NowPlaying {
             }
         }
         self.current
-            .draw(c, p, fg, bg_hint, bar_y, pill_h, y_off, self.enabled, glass);
+            .draw(c, p, fg, bar_y, pill_h, y_off, self.enabled);
         c.unclip();
         // 音乐胶囊底边 2px 专辑主色进度微光条（随密度自适应底部位置，绝不掉出胶囊外）
         if a.duration > 0.5 && a.position >= 0. {
@@ -990,15 +976,6 @@ pub fn paint_with_music_batch(
                 )
             }
         }
-        let bg_hint = if dark.is_some() {
-            if dark.unwrap_or(true) {
-                0x1b1a20
-            } else {
-                0xf4efe9
-            }
-        } else {
-            s.rgb("ThemeColor")
-        };
         let mut fg = s.rgb("ThemeTextColor");
         if s.yes("FollowCapsuleBackground") {
             let base = s.rgb("ThemeColor");
@@ -1157,10 +1134,8 @@ pub fn paint_with_music_batch(
                     c,
                     p,
                     fg,
-                    bg_hint,
                     y,
                     pill_h,
-                    glass,
                     a,
                     Duration::from_millis(s.num("AnimationDurationMs").clamp(0, 1200) as u64),
                 );
@@ -1342,6 +1317,59 @@ mod tests {
                 assert!(pair[0].x + pair[0].width <= pair[1].x)
             }
             assert!(p.last().is_none_or(|x| x.x + x.width <= w as f32));
+        }
+    }
+    #[test]
+    fn marquee_fade_preserves_transparent_glass_backdrop() {
+        for dpi in [1.0f32, 1.5] {
+            let w_px = (320. * dpi).round() as i32;
+            let h_px = (46. * dpi).round() as i32;
+            let canvas = Canvas::new(w_px, h_px, dpi).unwrap();
+            let audio = audio::Snapshot {
+                has_session: true,
+                playing: true,
+                track: 1,
+                title: "丑橘 - 夜踊Yoodori/洛天依Official 用于校验跑马灯透明羽化的超长歌名".into(),
+                ..Default::default()
+            };
+            let p = Pill {
+                id: "music",
+                name: audio.title.clone(),
+                path: String::new(),
+                x: 20.,
+                width: MEDIA_MAX_WIDTH,
+                zone: 2,
+                keep: false,
+            };
+            let mut song = Song::new(&canvas, &p, &audio);
+            song.offset = 30.0;
+            canvas.start();
+            song.draw(&canvas, &p, 0xffffff, 4., 38., 0., true);
+            canvas.end().unwrap();
+            let bytes = canvas.dib.bytes();
+            let stride = w_px as usize;
+            let left_px = ((p.x + MEDIA_LEFT) * dpi).floor() as usize;
+            let right_px = ((p.x + p.width - 13.) * dpi).ceil() as usize;
+            // 文字上下方的空白玻璃区域（y=7 和 y=38 DIP）必须保持完全透明，严禁残留矩形遮罩色块。
+            for dip_y in [7.0f32, 38.0] {
+                let py = (dip_y * dpi).round() as usize;
+                for px in left_px..right_px {
+                    let a = bytes[(py * stride + px) * 4 + 3];
+                    assert_eq!(
+                        a, 0,
+                        "dpi={dpi} y={dip_y} x={px} 处残留非零遮罩像素 alpha={a}"
+                    );
+                }
+            }
+            // 文字中线仍需正常绘制高不透明度字形。
+            let mid_y = (23.0 * dpi).round() as usize;
+            let mid_left = ((p.x + MEDIA_LEFT + 20.) * dpi).round() as usize;
+            let mid_right = ((p.x + p.width - 33.) * dpi).round() as usize;
+            let max_alpha = (mid_left..mid_right)
+                .map(|px| bytes[(mid_y * stride + px) * 4 + 3])
+                .max()
+                .unwrap_or(0);
+            assert!(max_alpha >= 200, "dpi={dpi} 文字主体应清晰可见: max_alpha={max_alpha}");
         }
     }
 }

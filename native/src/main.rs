@@ -381,7 +381,9 @@ struct App {
     scene_hidden: bool,
     music_bar: bar::MusicBarState,
     canvas: Canvas,
+    use_dcomp_bar: bool,
     bar_dcomp: Option<render_gpu::DCompSurface>,
+    dcomp_retry: Option<Instant>,
     popup: Option<Canvas>,
     view: Option<Canvas>,
     prefs_motion: Option<window_motion::WindowMotion>,
@@ -546,7 +548,9 @@ impl App {
             scene_hidden: false,
             music_bar: bar::MusicBarState::default(),
             canvas: Canvas::new(1, 1, 1.)?,
+            use_dcomp_bar,
             bar_dcomp,
+            dcomp_retry: None,
             popup: None,
             view: None,
             prefs_motion: None,
@@ -773,7 +777,9 @@ impl App {
         self.deep_slept = deep_sleep;
         let on = !deep_sleep && !all_covered;
         if deep_sleep {
-            self.glass = Default::default();
+            // 休眠仅释放后台采集线程与暂存缓存，保留 WDA_EXCLUDEFROMCAPTURE 与末帧底图，
+            // 避免在 WS_EX_NOREDIRECTIONBITMAP 窗口上反复开关亲和力引发 DWM 黑闪或重绘风暴。
+            self.glass.sleep();
             self.multi.release_all_glass();
             if !self.panel_open() {
                 self.popup = None;
@@ -854,9 +860,9 @@ impl App {
             let b = os::bounds(self.bar);
             if b.left != r.left
                 || b.top != r.top
-                || (self.bar_dcomp.is_some() && ((b.right - b.left) != w || (b.bottom - b.top) != h))
+                || (self.use_dcomp_bar && ((b.right - b.left) != w || (b.bottom - b.top) != h))
             {
-                let flags = if self.bar_dcomp.is_some() {
+                let flags = if self.use_dcomp_bar {
                     SWP_NOZORDER | SWP_NOACTIVATE
                 } else {
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
@@ -1043,27 +1049,10 @@ impl App {
                 panels::feedback(c, &self.target);
                 if let Err(e) = c.end() {
                     log(e);
-                } else if let Some(surface) = self.bar_dcomp.as_mut() {
-                    let src = self.glass.gpu_frame_source(&self.s);
-                    let (fk, sharp_opt) = match src {
-                        Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
-                        None => (0, None),
-                    };
-                    let bar_bg = bar::dcomp_bar_bg_premul(&self.s);
-                    let res = render_gpu::with_engine(|eng| {
-                        eng.present_dcomp_bar(
-                            surface,
-                            fk,
-                            sharp_opt,
-                            &gpu_batch,
-                            bar_bg,
-                            c.dib.bytes(),
-                            c.dib.size.cx as u32,
-                            c.dib.size.cy as u32,
-                        )
-                    });
-                    if matches!(res, Some(Err(_)) | None) {
-                        self.bar_dcomp = None;
+                } else if self.use_dcomp_bar {
+                    if self.bar_dcomp.is_none()
+                        && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
+                    {
                         self.bar_dcomp = render_gpu::with_engine(|eng| {
                             eng.create_dcomp_surface(
                                 self.bar,
@@ -1073,7 +1062,50 @@ impl App {
                             .ok()
                         })
                         .flatten();
-                        self.dirty = true;
+                        if self.bar_dcomp.is_none() {
+                            self.dcomp_retry = Some(Instant::now() + ms(500));
+                        } else {
+                            self.dcomp_retry = None;
+                        }
+                    }
+                    if let Some(surface) = self.bar_dcomp.as_mut() {
+                        let src = self.glass.gpu_frame_source(&self.s);
+                        let (fk, sharp_opt) = match src {
+                            Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
+                            None => (0, None),
+                        };
+                        let bar_bg = bar::dcomp_bar_bg_premul(&self.s);
+                        let res = render_gpu::with_engine(|eng| {
+                            eng.present_dcomp_bar(
+                                surface,
+                                fk,
+                                sharp_opt,
+                                &gpu_batch,
+                                bar_bg,
+                                c.dib.bytes(),
+                                c.dib.size.cx as u32,
+                                c.dib.size.cy as u32,
+                            )
+                        });
+                        if matches!(res, Some(Err(_)) | None) {
+                            self.bar_dcomp = None;
+                            render_gpu::reset_engine();
+                            self.bar_dcomp = render_gpu::with_engine(|eng| {
+                                eng.create_dcomp_surface(
+                                    self.bar,
+                                    c.dib.size.cx as u32,
+                                    c.dib.size.cy as u32,
+                                )
+                                .ok()
+                            })
+                            .flatten();
+                            if self.bar_dcomp.is_none() {
+                                self.dcomp_retry = Some(Instant::now() + ms(500));
+                            } else {
+                                self.dcomp_retry = None;
+                                self.dirty = true;
+                            }
+                        }
                     }
                 } else {
                     let point = POINT {
@@ -1409,10 +1441,24 @@ impl App {
     fn event(&mut self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         unsafe {
             if msg == WM_PAINT {
-                let _ = ValidateRect(Some(hwnd), None);
+                // 必须使用 BeginPaint/EndPaint 而非 ValidateRect：对 WS_EX_NOREDIRECTIONBITMAP 窗口，
+                // ValidateRect 不会清除内核 WFINTERNALPAINT 标志，会导致 GetMessageW 无限合成 WM_PAINT
+                // 吃满单核并彻底饿死低优先级的 WM_TIMER！
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
                 if hwnd == self.panel && self.panel_open() {
                     self.panel_dirty = true;
                     self.schedule()
+                } else if hwnd == self.bar && self.use_dcomp_bar && self.bar_dcomp.is_none() {
+                    self.dirty = true;
+                    self.schedule();
+                } else if let Some(sb) = self.multi.find_mut(hwnd)
+                    && sb.use_dcomp
+                    && sb.dcomp.is_none()
+                {
+                    sb.dirty = true;
+                    self.schedule();
                 }
                 return true;
             }

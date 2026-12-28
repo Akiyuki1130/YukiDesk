@@ -24,7 +24,9 @@ pub struct SecondaryBar {
     pub device: String,
     pub screen: RECT,
     pub canvas: Canvas,
+    pub use_dcomp: bool,
     pub dcomp: Option<crate::render_gpu::DCompSurface>,
+    dcomp_retry: Option<Instant>,
     pub glass: Glass,
     pub music: bar::MusicBarState,
     pub pills: Vec<bar::Pill>,
@@ -93,7 +95,9 @@ impl SecondaryBar {
             device,
             screen,
             canvas: Canvas::new(1, 1, 1.)?,
+            use_dcomp,
             dcomp,
+            dcomp_retry: None,
             glass: Glass::default(),
             music: bar::MusicBarState::default(),
             pills: Vec::new(),
@@ -238,30 +242,10 @@ impl SecondaryBar {
             use_dcomp.then_some(&mut batch),
         );
         if c.end().is_ok() {
-            if let Some(surface) = self.dcomp.as_mut() {
-                let src = self.glass.gpu_frame_source(s);
-                let (fk, sharp_opt) = match src {
-                    Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
-                    None => (0, None),
-                };
-                let bar_bg = bar::dcomp_bar_bg_premul(s);
-                let ok = crate::render_gpu::with_engine(|eng| {
-                    eng.present_dcomp_bar(
-                        surface,
-                        fk,
-                        sharp_opt,
-                        &batch,
-                        bar_bg,
-                        c.dib.bytes(),
-                        c.dib.size.cx as u32,
-                        c.dib.size.cy as u32,
-                    )
-                    .is_ok()
-                })
-                .unwrap_or(false);
-                if !ok {
-                    // 必须先释放旧 IDCompositionTarget 再重建，否则 CreateTargetForHwnd 必报 ALREADY_COMPOSED。
-                    self.dcomp = None;
+            if self.use_dcomp {
+                if self.dcomp.is_none()
+                    && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
+                {
                     self.dcomp = crate::render_gpu::with_engine(|eng| {
                         eng.create_dcomp_surface(
                             self.hwnd,
@@ -271,7 +255,53 @@ impl SecondaryBar {
                         .ok()
                     })
                     .flatten();
-                    self.dirty = true;
+                    if self.dcomp.is_none() {
+                        self.dcomp_retry = Some(Instant::now() + Duration::from_millis(500));
+                    } else {
+                        self.dcomp_retry = None;
+                    }
+                }
+                if let Some(surface) = self.dcomp.as_mut() {
+                    let src = self.glass.gpu_frame_source(s);
+                    let (fk, sharp_opt) = match src {
+                        Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
+                        None => (0, None),
+                    };
+                    let bar_bg = bar::dcomp_bar_bg_premul(s);
+                    let ok = crate::render_gpu::with_engine(|eng| {
+                        eng.present_dcomp_bar(
+                            surface,
+                            fk,
+                            sharp_opt,
+                            &batch,
+                            bar_bg,
+                            c.dib.bytes(),
+                            c.dib.size.cx as u32,
+                            c.dib.size.cy as u32,
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                    if !ok {
+                        // 必须先释放旧 IDCompositionTarget 再重建，否则 CreateTargetForHwnd 必报 ALREADY_COMPOSED。
+                        self.dcomp = None;
+                        crate::render_gpu::reset_engine();
+                        self.dcomp = crate::render_gpu::with_engine(|eng| {
+                            eng.create_dcomp_surface(
+                                self.hwnd,
+                                c.dib.size.cx as u32,
+                                c.dib.size.cy as u32,
+                            )
+                            .ok()
+                        })
+                        .flatten();
+                        if self.dcomp.is_none() {
+                            self.dcomp_retry = Some(Instant::now() + Duration::from_millis(500));
+                        } else {
+                            self.dcomp_retry = None;
+                            self.dirty = true;
+                        }
+                    }
                 }
             } else {
                 let pt = POINT {
@@ -388,7 +418,7 @@ impl MultiBar {
                     .covered_since
                     .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(45))
                 {
-                    b.glass = Glass::default();
+                    b.glass.sleep();
                 }
             }
             if !b.covered && use_glass {
@@ -452,7 +482,7 @@ impl MultiBar {
 
     pub fn release_all_glass(&mut self) {
         for b in &mut self.bars {
-            b.glass = Glass::default();
+            b.glass.sleep();
         }
     }
 
