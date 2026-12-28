@@ -199,14 +199,18 @@ pub fn folders(settings: &Value) -> Vec<String> {
             .flatten()
             .filter(|entry| {
                 // 仅过滤隐藏目录（如 $RECYCLE.BIN / System Volume Information 均带 HIDDEN）；
-                // 绝不误杀仅含 FILE_ATTRIBUTE_SYSTEM 的正常可见文件夹（如自定义图标 / desktop.ini / 特殊目录）。
-                let visible = entry
-                    .metadata()
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 == 0);
-                visible
-                    && entry
-                        .file_type()
-                        .is_ok_and(|kind| kind.is_dir() || entry.path().is_dir())
+                // 绝不误杀仅含 FILE_ATTRIBUTE_SYSTEM 的正常可见文件夹（如自定义图标 / desktop.ini / 特殊目录），
+                // 且遇到云盘占位或重解析点 metadata 临时失败时不静默丢弃可见目录。
+                let attrs = fs::symlink_metadata(entry.path())
+                    .or_else(|_| entry.metadata())
+                    .ok()
+                    .map(|m| m.file_attributes());
+                let visible = attrs.is_none_or(|a| a & FILE_ATTRIBUTE_HIDDEN.0 == 0);
+                let is_dir = entry.file_type().map_or_else(
+                    |_| entry.path().is_dir(),
+                    |kind| kind.is_dir() || entry.path().is_dir(),
+                );
+                visible && is_dir
             })
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect::<Vec<_>>();

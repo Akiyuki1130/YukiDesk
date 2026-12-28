@@ -156,6 +156,88 @@ impl App {
         }
         &self.overflow
     }
+    fn empty_folder_items(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        const NORMAL: [(&str, &str, &str); 5] = [
+            ("create_inbox", "\u{e8f4}", "新建默认「收件箱」"),
+            ("new_folder", "\u{e710}", "新建小文件夹…"),
+            ("connect", "\u{e71b}", "直连已有文件夹…"),
+            ("open_root", "\u{e838}", "打开存储目录"),
+            ("settings", "\u{e713}", "管理小文件夹设置…"),
+        ];
+        const MISSING: [(&str, &str, &str); 3] = [
+            ("reset_root", "\u{e8f4}", "恢复默认目录并创建「收件箱」"),
+            ("connect", "\u{e71b}", "直连已有文件夹…"),
+            ("settings", "\u{e713}", "管理小文件夹设置…"),
+        ];
+        if self.empty_root_missing {
+            &MISSING
+        } else {
+            &NORMAL
+        }
+    }
+    pub(super) fn create_default_folder(&mut self, reset_root: bool) {
+        if reset_root {
+            self.store.s["StorageRoot"] = json!(self.store.root);
+            self.store.s["Folders"] = json!([]);
+        }
+        let root = self.store.s.str("StorageRoot").to_owned();
+        let target = std::path::Path::new(&root).join("收件箱");
+        if let Err(err) = std::fs::create_dir_all(&target) {
+            os::notice(self.bar, &format!("无法新建默认小文件夹「收件箱」\n{err}"));
+            return;
+        }
+        if let Some(list) = self.store.s["Folders"].as_array_mut()
+            && !list
+                .iter()
+                .any(|v| v.as_str().is_some_and(|n| n.eq_ignore_ascii_case("收件箱")))
+        {
+            list.push("收件箱".into());
+        }
+        self.store.s["ShowFolders"] = true.into();
+        self.changed(true);
+        // 同步刷新目录列表，让新建的「收件箱」胶囊零延迟出现在顶栏上。
+        self.listing = None;
+        self.folders = files::folders(&self.s);
+        self.folders_loaded = true;
+        self.preload_icons();
+        self.dirty = true;
+        self.multi.mark_all_dirty();
+        self.draw_settings();
+        self.render_bar();
+    }
+    pub(super) fn connect_folder_now(&mut self) {
+        let Some(path) = os::select(HWND::default(), true, false)
+            .and_then(|p| p.into_os_string().into_string().ok())
+        else {
+            return;
+        };
+        let same_dir = |a: &str, b: &str| {
+            a.trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+        };
+        if self.folders.iter().any(|cur| same_dir(cur, &path)) {
+            os::notice(self.bar, "顶栏已包含该文件夹。");
+            return;
+        }
+        if let Some(links) = self.store.s["LinkedFolders"].as_array_mut()
+            && !links
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|p| same_dir(p, &path))
+        {
+            links.push(path.into());
+        }
+        self.store.s["ShowFolders"] = true.into();
+        self.changed(true);
+        self.listing = None;
+        self.folders = files::folders(&self.s);
+        self.folders_loaded = true;
+        self.preload_icons();
+        self.dirty = true;
+        self.multi.mark_all_dirty();
+        self.draw_settings();
+        self.render_bar();
+    }
     fn choices(&self, id: &str) -> Vec<String> {
         match id {
             "power" => {
@@ -195,6 +277,11 @@ impl App {
                 .map(|v| v.0)
                 .chain(Some("管理常用项…".into()))
                 .collect(),
+            "folders" if self.file.is_none() => self
+                .empty_folder_items()
+                .iter()
+                .map(|v| v.2.into())
+                .collect(),
             _ => vec![],
         }
     }
@@ -209,11 +296,11 @@ impl App {
         let id = item.id;
         if matches!(id, "settings" | "thispc" | "spectrum")
             || (id == "favorites" && !item.path.is_empty())
-            || (id == "folders" && item.path.is_empty())
         {
             self.close_panel();
             return;
         }
+        let empty_folders = id == "folders" && item.path.is_empty();
         // 灵动岛式跨面板形变：仅限同块显示器且合理距离内切换，避免跨多屏弹射飞窗。
         let morph_from = (self.opened.is_some()
             && self.opened_screen == Some(self.panel_screen)
@@ -257,13 +344,20 @@ impl App {
             os::dpi_for_rect(r) * self.s.dec("Scale")
         };
         let bar_px = (bar::bar_height(&self.s) * dpi).round() as i32;
-        let file = matches!(id, "folders" | "recycle")
+        if empty_folders {
+            self.empty_root_missing = !std::path::Path::new(self.s.str("StorageRoot")).is_dir();
+        }
+        let file = (id == "recycle" || (id == "folders" && !item.path.is_empty()))
             .then(|| files::Panel::new(self.panel, &item.path, &self.store.s));
         let available = (r.bottom - r.top) as f32 / dpi;
         let (w, h) = match id {
-            "recycle" | "folders" => (
+            "recycle" | "folders" if file.is_some() => (
                 file.as_ref().unwrap().width(),
                 file.as_ref().unwrap().fitted_height(available),
+            ),
+            "folders" => (
+                316.,
+                86. + self.empty_folder_items().len() as f32 * 42.,
             ),
             "clock" => (400., 556.),
             "music" | "volume" => (400., 390.),
@@ -378,7 +472,13 @@ impl App {
             return;
         }
         let id = self.opened.as_ref().map_or("", |p| p.id);
-        let choices = self.choices(id);
+        let choices = if self.file.is_some() {
+            vec![]
+        } else {
+            self.choices(id)
+        };
+        let empty_items = (id == "folders" && self.file.is_none())
+            .then(|| self.empty_folder_items());
         let Some(c) = &mut self.popup else { return };
         // 目录异步读完后再按可见行列更新画布，窗口始终贴住顶栏。
         if let Some(folder) = &self.file {
@@ -488,44 +588,90 @@ impl App {
                 pointer,
             )
         } else if let Some(p) = &self.opened {
-            c.text(&p.title(), 21., 9., 230., 38., 16., c.fg, true);
             let (x, y) = pos(self.panel, c.dpi);
-            for (i, name) in choices.iter().take(10).enumerate() {
-                let top = 50. + 42. * i as f32;
-                let hover = x >= 10. && x <= c.w - 10. && y >= top && y < top + 39.;
-                c.tint(
-                    13.,
-                    top,
-                    c.w - 26.,
-                    38.,
-                    10.,
-                    if hover {
-                        draw::mix(c.card, c.accent, 0.19)
-                    } else {
-                        c.card
-                    },
-                    if hover { 0.72 } else { 0.44 },
-                );
-                let title = if i == 9 && choices.len() > 10 {
-                    "全部项目…"
+            if let Some(items) = empty_items {
+                c.text(&p.title(), 21., 11., c.w - 42., 30., 16., c.fg, true);
+                let hint = if self.empty_root_missing {
+                    "当前存储目录不存在，请恢复默认或直连目录"
                 } else {
-                    name
+                    "存储目录下暂无子文件夹，可一键创建或直连"
                 };
-                c.text(
-                    title,
-                    27.,
-                    top,
-                    c.w - 70.,
-                    38.,
-                    14.,
-                    if p.id == "power" && i < 2 {
-                        c.accent
+                c.text(hint, 21., 41., c.w - 42., 20., 12., c.sub, false);
+                for (i, &(_, icon, name)) in items.iter().enumerate() {
+                    let top = 70. + 42. * i as f32;
+                    let hover = x >= 10. && x <= c.w - 10. && y >= top && y < top + 39.;
+                    let primary = i == 0;
+                    let (fill, alpha) = if hover {
+                        (
+                            draw::mix(c.card, c.accent, if primary { 0.30 } else { 0.19 }),
+                            0.76,
+                        )
+                    } else if primary {
+                        (draw::mix(c.card, c.accent, 0.14), 0.62)
                     } else {
-                        c.fg
-                    },
-                    false,
-                );
-                c.icon("\u{e76c}", c.w - 44., top, 23., 38., 12., c.sub)
+                        (c.card, 0.44)
+                    };
+                    c.tint(13., top, c.w - 26., 38., 10., fill, alpha);
+                    c.icon(
+                        icon,
+                        23.,
+                        top,
+                        20.,
+                        38.,
+                        15.,
+                        if primary || hover { c.accent } else { c.sub },
+                    );
+                    c.text(
+                        name,
+                        49.,
+                        top,
+                        c.w - 86.,
+                        38.,
+                        13.5,
+                        if primary { c.accent } else { c.fg },
+                        primary,
+                    );
+                    c.icon("\u{e76c}", c.w - 40., top, 20., 38., 11., c.sub);
+                }
+            } else {
+                c.text(&p.title(), 21., 9., 230., 38., 16., c.fg, true);
+                for (i, name) in choices.iter().take(10).enumerate() {
+                    let top = 50. + 42. * i as f32;
+                    let hover = x >= 10. && x <= c.w - 10. && y >= top && y < top + 39.;
+                    c.tint(
+                        13.,
+                        top,
+                        c.w - 26.,
+                        38.,
+                        10.,
+                        if hover {
+                            draw::mix(c.card, c.accent, 0.19)
+                        } else {
+                            c.card
+                        },
+                        if hover { 0.72 } else { 0.44 },
+                    );
+                    let title = if i == 9 && choices.len() > 10 {
+                        "全部项目…"
+                    } else {
+                        name
+                    };
+                    c.text(
+                        title,
+                        27.,
+                        top,
+                        c.w - 70.,
+                        38.,
+                        14.,
+                        if p.id == "power" && i < 2 {
+                            c.accent
+                        } else {
+                            c.fg
+                        },
+                        false,
+                    );
+                    c.icon("\u{e76c}", c.w - 44., top, 23., 38., 12., c.sub)
+                }
             }
         }
         let (point, alpha, done) = if let Some(sheet) = &mut self.quick {
@@ -747,6 +893,32 @@ impl App {
                     self.action("page:4")
                 }
             }
+            "folders" => {
+                let Some(&(act, _, _)) = self.empty_folder_items().get(i) else {
+                    return;
+                };
+                match act {
+                    "create_inbox" => self.create_default_folder(false),
+                    "reset_root" => self.create_default_folder(true),
+                    "new_folder" => {
+                        self.show_settings(false);
+                        self.action("page:3");
+                        self.action("manage:new");
+                    }
+                    "connect" => self.connect_folder_now(),
+                    "open_root" => {
+                        let root = self.s.str("StorageRoot").to_owned();
+                        if !root.is_empty() {
+                            let _ = self.open_target(root, false);
+                        }
+                    }
+                    "settings" => {
+                        self.show_settings(false);
+                        self.action("page:3");
+                    }
+                    _ => {}
+                }
+            }
             "more" => {
                 if let Some(p) = self
                     .current_overflow()
@@ -954,9 +1126,17 @@ impl App {
             {
                 let _ = self.open_target("ms-settings:network".into(), false);
                 close = true
-            } else if matches!(id, "more" | "favorites" | "power") && y >= 50. {
-                self.choose_panel(id, ((y - 50.) / 42.) as usize);
-                return true;
+            } else if matches!(id, "more" | "favorites" | "power")
+                || (id == "folders" && self.file.is_none())
+            {
+                let list_top = if id == "folders" { 70. } else { 50. };
+                if y >= list_top {
+                    let idx = ((y - list_top) / 42.) as usize;
+                    if (y - list_top) - idx as f32 * 42. < 39. {
+                        self.choose_panel(id, idx);
+                        return true;
+                    }
+                }
             }
         }
         self.after_panel_event(
@@ -1030,10 +1210,6 @@ impl App {
             "thispc" => {
                 let _ = self.open_target(os::PC.into(), false);
             }
-            "folders" if p.path.is_empty() => {
-                self.show_settings(false);
-                self.action("page:3");
-            }
             "favorites" if !p.path.is_empty() => self.launch(&p.path),
             "plugin" => {
                 if !p.path.is_empty() && os::supported(&p.path) {
@@ -1102,8 +1278,7 @@ impl App {
                     if !matches!(
                         p.id,
                         "settings" | "power" | "thispc" | "recycle" | "spectrum"
-                    ) && !(p.id == "folders" && p.path.is_empty())
-                    {
+                    ) {
                         self.hover_since = Some(Instant::now())
                     } else if self.opened.as_ref().is_some_and(|q| p.id != q.id) {
                         self.close_panel()

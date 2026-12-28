@@ -87,8 +87,11 @@ pub fn normalize(s: &mut Value, root: &Path) {
             }
         }
     }
-    if !Path::new(base.str("StorageRoot")).is_absolute() {
+    let raw_root = base.str("StorageRoot").trim();
+    if raw_root.is_empty() || !Path::new(raw_root).is_absolute() {
         base["StorageRoot"] = json!(root)
+    } else if raw_root != base.str("StorageRoot") {
+        base["StorageRoot"] = json!(raw_root)
     }
     if base.num("GlassStyle") < 0 {
         base["GlassStyle"] = 0.into()
@@ -180,6 +183,28 @@ fn detect_portable() -> Option<PathBuf> {
     let flag = env::args().any(|a| a == "--portable") || exe_dir.join("portable").exists();
     flag.then(|| exe_dir.join("data"))
 }
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+}
+
+/// 当使用默认存储目录时：若目录尚未创建，或开启小文件夹且当前无任何可用子目录及直连目录，
+/// 则自动补建默认「收件箱」（与 2.x 行为一致，且绝不改动用户自定义的 StorageRoot）。
+pub(crate) fn ensure_default_folder(s: &Value, root: &Path) -> io::Result<bool> {
+    if !same_path(s.str("StorageRoot"), &root.to_string_lossy()) {
+        return Ok(false);
+    }
+    let need = !root.exists()
+        || (s.yes("ShowFolders")
+            && s.items("LinkedFolders").is_empty()
+            && crate::files::folders(s).is_empty());
+    if need {
+        fs::create_dir_all(root.join("收件箱"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl Store {
     pub fn load() -> io::Result<Self> {
         let test = env::var_os("YUKIDESK_PROFILE").map(PathBuf::from);
@@ -224,12 +249,7 @@ impl Store {
             s["AutoStart"] = crate::os::autostart_enabled().into();
         }
         normalize(&mut s, &root);
-        if s.str("StorageRoot")
-            .eq_ignore_ascii_case(&root.to_string_lossy())
-            && !root.exists()
-        {
-            fs::create_dir_all(root.join("收件箱"))?;
-        }
+        let _ = ensure_default_folder(&s, &root);
         let store = Self {
             dir,
             root,
@@ -777,5 +797,49 @@ mod tests {
             expand_portable_path(r"%USERPROFILE%EXTRA\a"),
             r"%USERPROFILE%EXTRA\a"
         );
+    }
+    #[test]
+    fn ensure_default_folder_recovers_empty_default_root_without_touching_custom() {
+        let base = env::temp_dir().join(format!(
+            "yukidesk-default-folder-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let default_root = base.join("MiniFolders");
+        let custom_root = base.join("CustomEmpty");
+        fs::create_dir_all(&default_root).unwrap();
+        fs::create_dir_all(&custom_root).unwrap();
+
+        // 默认目录已存在但为空（含末尾反斜杠）且 ShowFolders=true 时，应自动补建「收件箱」
+        let mut s = defaults(&default_root);
+        s["StorageRoot"] = format!(r"{}\", default_root.display()).into();
+        assert!(ensure_default_folder(&s, &default_root).unwrap());
+        assert!(default_root.join("收件箱").is_dir());
+
+        // 已有可见子目录时不再重复创建
+        assert!(!ensure_default_folder(&s, &default_root).unwrap());
+
+        // 关闭 ShowFolders 时即使清空默认目录也不强行重建
+        fs::remove_dir_all(default_root.join("收件箱")).unwrap();
+        s["ShowFolders"] = false.into();
+        assert!(!ensure_default_folder(&s, &default_root).unwrap());
+        assert!(!default_root.join("收件箱").exists());
+
+        // 已配置直连文件夹时不强行在默认目录补建
+        s["ShowFolders"] = true.into();
+        s["LinkedFolders"] = json!([custom_root.to_string_lossy()]);
+        assert!(!ensure_default_folder(&s, &default_root).unwrap());
+        assert!(!default_root.join("收件箱").exists());
+
+        // 用户自定义存储目录即使为空也绝不擅自创建子目录
+        s["LinkedFolders"] = json!([]);
+        s["StorageRoot"] = custom_root.to_string_lossy().into();
+        assert!(!ensure_default_folder(&s, &default_root).unwrap());
+        assert!(!custom_root.join("收件箱").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

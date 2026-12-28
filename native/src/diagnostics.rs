@@ -388,6 +388,27 @@ pub fn smoke(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         app.close_panel()
     }
     small_folder(app, &out)?;
+    // 回归校验：空态「小文件夹」胶囊悬停/左键激活必须展开引导下拉面板，而非无反应或直接跳设置。
+    let empty_folder_pill = Pill {
+        id: "folders",
+        name: "小文件夹".into(),
+        width: 102.,
+        path: String::new(),
+        x: 180.,
+        zone: 0,
+        keep: false,
+    };
+    app.activate(empty_folder_pill);
+    assert!(
+        app.opened.as_ref().is_some_and(|p| p.id == "folders" && p.path.is_empty()),
+        "空态小文件夹激活后应展开交互引导面板"
+    );
+    assert!(app.file.is_none(), "空态小文件夹不应创建空路径文件面板");
+    app.draw_panel();
+    if let Some(c) = &app.popup {
+        bmp(c, out.join("panel-folders-empty.bmp"))?;
+    }
+    app.close_panel();
     fs::write(
         out.join("passed.txt"),
         concat!("YukiDesk ", env!("CARGO_PKG_VERSION")),

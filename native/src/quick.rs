@@ -16,6 +16,8 @@ fn mouse_pressed() -> bool {
 enum Action {
     Open(String),
     Inbox(String),
+    CreateDefaultFolder,
+    ConnectFolder,
     EmptyBin,
     Settings(Option<usize>),
     ToggleBar,
@@ -108,11 +110,11 @@ impl Sheet {
                 Entry::new("打开回收站", "\u{e8e5}", Open(files::BIN.into())),
                 Entry::new("清空回收站", "\u{e74d}", EmptyBin),
             ],
-            "folders" if p.path.is_empty() => vec![Entry::new(
-                "管理小文件夹",
-                "\u{e713}",
-                Settings(Some(3)),
-            )],
+            "folders" if p.path.is_empty() => vec![
+                Entry::new("新建「收件箱」", "\u{e8f4}", CreateDefaultFolder),
+                Entry::new("直连文件夹", "\u{e71b}", ConnectFolder),
+                Entry::new("管理小文件夹", "\u{e713}", Settings(Some(3))),
+            ],
             "folders" => vec![
                 Entry::new("打开文件夹", "\u{e8e5}", Open(p.path.clone())),
                 Entry::new("设为收件箱", "\u{e715}", Inbox(p.path.clone())),
@@ -665,6 +667,11 @@ impl App {
                 crate::manage::inbox(&mut self.store.s, &path);
                 self.changed(true);
             }
+            Action::CreateDefaultFolder => {
+                let missing = !std::path::Path::new(self.s.str("StorageRoot")).is_dir();
+                self.create_default_folder(missing);
+            }
+            Action::ConnectFolder => self.connect_folder_now(),
             Action::EmptyBin => files::empty_bin(self.bar),
             Action::Settings(page) => {
                 self.show_settings(false);
@@ -787,5 +794,21 @@ mod tests {
         assert_eq!(sheet.hit(60., top + 20., sheet.width()), sheet.focus);
         sheet.navigate(VK_HOME);
         assert_eq!(sheet.first, 0);
+    }
+
+    #[test]
+    fn empty_folders_quick_sheet_offers_create_connect_and_settings() {
+        let sheet = Sheet::for_pill(
+            &Pill {
+                id: "folders",
+                name: "小文件夹".into(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(sheet.items.len(), 3);
+        assert!(matches!(sheet.items[0].action, Action::CreateDefaultFolder));
+        assert!(matches!(sheet.items[1].action, Action::ConnectFolder));
+        assert!(matches!(sheet.items[2].action, Action::Settings(Some(3))));
     }
 }
