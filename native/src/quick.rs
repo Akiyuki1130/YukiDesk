@@ -108,6 +108,11 @@ impl Sheet {
                 Entry::new("打开回收站", "\u{e8e5}", Open(files::BIN.into())),
                 Entry::new("清空回收站", "\u{e74d}", EmptyBin),
             ],
+            "folders" if p.path.is_empty() => vec![Entry::new(
+                "管理小文件夹",
+                "\u{e713}",
+                Settings(Some(3)),
+            )],
             "folders" => vec![
                 Entry::new("打开文件夹", "\u{e8e5}", Open(p.path.clone())),
                 Entry::new("设为收件箱", "\u{e715}", Inbox(p.path.clone())),

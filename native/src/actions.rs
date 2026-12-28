@@ -910,6 +910,19 @@ impl App {
             }
         }
         if self.store.s != before {
+            if id == "?ShowFolders"
+                && self.store.s.yes("ShowFolders")
+                && files::folders(&self.store.s).is_empty()
+            {
+                let root = self.store.s.str("StorageRoot");
+                if !std::path::Path::new(root).is_dir() {
+                    self.ui
+                        .notify("小文件夹存储目录不存在，请在「小文件夹」中重新选择或新建");
+                } else {
+                    self.ui
+                        .notify("当前存储目录下暂无子文件夹，请在「小文件夹」中新建或直连目录");
+                }
+            }
             self.ui.track_switches(&before, &self.store.s);
             if !matches!(id, "undo" | "redo") && group(&before) != group(&self.store.s) {
                 if self.ui.guide.is_none() {
@@ -924,6 +937,14 @@ impl App {
             }
             self.changed(true)
         } else {
+            if matches!(
+                id,
+                "manage:new" | "manage:root" | "manage:connect"
+            ) || id.starts_with("manage:folder:")
+                || id.starts_with("manage:linked:")
+            {
+                self.list();
+            }
             self.draw_settings();
             self.schedule()
         }

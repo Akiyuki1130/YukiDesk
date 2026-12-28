@@ -396,6 +396,7 @@ struct App {
     target: files::DropTarget,
     panel_target: files::DropTarget,
     folders: Vec<String>,
+    folders_loaded: bool,
     root_watcher: Option<files::RootWatcher>,
     preloader: files::Preloader,
     listing: Option<Receiver<Vec<String>>>,
@@ -563,6 +564,7 @@ impl App {
             target: files::DropTarget::register(bar)?,
             panel_target: files::DropTarget::register(panel)?,
             folders: vec![],
+            folders_loaded: false,
             root_watcher: None,
             preloader: files::Preloader::default(),
             listing: None,
@@ -634,21 +636,45 @@ impl App {
         }
         let s = json!({"StorageRoot":self.s["StorageRoot"],"Folders":self.s["Folders"],"LinkedFolders":self.s["LinkedFolders"]});
         let (tx, rx) = mpsc::channel();
+        let bar_raw = if self.store.isolated {
+            0
+        } else {
+            self.bar.0 as isize
+        };
         self.listing = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(files::folders(&s));
+            if bar_raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(bar_raw as *mut _)),
+                        WM_WAKE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         });
     }
     fn poll_folders(&mut self, now: Instant) {
-        if let Some(rx) = &self.listing
-            && let Ok(v) = rx.try_recv()
-        {
-            self.listing = None;
-            if v != self.folders {
-                self.folders = v;
-                self.preload_icons();
-                self.dirty = true;
-                self.draw_settings()
+        if let Some(rx) = &self.listing {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.listing = None;
+                    let first_done = !self.folders_loaded;
+                    self.folders_loaded = true;
+                    if v != self.folders || (first_done && v.is_empty()) {
+                        self.folders = v;
+                        self.preload_icons();
+                        self.dirty = true;
+                        self.multi.mark_all_dirty();
+                        self.draw_settings()
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.listing = None;
+                }
             }
         }
         self.preloader.poll(now);
@@ -680,12 +706,20 @@ impl App {
                 self.save_later = true
             }
         }
-        let folders_changed = ["StorageRoot", "Folders", "LinkedFolders"]
-            .iter()
-            .any(|k| self.s[*k] != self.store.s[*k]);
+        let root_changed = !self
+            .s
+            .str("StorageRoot")
+            .eq_ignore_ascii_case(self.store.s.str("StorageRoot"));
+        let folders_changed = root_changed
+            || ["Folders", "LinkedFolders"]
+                .iter()
+                .any(|k| self.s[*k] != self.store.s[*k]);
         if folders_changed {
             self.listing = None;
-            self.folders.clear();
+            if root_changed {
+                self.folders.clear();
+                self.folders_loaded = false;
+            }
         }
         let old = std::mem::replace(&mut self.s, self.store.s.clone());
         if !self.scene.is_empty()
@@ -722,11 +756,20 @@ impl App {
                 .attach(self.bar, self.s.yes("ClipboardHistoryEnabled"));
             scenes::ForegroundHook::sync(&mut self.scene_hook, self.bar, &self.store.s);
         }
-        if initial || folders_changed {
+        let show_folders_turned_on = self.s.yes("ShowFolders") && !old.yes("ShowFolders");
+        let watcher_dead = !self
+            .root_watcher
+            .as_ref()
+            .is_some_and(files::RootWatcher::is_alive);
+        if initial
+            || folders_changed
+            || show_folders_turned_on
+            || (self.s.yes("ShowFolders") && self.folders.is_empty())
+        {
             self.list();
-            if !self.store.isolated {
-                self.root_watcher = files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
-            }
+        }
+        if !self.store.isolated && (initial || root_changed || watcher_dead) {
+            self.root_watcher = files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
         }
         self.configure();
         if hotkeys && !os::hotkeys(self.bar, &self.s, !self.store.isolated) {
@@ -963,7 +1006,16 @@ impl App {
         if !self.covered {
             let c = &self.canvas;
             let (pills, overflow) = bar::arrange(
-                bar::build_with_widgets(c, &self.s, &self.folders, &a, &m, &self.clock, &widgets),
+                bar::build_with_widgets(
+                    c,
+                    &self.s,
+                    &self.folders,
+                    &a,
+                    &m,
+                    &self.clock,
+                    &widgets,
+                    self.folders_loaded,
+                ),
                 c.w,
             );
             // 顶栏状态指纹：内容、悬停、频谱、进度、封面和玻璃帧全未变化时跳过主屏重绘与整图上传。
@@ -1022,7 +1074,9 @@ impl App {
                     self.target.update(
                         pills
                             .iter()
-                            .filter(|v| matches!(v.id, "folders" | "recycle"))
+                            .filter(|v| {
+                                matches!(v.id, "folders" | "recycle") && !v.path.is_empty()
+                            })
                             .map(|v| (v.zone_rect_in(c.dpi, bar_h), v.path.clone()))
                             .collect(),
                         self.s.yes("CopyOnFolderDrop"),
@@ -1129,6 +1183,7 @@ impl App {
             self.multi.render_all(
                 &self.s,
                 &self.folders,
+                self.folders_loaded,
                 &a,
                 &m,
                 &self.clock,
@@ -1327,7 +1382,14 @@ impl App {
             }
             if now.duration_since(self.rare) >= ms(3000) {
                 self.rare = now;
-                if self.root_watcher.is_none() && !self.store.isolated {
+                if !self.store.isolated
+                    && !self
+                        .root_watcher
+                        .as_ref()
+                        .is_some_and(files::RootWatcher::is_alive)
+                {
+                    self.root_watcher =
+                        files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
                     self.list();
                 }
                 if !self.hidden && !self.covered {
@@ -1566,7 +1628,8 @@ impl App {
                         let dbl = self.multi.find_mut(hwnd).and_then(|sb| {
                             let idx = sb.hit(p)?;
                             let pill = sb.pills[idx].clone();
-                            matches!(pill.id, "folders" | "recycle").then_some(pill)
+                            (matches!(pill.id, "folders" | "recycle") && !pill.path.is_empty())
+                                .then_some(pill)
                         });
                         if let Some(pill) = dbl {
                             self.suppress_bar_up = true;

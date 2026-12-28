@@ -155,6 +155,7 @@ impl SecondaryBar {
         &mut self,
         s: &Value,
         folders: &[String],
+        folders_loaded: bool,
         a: &audio::Snapshot,
         m: &metrics::Snapshot,
         clock: &clock::Clock,
@@ -175,7 +176,7 @@ impl SecondaryBar {
         );
         let c = &self.canvas;
         let (pills, overflow) = bar::arrange(
-            bar::build_with_widgets(c, s, folders, a, m, clock, widgets),
+            bar::build_with_widgets(c, s, folders, a, m, clock, widgets, folders_loaded),
             c.w,
         );
         let active = (panel_screen == self.screen)
@@ -455,6 +456,7 @@ impl MultiBar {
         &mut self,
         s: &Value,
         folders: &[String],
+        folders_loaded: bool,
         a: &audio::Snapshot,
         m: &metrics::Snapshot,
         clock: &clock::Clock,
@@ -468,6 +470,7 @@ impl MultiBar {
             b.render(
                 s,
                 folders,
+                folders_loaded,
                 a,
                 m,
                 clock,

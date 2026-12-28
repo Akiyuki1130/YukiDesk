@@ -208,7 +208,8 @@ impl App {
         }
         let id = item.id;
         if matches!(id, "settings" | "thispc" | "spectrum")
-            || id == "favorites" && !item.path.is_empty()
+            || (id == "favorites" && !item.path.is_empty())
+            || (id == "folders" && item.path.is_empty())
         {
             self.close_panel();
             return;
@@ -1029,6 +1030,10 @@ impl App {
             "thispc" => {
                 let _ = self.open_target(os::PC.into(), false);
             }
+            "folders" if p.path.is_empty() => {
+                self.show_settings(false);
+                self.action("page:3");
+            }
             "favorites" if !p.path.is_empty() => self.launch(&p.path),
             "plugin" => {
                 if !p.path.is_empty() && os::supported(&p.path) {
@@ -1097,7 +1102,8 @@ impl App {
                     if !matches!(
                         p.id,
                         "settings" | "power" | "thispc" | "recycle" | "spectrum"
-                    ) {
+                    ) && !(p.id == "folders" && p.path.is_empty())
+                    {
                         self.hover_since = Some(Instant::now())
                     } else if self.opened.as_ref().is_some_and(|q| p.id != q.id) {
                         self.close_panel()
@@ -1113,7 +1119,7 @@ impl App {
                     self.panel_screen = self.screen;
                     self.activate(p)
                 }
-                WM_LBUTTONDBLCLK if matches!(p.id, "folders" | "recycle") => {
+                WM_LBUTTONDBLCLK if matches!(p.id, "folders" | "recycle") && !p.path.is_empty() => {
                     self.suppress_bar_up = true;
                     if self.open_target(p.path, false) {
                         self.close_panel();

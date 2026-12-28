@@ -58,8 +58,14 @@ impl Item {
     fn from_entry(entry: fs::DirEntry, prefetch: bool) -> Option<Self> {
         let meta = entry.metadata().ok()?;
         let attrs = meta.file_attributes();
-        // 隐藏系统元数据文件（如 desktop.ini、Thumbs.db），保持小文件夹整洁。
-        if attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+        let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        // 隐藏系统元数据文件（如 desktop.ini、Thumbs.db）；目录仅过滤 HIDDEN，避免误杀带自定义图标（+S）的可见子目录。
+        let hidden_mask = if is_dir {
+            FILE_ATTRIBUTE_HIDDEN.0
+        } else {
+            FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0
+        };
+        if attrs & hidden_mask != 0 {
             return None;
         }
         let offline = attrs
@@ -73,7 +79,7 @@ impl Item {
         Some(Self {
             name: entry.file_name().into_string().ok()?,
             path: entry.path().into_os_string().into_string().ok()?,
-            folder: attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            folder: is_dir,
             modified: meta.last_write_time(),
             created: meta.creation_time(),
             size: meta.file_size(),

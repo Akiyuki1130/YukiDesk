@@ -224,7 +224,10 @@ impl Store {
             s["AutoStart"] = crate::os::autostart_enabled().into();
         }
         normalize(&mut s, &root);
-        if Path::new(s.str("StorageRoot")) == root && !root.exists() {
+        if s.str("StorageRoot")
+            .eq_ignore_ascii_case(&root.to_string_lossy())
+            && !root.exists()
+        {
             fs::create_dir_all(root.join("收件箱"))?;
         }
         let store = Self {

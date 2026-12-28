@@ -414,9 +414,10 @@ pub fn build(
     m: &metrics::Snapshot,
     clock: &clock::Clock,
 ) -> Vec<Pill> {
-    build_with_widgets(c, s, folders, a, m, clock, &[])
+    build_with_widgets(c, s, folders, a, m, clock, &[], false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_with_widgets(
     c: &Canvas,
     s: &Value,
@@ -425,6 +426,7 @@ pub fn build_with_widgets(
     m: &metrics::Snapshot,
     clock: &clock::Clock,
     widgets: &[crate::modules::WidgetState],
+    show_empty_folder: bool,
 ) -> Vec<Pill> {
     let mut out = Vec::new();
     let combined = s.yes("CombinePerfModules");
@@ -452,12 +454,17 @@ pub fn build_with_widgets(
             "settings" | "power" | "thispc" => add("", 38., ""),
             "recycle" => add("", 38., files::BIN),
             "folders" => {
-                for path in folders {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or(path);
-                    add(name, (c.measure(name, size).ceil() + 46.).min(170.), path)
+                if folders.is_empty() && show_empty_folder {
+                    let name = "小文件夹";
+                    add(name, (c.measure(name, size).ceil() + 46.).min(170.), "");
+                } else {
+                    for path in folders {
+                        let name = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or(path);
+                        add(name, (c.measure(name, size).ceil() + 46.).min(170.), path)
+                    }
                 }
             }
             "favorites" => {
@@ -1371,5 +1378,59 @@ mod tests {
                 .unwrap_or(0);
             assert!(max_alpha >= 200, "dpi={dpi} 文字主体应清晰可见: max_alpha={max_alpha}");
         }
+    }
+    #[test]
+    fn show_folders_toggle_shows_compact_entry_when_empty_and_hides_when_disabled() {
+        let canvas = Canvas::new(1280, 46, 1.).unwrap();
+        let mut s = serde_json::json!({"ShowFolders": true});
+        crate::config::normalize(&mut s, std::path::Path::new(r"C:\test"));
+        let pills = build_with_widgets(
+            &canvas,
+            &s,
+            &[],
+            &audio::Snapshot::default(),
+            &metrics::Snapshot::default(),
+            &clock::Clock::default(),
+            &[],
+            true,
+        );
+        let entry = pills
+            .iter()
+            .find(|p| p.id == "folders")
+            .expect("目录为空且 ShowFolders=true 时应显示紧凑小文件夹入口");
+        assert_eq!(entry.name, "小文件夹");
+        assert!(entry.path.is_empty());
+
+        s["ShowFolders"] = false.into();
+        let off = build_with_widgets(
+            &canvas,
+            &s,
+            &[],
+            &audio::Snapshot::default(),
+            &metrics::Snapshot::default(),
+            &clock::Clock::default(),
+            &[],
+            true,
+        );
+        assert!(
+            !off.iter().any(|p| p.id == "folders"),
+            "ShowFolders=false 时必须隐藏小文件夹入口"
+        );
+
+        s["ShowFolders"] = true.into();
+        let real = build_with_widgets(
+            &canvas,
+            &s,
+            &[r"C:\test\软件".into()],
+            &audio::Snapshot::default(),
+            &metrics::Snapshot::default(),
+            &clock::Clock::default(),
+            &[],
+            true,
+        );
+        let folder_pills: Vec<_> = real.iter().filter(|p| p.id == "folders").collect();
+        assert_eq!(folder_pills.len(), 1);
+        assert_eq!(folder_pills[0].name, "软件");
+        assert_eq!(folder_pills[0].path, r"C:\test\软件");
     }
 }

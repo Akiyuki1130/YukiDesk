@@ -2,12 +2,15 @@
 
 use serde_json::{Value, json};
 use std::os::windows::fs::MetadataExt;
-use std::sync::OnceLock;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{collections::HashSet, fs, path::Path};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_ATTRIBUTE_HIDDEN, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     },
     System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
@@ -30,8 +33,10 @@ pub const WM_DRAG: u32 = WM_APP + 120;
 pub const WM_CHANGED: u32 = WM_APP + 121;
 
 /// 事件驱动的根目录监听器：取代每 3 秒派生 OS 线程轮询 StorageRoot。
+/// 同步校验目录监听句柄并维护存活状态，避免目录暂不可用或通知失效后沦为僵尸对象阻断兜底刷新。
 pub struct RootWatcher {
     stop: isize,
+    alive: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -40,21 +45,46 @@ impl RootWatcher {
         if root.is_empty() || hwnd.is_invalid() {
             return None;
         }
-        let stop = unsafe { CreateEventW(None, true, false, None).ok()? };
+        let dir_h = unsafe {
+            FindFirstChangeNotificationW(
+                &HSTRING::from(root),
+                false,
+                FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES,
+            )
+            .ok()?
+        };
+        if dir_h == INVALID_HANDLE_VALUE || dir_h.is_invalid() {
+            return None;
+        }
+        let stop = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(h) => h,
+            Err(_) => {
+                unsafe {
+                    let _ = FindCloseChangeNotification(dir_h);
+                }
+                return None;
+            }
+        };
         let stop_raw = stop.0 as isize;
+        let dir_raw = dir_h.0 as isize;
         let hwnd_raw = hwnd.0 as isize;
-        let path = root.to_owned();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_worker = alive.clone();
         let thread = std::thread::Builder::new()
             .name("YukiDesk.RootWatch".into())
             .spawn(move || unsafe {
+                struct AliveGuard(Arc<AtomicBool>, HANDLE);
+                impl Drop for AliveGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                        unsafe {
+                            let _ = FindCloseChangeNotification(self.1);
+                        }
+                    }
+                }
                 let stop_h = HANDLE(stop_raw as *mut _);
-                let Ok(dir_h) = FindFirstChangeNotificationW(
-                    &HSTRING::from(&path),
-                    false,
-                    FILE_NOTIFY_CHANGE_DIR_NAME,
-                ) else {
-                    return;
-                };
+                let dir_h = HANDLE(dir_raw as *mut _);
+                let _guard = AliveGuard(alive_worker, dir_h);
                 let handles = [stop_h, dir_h];
                 loop {
                     let wait = WaitForMultipleObjects(&handles, false, INFINITE);
@@ -75,19 +105,24 @@ impl RootWatcher {
                         break;
                     }
                 }
-                let _ = FindCloseChangeNotification(dir_h);
             })
             .ok();
         if thread.is_none() {
             unsafe {
+                let _ = FindCloseChangeNotification(dir_h);
                 let _ = CloseHandle(stop);
             }
             return None;
         }
         Some(Self {
             stop: stop_raw,
+            alive,
             thread,
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 }
 
@@ -163,13 +198,15 @@ pub fn folders(settings: &Value) -> Vec<String> {
         let mut names = items
             .flatten()
             .filter(|entry| {
-                let visible = entry.metadata().is_ok_and(|m| {
-                    m.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0
-                });
+                // 仅过滤隐藏目录（如 $RECYCLE.BIN / System Volume Information 均带 HIDDEN）；
+                // 绝不误杀仅含 FILE_ATTRIBUTE_SYSTEM 的正常可见文件夹（如自定义图标 / desktop.ini / 特殊目录）。
+                let visible = entry
+                    .metadata()
+                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 == 0);
                 visible
-                    && entry.file_type().is_ok_and(|kind| {
-                        kind.is_dir() || (kind.is_symlink() && entry.path().is_dir())
-                    })
+                    && entry
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir() || entry.path().is_dir())
             })
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect::<Vec<_>>();
@@ -349,5 +386,71 @@ mod tests {
         let map = s["FolderViews"][r"C:\Inbox"]["Arrivals"].as_object().unwrap();
         assert_eq!(map.len(), 100);
         assert!(map.values().all(|v| v.as_str().is_some_and(|t| t.ends_with('Z'))));
+    }
+
+    #[test]
+    fn folders_keeps_system_attributed_visible_dirs_and_rejects_dead_watcher() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
+            SetFileAttributesW,
+        };
+        let root = std::env::temp_dir().join(format!("yukidesk_folders_attr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let normal = root.join("普通目录");
+        let custom_icon = root.join("自定义图标目录");
+        let hidden = root.join("系统隐藏目录");
+        fs::create_dir_all(&normal).unwrap();
+        fs::create_dir_all(&custom_icon).unwrap();
+        fs::create_dir_all(&hidden).unwrap();
+        unsafe {
+            SetFileAttributesW(
+                &HSTRING::from(custom_icon.as_os_str()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_SYSTEM.0),
+            )
+            .unwrap();
+            SetFileAttributesW(
+                &HSTRING::from(hidden.as_os_str()),
+                FILE_FLAGS_AND_ATTRIBUTES(
+                    FILE_ATTRIBUTE_DIRECTORY.0
+                        | FILE_ATTRIBUTE_HIDDEN.0
+                        | FILE_ATTRIBUTE_SYSTEM.0,
+                ),
+            )
+            .unwrap();
+        }
+        let s = json!({
+            "StorageRoot": root.to_string_lossy(),
+            "Folders": [],
+            "LinkedFolders": []
+        });
+        let found = folders(&s);
+        assert!(
+            found.iter().any(|p| p.ends_with("普通目录")),
+            "普通目录应保留: {found:?}"
+        );
+        assert!(
+            found.iter().any(|p| p.ends_with("自定义图标目录")),
+            "仅带 FILE_ATTRIBUTE_SYSTEM（如自定义图标/desktop.ini）的可见目录不应被误杀: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|p| p.ends_with("系统隐藏目录")),
+            "带 FILE_ATTRIBUTE_HIDDEN 的隐藏目录应过滤: {found:?}"
+        );
+        let missing = root.join("does_not_exist_dir");
+        assert!(
+            RootWatcher::start(&missing.to_string_lossy(), HWND(1 as *mut _)).is_none(),
+            "不存在的存储目录不得创建僵尸 RootWatcher"
+        );
+        unsafe {
+            let _ = SetFileAttributesW(
+                &HSTRING::from(custom_icon.as_os_str()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
+            );
+            let _ = SetFileAttributesW(
+                &HSTRING::from(hidden.as_os_str()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

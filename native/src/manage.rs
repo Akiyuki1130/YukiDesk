@@ -671,9 +671,16 @@ pub fn run(
                 return None;
             }
             let path = Path::new(s.str("StorageRoot")).join(name);
-            if let Err(err) = fs::create_dir(path) {
+            if let Err(err) = fs::create_dir_all(&path) {
                 notice(hwnd, &format!("无法新建小文件夹\n{err}"))
             } else {
+                if let Some(list) = s["Folders"].as_array_mut()
+                    && !list
+                        .iter()
+                        .any(|v| v.as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                {
+                    list.push(name.into());
+                }
                 s["ShowFolders"] = true.into();
             }
         }
