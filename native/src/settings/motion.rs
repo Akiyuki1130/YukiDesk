@@ -216,7 +216,7 @@ impl Settings {
             for m in self.switches.moves.values() {
                 for &(x, y, hover) in &m.positions {
                     toggle(c, x, y, m.value(now), hover);
-                    done &= now.duration_since(m.start) >= m.duration;
+                    done &= now.saturating_duration_since(m.start) >= m.duration;
                 }
             }
             if self.switches.clip.is_some() {

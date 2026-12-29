@@ -61,6 +61,7 @@ impl App {
         self.hover_since = None;
         self.flyout.hide();
         self.panel_morph = None;
+        self.panel_choice_down = None;
         if !self.panel_open() {
             if !animate_close && self.panel_closing.take().is_some() {
                 unsafe {
@@ -294,7 +295,7 @@ impl App {
             return;
         }
         let id = item.id;
-        if matches!(id, "settings" | "thispc" | "spectrum")
+        if matches!(id, "settings" | "thispc" | "spectrum" | "plugin")
             || (id == "favorites" && !item.path.is_empty())
         {
             self.close_panel();
@@ -322,10 +323,17 @@ impl App {
             // 避免快速滑过 CPU/GPU 胶囊触发极短间隔重采导致 100% 尖峰或显示横杠。
             self.hover_since = None;
             self.flyout.hide();
+            self.panel_choice_down = None;
             self.opened = None;
             self.audio.show_mixer(false);
             if !next_detailed {
                 self.metrics.set_detailed(false);
+            }
+            self.clock.on_close();
+            unsafe {
+                if GetCapture() == self.panel {
+                    let _ = ReleaseCapture();
+                }
             }
             self.music = None;
             self.file = None;
@@ -428,8 +436,9 @@ impl App {
         if let Some((from_x, from_w, from_h)) = morph_from
             && (from_x - self.point.x).abs() <= 900
         {
+            let clamped_from_x = from_x.clamp(r.left + 5, max_x);
             self.panel_morph = window_motion::PanelMorph::begin(
-                from_x,
+                clamped_from_x,
                 self.point.x,
                 from_w,
                 width,
@@ -561,7 +570,9 @@ impl App {
                 .update(panel.zones(), self.s.yes("CopyOnFolderDrop"));
             feedback(c, &self.panel_target);
         } else if let Some(shelf) = &mut self.shelf {
-            shelf.draw(c, &self.store.s);
+            if shelf.draw(c, &mut self.store.s) {
+                self.save_later = true;
+            }
             let zone = RECT {
                 left: 0,
                 top: 0,
@@ -704,6 +715,18 @@ impl App {
     }
     pub fn poll_panel(&mut self, now: Instant) {
         if self.flyout.canvas.is_some() {
+            // 个别窗口取不到前台鼠标捕获，点击菜单外区域时需兜底收起浮层菜单。
+            let mouse_down = unsafe {
+                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+            };
+            if unsafe { GetCapture() != self.panel }
+                && !os::contains(os::bounds(self.flyout.hwnd), os::cursor())
+                && mouse_down
+            {
+                self.panel_event(WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                return;
+            }
             // 底层面板可完成入场，但不把上方菜单再次采进亚克力背景。
             if self.animating || self.panel_dirty {
                 self.draw_panel();
@@ -748,19 +771,35 @@ impl App {
         if secondary_cleared {
             self.render_bar();
         }
-        if let Some(start) = self.hover_since
+        if let Some((start, src_hwnd)) = self.hover_since
             && now.saturating_duration_since(start) >= ms(48)
         {
             self.hover_since = None;
             let bar_h = bar::bar_height(&self.s);
-            if let Some(pill) = self.hover.and_then(|idx| self.pills.get(idx)).cloned()
-                && pill.hit_in(
-                    (p.x - self.screen.left) as f32 / self.canvas.dpi,
-                    (p.y - self.screen.top) as f32 / self.canvas.dpi,
+            if src_hwnd == self.bar {
+                if let Some(pill) = self.hover.and_then(|idx| self.pills.get(idx)).cloned()
+                    && pill.hit_in(
+                        (p.x - self.screen.left) as f32 / self.canvas.dpi,
+                        (p.y - self.screen.top) as f32 / self.canvas.dpi,
+                        bar_h,
+                    )
+                {
+                    self.panel_screen = self.screen;
+                    self.show_panel(pill);
+                }
+            } else if let Some((scr, pill)) = self.multi.bars.iter().find_map(|sb| {
+                if sb.hwnd != src_hwnd {
+                    return None;
+                }
+                let pill = sb.hover.and_then(|idx| sb.pills.get(idx)).cloned()?;
+                let hit = pill.hit_in(
+                    (p.x - sb.screen.left) as f32 / sb.canvas.dpi,
+                    (p.y - sb.screen.top) as f32 / sb.canvas.dpi,
                     bar_h,
-                )
-            {
-                self.panel_screen = self.screen;
+                );
+                hit.then_some((sb.screen, pill))
+            }) {
+                self.panel_screen = scr;
                 self.show_panel(pill);
             }
         }
@@ -768,6 +807,7 @@ impl App {
             if self.popup.is_some() && now.saturating_duration_since(self.panel_time) > ms(3000) {
                 self.popup = None;
                 self.pg = Default::default();
+                render_gpu::trim_offscreen();
             }
             return;
         };
@@ -779,6 +819,7 @@ impl App {
             || self.music.as_ref().is_some_and(audio::Panel::dragging)
             || self.panel_target.active().is_some()
             || self.target.active().is_some()
+            || self.multi.any_drop_active()
             || os::contains(os::bounds(self.panel), p)
             || over_secondary_opened
             || over
@@ -878,7 +919,8 @@ impl App {
             self.show_quick(quick::Sheet::awake(), self.opened.clone());
             return;
         }
-        self.close_panel();
+        // 立即关闭 TOPMOST 面板再触发确认框/文件选择器，避免退场动画期遮挡模态对话框。
+        self.close_panel_immediate();
         match id {
             "power" if i == 5 => {
                 os::awake(false);
@@ -1010,7 +1052,7 @@ impl App {
                 && uri == files::SHELF_URI
             {
                 shelf::ShelfPanel::add_paths(&mut self.store.s, &paths);
-                sh.sync(&self.store.s);
+                sh.sync(&mut self.store.s);
                 self.save_later = true;
             } else {
                 let cw = c.w;
@@ -1082,7 +1124,24 @@ impl App {
                     let _ = ReleaseCapture();
                 }
             }
+        } else if matches!(msg, WM_LBUTTONDOWN | WM_CANCELMODE | WM_CAPTURECHANGED) {
+            if msg == WM_LBUTTONDOWN
+                && (matches!(id, "more" | "favorites" | "power")
+                    || (id == "folders" && self.file.is_none()))
+            {
+                let list_top = if id == "folders" { 70. } else { 50. };
+                if y >= list_top {
+                    let idx = ((y - list_top) / 42.) as usize;
+                    self.panel_choice_down =
+                        ((y - list_top) - idx as f32 * 42. < 39.).then_some(idx);
+                } else {
+                    self.panel_choice_down = None;
+                }
+            } else {
+                self.panel_choice_down = None;
+            }
         } else if msg == WM_LBUTTONUP {
+            let down_choice = self.panel_choice_down.take();
             if id == "battery" && (248. ..278.).contains(&y) && (20. ..366.).contains(&x) {
                 let offset = x - 20.;
                 let idx = (offset / 118.) as usize;
@@ -1132,7 +1191,7 @@ impl App {
                 let list_top = if id == "folders" { 70. } else { 50. };
                 if y >= list_top {
                     let idx = ((y - list_top) / 42.) as usize;
-                    if (y - list_top) - idx as f32 * 42. < 39. {
+                    if (y - list_top) - idx as f32 * 42. < 39. && down_choice == Some(idx) {
                         self.choose_panel(id, idx);
                         return true;
                     }
@@ -1272,14 +1331,17 @@ impl App {
                 return;
             }
         }
-        if let Some(p) = hit.and_then(|i| self.pills.get(i)).cloned() {
+            if msg == files::WM_DRAG {
+                self.dirty = true;
+            }
+            if let Some(p) = hit.and_then(|i| self.pills.get(i)).cloned() {
             match msg {
                 WM_MOUSEMOVE if changed => {
                     if !matches!(
                         p.id,
-                        "settings" | "power" | "thispc" | "recycle" | "spectrum"
+                        "settings" | "power" | "thispc" | "recycle" | "spectrum" | "plugin"
                     ) {
-                        self.hover_since = Some(Instant::now())
+                        self.hover_since = Some((Instant::now(), self.bar))
                     } else if self.opened.as_ref().is_some_and(|q| p.id != q.id) {
                         self.close_panel()
                     }

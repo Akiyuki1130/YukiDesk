@@ -1,12 +1,12 @@
 # YukiDesk
 
-[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.3)
+[中文](#中文) · [English](#english) · [下载 / Download](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.4)
 
 ## 中文
 
 YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒体控制、性能监测与轻量生产力套件（Spotlight 全局搜索、QuickLook 快速预览、原生剪贴板历史、Drop Shelf 虚拟暂存架）。顶栏位于普通窗口下方，可通过全局快捷键或鼠标触顶临时唤出。
 
-**[下载 YukiDesk 3.1.3 x64 安装包](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.3/YukiDesk-Setup-x64-3.1.3.exe)** · [绿色便携版 (ZIP)](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.3/YukiDesk-Portable-x64-3.1.3.zip) · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.3) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[下载 YukiDesk 3.1.4 x64 安装包](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.4/YukiDesk-Setup-x64-3.1.4.exe)** · [绿色便携版 (ZIP)](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.4/YukiDesk-Portable-x64-3.1.4.zip) · [发行说明与 SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.4) · [个人主页](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 ![YukiDesk 3.0.0 顶栏。左侧是设置和小文件夹，中间是时钟，右侧是性能、音乐和音量](docs/screenshots/topbar.png)
 
@@ -17,11 +17,11 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 | 项目 | 说明 |
 | --- | --- |
 | 系统 | Windows 10 1809 及以上版本，或 Windows 11 |
-| 安装包 | 3.1.3 正式版提供 x64 安装包与免安装绿色便携包，按当前用户安装 |
+| 安装包 | 3.1.4 正式版提供 x64 安装包与免安装绿色便携包，按当前用户安装 |
 | 运行环境 | 安装后可以直接启动，无需另装 .NET Desktop Runtime 或 WebView |
 | 从旧版升级 | 2.x 和 3.0.x / 3.1.x 可在原目录覆盖。升级会沿用小文件夹路径、开机自启状态和可迁移的设置 |
 
-1. 下载 `YukiDesk-Setup-x64-3.1.3.exe`，双击并按提示完成安装（或解压便携版 `YukiDesk-Portable-x64-3.1.3.zip` 直接运行）。
+1. 下载 `YukiDesk-Setup-x64-3.1.4.exe`，双击并按提示完成安装（或解压便携版 `YukiDesk-Portable-x64-3.1.4.zip` 直接运行）。
 2. 安装完成后，YukiDesk 自动启动。点击桌面顶栏左侧的雪花打开设置。
 3. 设置向导包含主题、文件夹展开方式和顶栏模块。右上角可跳过向导，也可从设置页重新打开。
 
@@ -136,7 +136,7 @@ YukiDesk 是 Windows 桌面顶栏，提供文件夹、常用项、时钟、媒�
 
 YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls, and system monitoring. It sits behind regular windows. Use a global shortcut or the top edge of the screen to reveal it.
 
-**[Download YukiDesk 3.1.3 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.3/YukiDesk-Setup-x64-3.1.3.exe)** · [Portable ZIP](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.3/YukiDesk-Portable-x64-3.1.3.zip) · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.3) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
+**[Download YukiDesk 3.1.4 for x64](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.4/YukiDesk-Setup-x64-3.1.4.exe)** · [Portable ZIP](https://github.com/Akiyuki1130/YukiDesk/releases/download/v3.1.4/YukiDesk-Portable-x64-3.1.4.zip) · [Release notes and SHA-256](https://github.com/Akiyuki1130/YukiDesk/releases/tag/v3.1.4) · [Project homepage](https://akiyuki.cn/post/yukidesk-desktop-bar)
 
 [Install and upgrade](#install-and-upgrade) · [Appearance](#appearance) · [Features](#features) · [User guide](#user-guide) · [Troubleshooting](#troubleshooting)
 
@@ -145,11 +145,11 @@ YukiDesk is a Windows desktop bar for folders, favorites, clocks, media controls
 | Item | Details |
 | --- | --- |
 | Windows version | Windows 10 version 1809 or later, or Windows 11 |
-| Installer | The 3.1.3 release offers an x64 installer and a portable ZIP archive |
+| Installer | The 3.1.4 release offers an x64 installer and a portable ZIP archive |
 | Runtime | No separate .NET Desktop Runtime or WebView installation required |
 | Upgrade | Installs over 2.x and 3.0.x / 3.1.x in the existing location, keeping folder paths and the startup preference |
 
-1. Run `YukiDesk-Setup-x64-3.1.3.exe` (or extract `YukiDesk-Portable-x64-3.1.3.zip`). YukiDesk opens when the installer finishes.
+1. Run `YukiDesk-Setup-x64-3.1.4.exe` (or extract `YukiDesk-Portable-x64-3.1.4.zip`). YukiDesk opens when the installer finishes.
 2. Click the snowflake on the desktop bar to open Settings.
 3. The setup wizard covers the theme, folder view, and enabled modules. Use the top-right button to skip it or to reopen it from Settings.
 

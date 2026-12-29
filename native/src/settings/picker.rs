@@ -338,7 +338,7 @@ impl Picker {
         }
     }
     fn max_scroll(&self) -> f32 {
-        (((self.items.len() - self.cards()) as f32) * ROW - self.viewport).max(0.)
+        ((self.items.len().saturating_sub(self.cards()) as f32) * ROW - self.viewport).max(0.)
     }
     pub(super) fn wheel(&mut self, delta: f32) {
         self.scroll = (self.scroll - delta * ROW).clamp(0., self.max_scroll());

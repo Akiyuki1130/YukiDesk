@@ -33,6 +33,7 @@ fn group(s: &Value) -> Value {
         "BarLayout",
         "CombinePerfModules",
         "ShowClock",
+        "TimeOnRight",
         "ShowSeconds",
         "ShowDate",
         "ShowWeekday",
@@ -252,7 +253,7 @@ impl App {
         let available_w = area.right - area.left;
         let available_h = area.bottom - area.top;
         let base_w = self.store.s.dec("SettingsWidth").clamp(780., 1600.);
-        let base_h = self.store.s.dec("SettingsHeight").clamp(560., 1100.);
+        let base_h = self.store.s.dec("SettingsHeight").clamp(624., 1100.);
         let dpi = dpi
             .min((available_w - 12).max(1) as f32 / base_w)
             .min((available_h - 12).max(1) as f32 / base_h);
@@ -352,10 +353,49 @@ impl App {
             self.s.num("AnimationDurationMs"),
         );
     }
+    fn cancel_drags(&mut self) {
+        let had = self.ui.slider_drag.take().is_some()
+            | self.ui.scroll_drag.take().is_some()
+            | self.ui.resize_drag.take().is_some()
+            | self.ui.color_drag.take().is_some();
+        if had {
+            unsafe {
+                if GetCapture() == self.prefs {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+    }
+    fn close_editor(&mut self) {
+        self.cancel_drags();
+        self.ui.editor = None;
+        self.ui.keys = false;
+        if self.ui.search {
+            self.ui.focus_search_end();
+        }
+    }
+    fn promote_custom_glass_if_needed(&mut self, key: &str) {
+        if matches!(
+            key,
+            "GlassBlurRadius"
+                | "GlassTintOpacity"
+                | "GlassRim"
+                | "GlassRefraction"
+                | "GlassChroma"
+                | "GlassTint"
+        ) && self.store.s.num("PillMaterial") == 4
+            && self.store.s.num("GlassStyle") != 2
+        {
+            self.store.s["GlassStyle"] = 2.into();
+            self.s["GlassStyle"] = 2.into();
+            self.ui.notify("已切换为自定义液态玻璃样式");
+        }
+    }
     pub fn hide_settings(&mut self) {
         if self.view.is_none() || self.settings_closing() {
             return;
         }
+        self.cancel_drags();
         self.ui.stop_motion();
         self.ui.focus_changed(false);
         self.ui.search = false;
@@ -460,14 +500,17 @@ impl App {
         }
     }
     fn accept(&mut self) {
+        self.cancel_drags();
         let Some(e) = self.ui.editor.take() else {
             return;
         };
         let id = &e.id;
         let val = e.value.trim();
+        let mut edited_glass_key: Option<String> = None;
         if let Some(k) = id.strip_prefix('#') {
             let (min, max, int) = limits(k);
             let Ok(n) = val.replace(',', ".").parse::<f64>() else {
+                self.ui.notify("请输入有效的数字");
                 self.ui.editor = Some(e);
                 return;
             };
@@ -483,7 +526,8 @@ impl App {
                 Value::from(n as i64)
             } else {
                 Value::from(n)
-            }
+            };
+            edited_glass_key = Some(k.to_owned());
         } else if let Some(k) = id.strip_prefix('$') {
             let t = val.trim_start_matches('#');
             if t.len() != 6 || !t.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -491,8 +535,14 @@ impl App {
                 self.ui.editor = Some(e);
                 return;
             }
-            self.store.s[k] = format!("#{}", t.to_uppercase()).into()
+            self.store.s[k] = format!("#{}", t.to_uppercase()).into();
+            edited_glass_key = Some(k.to_owned());
         } else if id == "syncDir" {
+            if !val.is_empty() && !config::is_safe_local_sync_dir(val) {
+                self.ui.notify("仅支持本机盘符目录作为云同步路径，不支持网络共享路径");
+                self.ui.editor = Some(e);
+                return;
+            }
             if !val.is_empty() && !std::path::Path::new(val).is_dir() {
                 self.ui.notify("该目录不存在，请先创建或选择现有目录");
                 self.ui.editor = Some(e);
@@ -514,6 +564,12 @@ impl App {
             )
         } else if id.starts_with("manage:") {
             self.manage(id, Some(val), None)
+        }
+        if let Some(k) = edited_glass_key {
+            self.promote_custom_glass_if_needed(&k);
+        }
+        if self.ui.editor.is_none() && self.ui.search {
+            self.ui.focus_search_end();
         }
     }
     pub fn action(&mut self, id: &str) {
@@ -574,6 +630,9 @@ impl App {
                 return;
             }
             s[k] = Value::Bool(on);
+            if k == "GpuAccel" {
+                self.ui.notify("硬件加速渲染模式将在下次启动 YukiDesk 时生效");
+            }
         } else if let Some(k) = id.strip_prefix('#') {
             let (min, max, _) = limits(k);
             self.ui.edit(
@@ -720,7 +779,7 @@ impl App {
                             "SingleClickSelect",
                         ],
                         4 => &["ShowFavorites", "TrackRecentDesktopTargets"],
-                        5 => &["BarLayout", "CombinePerfModules", "ShowClock"],
+                        5 => &["BarLayout", "CombinePerfModules", "ShowClock", "TimeOnRight"],
                         6 => &[
                             "ShowSeconds",
                             "ShowDate",
@@ -745,10 +804,7 @@ impl App {
                     config::normalize(s, &self.store.root);
                     self.ui.notify("已恢复本页默认设置（Ctrl+Z 可撤销）");
                 }
-                "cancel" => {
-                    self.ui.editor = None;
-                    self.ui.keys = false
-                }
+                "cancel" => self.close_editor(),
                 "accept" => self.accept(),
                 "guide" => {
                     self.show_settings(true);
@@ -797,8 +853,12 @@ impl App {
                 "syncDir" => {
                     if let Some(dir) = os::select(h, true, false) {
                         let path = dir.to_string_lossy().into_owned();
-                        s["SyncDirectory"] = path.into();
-                        self.ui.notify("已绑定配置云同步目录，保存时自动镜像");
+                        if !config::is_safe_local_sync_dir(&path) {
+                            self.ui.notify("仅支持本机盘符目录，不支持网络共享路径");
+                        } else {
+                            s["SyncDirectory"] = path.into();
+                            self.ui.notify("已绑定配置云同步目录，保存时自动镜像");
+                        }
                     } else if !s.str("SyncDirectory").is_empty() {
                         self.ui.edit(
                             id,
@@ -814,31 +874,7 @@ impl App {
                         if dst.extension().is_none() {
                             dst.set_extension("json");
                         }
-                        let mut redacted = config::export(&self.store.s, false);
-                        if let Some(map) = redacted.as_object_mut() {
-                            for key in ["SyncDirectory", "WeatherCity"] {
-                                if map.get(key).and_then(Value::as_str).is_some_and(|v| !v.is_empty())
-                                {
-                                    map.insert(key.into(), json!("<redacted>"));
-                                }
-                            }
-                            for key in [
-                                "EdgeExcludedApps",
-                                "AppScenes",
-                                "Todos",
-                                "Countdowns",
-                                "PluginSettings",
-                            ] {
-                                if let Some(v) = map.get(key) {
-                                    let count = v
-                                        .as_array()
-                                        .map(|a| a.len())
-                                        .or_else(|| v.as_object().map(|o| o.len()))
-                                        .unwrap_or(0);
-                                    map.insert(key.into(), json!(format!("<redacted:{count}>")));
-                                }
-                            }
-                        }
+                        let redacted = redact_diagnostics(&self.store.s);
                         let mons: Vec<Value> = os::monitors()
                             .into_iter()
                             .map(|(name, r)| {
@@ -1002,7 +1038,7 @@ impl App {
         if self.ui.editor.is_some() || self.ui.search {
             if v == VK_ESCAPE {
                 if self.ui.editor.is_some() {
-                    self.ui.editor = None;
+                    self.close_editor();
                 } else {
                     self.ui.search = false;
                     self.ui.query.clear();
@@ -1110,6 +1146,7 @@ impl App {
         if self.store.s[key] != next {
             self.store.s[key] = next.clone();
             self.s[key] = next;
+            self.promote_custom_glass_if_needed(key);
             self.dirty = true;
             self.multi.mark_all_dirty();
             if matches!(key, "Scale" | "DesktopSpaceHeight") {
@@ -1168,11 +1205,22 @@ impl App {
                 let (x, y) = pos(self.prefs, dpi);
                 if let Some((start_pt, start_w, start_h)) = self.ui.resize_drag {
                     let cur = os::cursor();
-                    let nw = (start_w + (cur.x - start_pt.x) as f32 / dpi.max(0.5))
-                        .clamp(780., 1600.)
+                    let r = os::bounds(self.prefs);
+                    let sys_dpi = unsafe { GetDpiForWindow(self.prefs).max(96) as f32 / 96. };
+                    let anchor = POINT {
+                        x: r.left + (r.right - r.left) / 2,
+                        y: r.top + (r.bottom - r.top) / 2,
+                    };
+                    let (area, _) = self.menu_screen(anchor);
+                    let max_w = (((area.right - area.left - 12).max(780) as f32) / sys_dpi)
+                        .clamp(780., 1600.);
+                    let max_h = (((area.bottom - area.top - 12).max(624) as f32) / sys_dpi)
+                        .clamp(624., 1100.);
+                    let nw = (start_w + (cur.x - start_pt.x) as f32 / sys_dpi)
+                        .clamp(780., max_w)
                         .round();
-                    let nh = (start_h + (cur.y - start_pt.y) as f32 / dpi.max(0.5))
-                        .clamp(560., 1100.)
+                    let nh = (start_h + (cur.y - start_pt.y) as f32 / sys_dpi)
+                        .clamp(624., max_h)
                         .round();
                     if (self.store.s.dec("SettingsWidth") - nw).abs() >= 2.
                         || (self.store.s.dec("SettingsHeight") - nh).abs() >= 2.
@@ -1181,8 +1229,6 @@ impl App {
                         self.store.s["SettingsHeight"] = nh.into();
                         self.s["SettingsWidth"] = nw.into();
                         self.s["SettingsHeight"] = nh.into();
-                        let r = os::bounds(self.prefs);
-                        let sys_dpi = unsafe { GetDpiForWindow(self.prefs).max(96) as f32 / 96. };
                         let _ = self.settings_canvas(r, sys_dpi, false);
                         self.draw_settings();
                     }
@@ -1335,7 +1381,7 @@ impl App {
                 if id == "resizeCorner" {
                     // 自主鼠标捕获无冻结缩放，拖动期间顶栏频谱、时钟与动效全程保持 60fps 运转。
                     let start_w = self.store.s.dec("SettingsWidth").clamp(780., 1600.);
-                    let start_h = self.store.s.dec("SettingsHeight").clamp(560., 1100.);
+                    let start_h = self.store.s.dec("SettingsHeight").clamp(624., 1100.);
                     self.ui.resize_drag = Some((os::cursor(), start_w, start_h));
                     unsafe {
                         let _ = SetCapture(self.prefs);
@@ -1386,6 +1432,7 @@ impl App {
                             Value::from((v * 100.).round() / 100.)
                         };
                         if self.store.s != before {
+                            self.promote_custom_glass_if_needed(key);
                             if self.ui.guide.is_none() && group(&before) != group(&self.store.s) {
                                 self.ui.undo.push(group(&before));
                                 if self.ui.undo.len() > 30 {
@@ -1435,5 +1482,65 @@ impl App {
             _ => return false,
         }
         true
+    }
+}
+
+/// 导出脱敏诊断报告的配置快照：严格操作 `Settings` 子对象及 `Presets` 列表，绝不遗漏顶层外包结构。
+pub(crate) fn redact_diagnostics(s: &Value) -> Value {
+    let mut redacted = config::export(s, false);
+    if let Some(map) = redacted["Settings"].as_object_mut() {
+        for key in ["SyncDirectory", "WeatherCity"] {
+            if map
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+            {
+                map.insert(key.into(), json!("<redacted>"));
+            }
+        }
+        for key in [
+            "EdgeExcludedApps",
+            "AppScenes",
+            "Todos",
+            "Countdowns",
+            "PluginSettings",
+        ] {
+            if let Some(v) = map.get(key) {
+                let count = v
+                    .as_array()
+                    .map(|a| a.len())
+                    .or_else(|| v.as_object().map(|o| o.len()))
+                    .unwrap_or(0);
+                map.insert(key.into(), json!(format!("<redacted:{count}>")));
+            }
+        }
+    }
+    if let Some(presets) = redacted["Presets"].as_array() {
+        redacted["Presets"] = json!(format!("<redacted:{}>", presets.len()));
+    }
+    redacted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_diagnostics_scrubs_nested_settings_and_presets() {
+        let mut s = config::defaults(std::path::Path::new(r"C:\MiniFolders"));
+        s["WeatherCity"] = "Shanghai".into();
+        s["EdgeExcludedApps"] = json!(["secret.exe"]);
+        s["AppScenes"] = json!([{"Program": "game.exe", "Preset": "Work"}]);
+        s["Todos"] = json!([{"Text": "私密待办"}]);
+        s["Countdowns"] = json!([{"Title": "敏感日程"}]);
+        s["DesktopPresets"] = json!([{"Name": "公司内部预设", "Values": {}}]);
+        let out = redact_diagnostics(&s);
+        let dumped = out.to_string();
+        for leak in ["Shanghai", "secret.exe", "game.exe", "私密待办", "敏感日程", "公司内部预设"] {
+            assert!(!dumped.contains(leak), "诊断报告泄漏了敏感信息: {leak}");
+        }
+        assert_eq!(out["Settings"]["WeatherCity"], "<redacted>");
+        assert_eq!(out["Settings"]["Todos"], "<redacted:1>");
+        assert_eq!(out["Presets"], "<redacted:1>");
     }
 }

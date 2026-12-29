@@ -397,7 +397,7 @@ fn listen(rx: &Receiver<()>, signal: &Notify<()>, out: &Shared<State>) -> Result
                 }
                 false
             };
-            if last_packet.elapsed() >= NO_DATA && fft.silent < N {
+            if last_packet.elapsed() >= NO_DATA && (fft.silent < N || fft.bands != SILENCE) {
                 fft.reset();
                 out.lock().unwrap().publish(SILENCE, Instant::now());
             }
@@ -465,8 +465,8 @@ impl Spectrum {
             twiddle: std::array::from_fn(|i| (-TAU * i as f32 / N as f32).sin_cos()),
             index: 0,
             pending: 0,
-            // 顶栏渲染上限 30Hz，对齐 FFT 步长避免额外 37.5% 弃帧计算。
-            hop: (rate / 30).max(1),
+            // 顶栏渲染上限 30Hz，对齐 FFT 步长并封顶 N 避免 88.2kHz 等采样率静音帧跨界无法归零。
+            hop: (rate / 30).clamp(1, N),
             silent: N,
             peak: 0.,
             step,

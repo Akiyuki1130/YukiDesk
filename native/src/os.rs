@@ -343,7 +343,8 @@ fn query_monitors() -> Vec<(String, RECT)> {
             unsafe {
                 let mut info = MONITORINFOEXW::default();
                 info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-                if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+                // 传入整个 MONITORINFOEXW 起始指针，避免通过窄字段引用越界写入 szDevice 触发 Provenance UB。
+                if GetMonitorInfoW(m, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
                     let list = &mut *(l.0 as *mut Vec<(String, RECT)>);
                     let name = String::from_utf16_lossy(&info.szDevice)
                         .trim_end_matches('\0')
@@ -447,15 +448,32 @@ pub fn foreground_info() -> (String, String, bool) {
             let _ = CloseHandle(p);
         }
         let mut title_buf = [0u16; 256];
-        let tlen = GetWindowTextW(hwnd, &mut title_buf) as usize;
+        let tlen = GetWindowTextW(hwnd, &mut title_buf).clamp(0, title_buf.len() as i32) as usize;
         let title = String::from_utf16_lossy(&title_buf[..tlen]);
-        let win_rect = bounds(hwnd);
+        let mut win_rect = bounds(hwnd);
+        let mut ext_rect = RECT::default();
+        if windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut ext_rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            win_rect = ext_rect;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        // 带常规标题栏+可调边框的最大化窗口在无任务栏副屏或自动隐藏任务栏模式下不是全屏应用。
+        let framed_maximized = (style & WS_MAXIMIZE.0) != 0
+            && (style & WS_CAPTION.0) == WS_CAPTION.0
+            && (style & WS_THICKFRAME.0) != 0;
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let fullscreen = GetMonitorInfoW(mon, &mut mi).as_bool()
+        let fullscreen = !framed_maximized
+            && GetMonitorInfoW(mon, &mut mi).as_bool()
             && win_rect.left <= mi.rcMonitor.left + 2
             && win_rect.top <= mi.rcMonitor.top + 2
             && win_rect.right >= mi.rcMonitor.right - 2
@@ -570,18 +588,19 @@ pub fn hotkeys(hwnd: HWND, s: &Value, enabled: bool) -> bool {
         }
         // ID 20：Spotlight (Alt+Space)；ID 21：剪贴板历史 (Alt+V)；ID 22：全局闭麦 (Ctrl+Shift+M)。
         if s.yes("SpotlightEnabled") {
-            let _ = RegisterHotKey(Some(hwnd), 20, MOD_ALT | MOD_NOREPEAT, 0x20);
+            ok &= RegisterHotKey(Some(hwnd), 20, MOD_ALT | MOD_NOREPEAT, 0x20).is_ok();
         }
         if s.yes("ClipboardHistoryEnabled") {
-            let _ = RegisterHotKey(Some(hwnd), 21, MOD_ALT | MOD_NOREPEAT, 0x56);
+            ok &= RegisterHotKey(Some(hwnd), 21, MOD_ALT | MOD_NOREPEAT, 0x56).is_ok();
         }
         if s["MicMuteHotkeyEnabled"] != false {
-            let _ = RegisterHotKey(
+            ok &= RegisterHotKey(
                 Some(hwnd),
                 22,
                 MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
                 0x4D,
-            );
+            )
+            .is_ok();
         }
         ok
     }
@@ -723,10 +742,12 @@ pub fn active_nic_name() -> Option<String> {
     if buf_bytes < header_bytes {
         return None;
     }
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_IFTABLE>()) };
+    // 直接从大缓冲区首指针读 dwNumEntries 并偏移构造 MIB_IFROW 切片，避免窄类型 &MIB_IFTABLE Provenance UB。
+    let num_entries = buf[0] as usize;
     let max_rows = (buf_bytes - header_bytes) / size_of::<MIB_IFROW>();
-    let count = (table.dwNumEntries as usize).min(max_rows);
-    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
+    let count = num_entries.min(max_rows);
+    let rows_ptr = unsafe { buf.as_ptr().cast::<u8>().add(header_bytes).cast::<MIB_IFROW>() };
+    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
     let mut best: Option<(u8, u64, String)> = None;
     for row in rows {
         if row.dwOperStatus != IF_OPER_STATUS_OPERATIONAL

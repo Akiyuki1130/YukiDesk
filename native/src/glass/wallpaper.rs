@@ -128,7 +128,7 @@ pub(super) fn dominant_color() -> Option<u32> {
     let cached_plane = PLANE_CACHE
         .lock()
         .ok()
-        .and_then(|c| c.iter().find(|p| p.bg.monitor == primary).cloned());
+        .and_then(|c| c.iter().find(|p| rect_contains(p.bg.monitor, primary)).cloned());
     let Some(plane) = cached_plane else {
         schedule_async_decode(primary);
         return None;
@@ -152,7 +152,7 @@ pub(super) fn preview_slice(w: u32, h: u32) -> Option<Vec<u8>> {
     let cached_plane = PLANE_CACHE
         .lock()
         .ok()
-        .and_then(|c| c.iter().find(|p| p.bg.monitor == primary).cloned());
+        .and_then(|c| c.iter().find(|p| rect_contains(p.bg.monitor, primary)).cloned());
     let Some(plane) = cached_plane else {
         schedule_async_decode(primary);
         return None;
@@ -162,13 +162,22 @@ pub(super) fn preview_slice(w: u32, h: u32) -> Option<Vec<u8>> {
     }
     let pw = plane.width as usize;
     let ph = plane.height as usize;
+    // 兼容跨区 (Span) 壁纸：按主屏在虚拟桌面平面的偏移裁剪出主屏区域。
+    let mon_ox = ((primary.left - plane.bg.monitor.left).max(0) as usize / 2).min(pw.saturating_sub(1));
+    let mon_oy = ((primary.top - plane.bg.monitor.top).max(0) as usize / 2).min(ph.saturating_sub(1));
+    let mon_w = (((primary.right - primary.left).max(1) as usize).div_ceil(2))
+        .min(pw - mon_ox)
+        .max(1);
+    let mon_h = (((primary.bottom - primary.top).max(1) as usize).div_ceil(2))
+        .min(ph - mon_oy)
+        .max(1);
     let mut out = vec![0u8; w as usize * h as usize * 4];
-    // 采样屏幕顶部的宽幅区域（高度取壁纸顶部 35% 保持顶栏真实透底观感）。
-    let src_h = (ph * 35 / 100).max(1);
+    // 采样主屏顶部的宽幅区域（高度取主屏壁纸顶部 35% 保持顶栏真实透底观感）。
+    let src_h = (mon_h * 35 / 100).max(1);
     for y in 0..h as usize {
-        let sy = (y * src_h / h as usize).min(ph - 1);
+        let sy = (mon_oy + y * src_h / h as usize).min(ph - 1);
         for x in 0..w as usize {
-            let sx = (x * pw / w as usize).min(pw - 1);
+            let sx = (mon_ox + x * mon_w / w as usize).min(pw - 1);
             let p = plane.pixels[sy * pw + sx];
             let o = (y * w as usize + x) * 4;
             out[o..o + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
@@ -490,6 +499,7 @@ impl DecodedPlane {
 }
 
 fn shared_plane(bg: &Background, cached_wic: &mut Option<IWICImagingFactory>) -> Arc<DecodedPlane> {
+    let epoch_before = WALLPAPER_EPOCH.load(Ordering::Acquire);
     if let Ok(cache) = PLANE_CACHE.lock()
         && let Some(hit) = cache.iter().find(|p| p.bg == *bg)
     {
@@ -505,7 +515,10 @@ fn shared_plane(bg: &Background, cached_wic: &mut Option<IWICImagingFactory>) ->
             pixels: vec![bg.color; (width as usize).saturating_mul(height as usize)],
         }
     }));
-    if let Ok(mut cache) = PLANE_CACHE.lock() {
+    // 解码期间若发生壁纸切换，跳过回写缓存避免旧壁纸污染新缓存。
+    if WALLPAPER_EPOCH.load(Ordering::Acquire) == epoch_before
+        && let Ok(mut cache) = PLANE_CACHE.lock()
+    {
         cache.retain(|p| p.bg.monitor != bg.monitor);
         if cache.len() >= 4 {
             cache.remove(0);

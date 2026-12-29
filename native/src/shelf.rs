@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use std::path::Path;
 use windows::Win32::{
     Foundation::WPARAM,
-    UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP},
+    UI::WindowsAndMessaging::{
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_RBUTTONUP,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -16,6 +19,14 @@ struct ShelfEntry {
     path: String,
     name: String,
     is_dir: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfDown {
+    Close,
+    CopyAll,
+    Clear,
+    Row(usize),
 }
 
 #[derive(Default)]
@@ -27,9 +38,14 @@ pub struct ShelfPanel {
     hover_clear: bool,
     hover_copy_all: bool,
     hover_close: bool,
+    down: Option<ShelfDown>,
     copy_status: Option<bool>,
     pub open_request: Option<String>,
     pub copy_all_request: Option<Vec<String>>,
+}
+
+fn is_unc(path: &str) -> bool {
+    path.starts_with(r"\\") || path.starts_with("//")
 }
 
 impl ShelfPanel {
@@ -37,13 +53,20 @@ impl ShelfPanel {
         s.items("DropShelfItems")
             .iter()
             .filter_map(Value::as_str)
-            .filter(|p| !p.is_empty() && Path::new(p).exists())
+            // 对 UNC 网络路径跳过主线程同步 exists()，防止断网 SMB 冻结 UI 20~40 秒。
+            .filter(|p| !p.is_empty() && (is_unc(p) || Path::new(p).exists()))
             .map(str::to_owned)
             .collect()
     }
 
-    pub fn sync(&mut self, s: &Value) {
-        self.entries = Self::items(s)
+    pub fn sync(&mut self, s: &mut Value) -> bool {
+        let raw_len = s.items("DropShelfItems").len();
+        let kept = Self::items(s);
+        let pruned = kept.len() != raw_len;
+        if pruned {
+            s["DropShelfItems"] = Value::Array(kept.iter().cloned().map(Value::String).collect());
+        }
+        self.entries = kept
             .into_iter()
             .map(|path| {
                 let p = Path::new(&path);
@@ -52,13 +75,14 @@ impl ShelfPanel {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&path)
                     .to_owned();
-                let is_dir = p.is_dir();
+                let is_dir = !is_unc(&path) && p.is_dir();
                 ShelfEntry { path, name, is_dir }
             })
             .collect();
         self.scroll = self.scroll.min(self.entries.len().saturating_sub(7));
         self.copy_status = None;
         self.loaded = true;
+        pruned
     }
 
     pub fn set_copy_result(&mut self, ok: bool) {
@@ -89,9 +113,10 @@ impl ShelfPanel {
         s["DropShelfItems"] = json!([]);
     }
 
-    pub fn draw(&mut self, c: &Canvas, s: &Value) {
+    pub fn draw(&mut self, c: &Canvas, s: &mut Value) -> bool {
+        let mut pruned = false;
         if !self.loaded {
-            self.sync(s);
+            pruned = self.sync(s);
         }
         c.text("暂存架 (Drop Shelf)", 20., 12., 160., 32., 16., c.fg, true);
         if !self.entries.is_empty() {
@@ -171,7 +196,7 @@ impl ShelfPanel {
                 c.sub,
                 false,
             );
-            return;
+            return pruned;
         }
         for (slot, entry) in self.entries.iter().skip(self.scroll).take(7).enumerate() {
             let idx = self.scroll + slot;
@@ -221,6 +246,7 @@ impl ShelfPanel {
             c.sub,
             false,
         );
+        pruned
     }
 
     pub fn event(&mut self, msg: u32, w: WPARAM, x: f32, y: f32, width: f32, s: &mut Value) -> bool {
@@ -242,12 +268,27 @@ impl ShelfPanel {
         } else {
             None
         };
+        let cur_target = if close_hit {
+            Some(ShelfDown::Close)
+        } else if copy_all_hit {
+            Some(ShelfDown::CopyAll)
+        } else if clear_hit {
+            Some(ShelfDown::Clear)
+        } else {
+            row_hit.map(ShelfDown::Row)
+        };
         match msg {
             WM_MOUSEMOVE => {
                 self.hover = row_hit;
                 self.hover_clear = clear_hit;
                 self.hover_copy_all = copy_all_hit;
                 self.hover_close = close_hit;
+            }
+            WM_LBUTTONDOWN => {
+                self.down = cur_target;
+            }
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                self.down = None;
             }
             WM_MOUSEWHEEL => {
                 let delta = (w.0 >> 16) as i16;
@@ -259,6 +300,10 @@ impl ShelfPanel {
                 }
             }
             WM_LBUTTONUP => {
+                let pressed = self.down.take();
+                if pressed.is_none() || pressed != cur_target {
+                    return false;
+                }
                 if close_hit {
                     return true;
                 } else if copy_all_hit {

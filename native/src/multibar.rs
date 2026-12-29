@@ -29,6 +29,7 @@ pub struct SecondaryBar {
     dcomp_retry: Option<Instant>,
     pub glass: Glass,
     pub music: bar::MusicBarState,
+    pub target: Option<crate::files::DropTarget>,
     pub pills: Vec<bar::Pill>,
     pub overflow: Vec<bar::Pill>,
     pub hover: Option<usize>,
@@ -42,6 +43,7 @@ pub struct SecondaryBar {
 
 impl Drop for SecondaryBar {
     fn drop(&mut self) {
+        self.target = None;
         self.dcomp = None;
         os::reserve_on(self.hwnd, self.screen, &mut self.reserved, 0);
         unsafe {
@@ -59,6 +61,8 @@ impl SecondaryBar {
         s: &Value,
         isolated: bool,
     ) -> windows_core::Result<Self> {
+        // 先创建 Canvas，避免 CreateWindowExW 成功后构造失败泄漏孤儿 HWND。
+        let canvas = Canvas::new(1, 1, 1.)?;
         let use_dcomp = !isolated && s.yes("GpuAccel") && crate::render_gpu::dcomp_ready();
         let ex = if use_dcomp {
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
@@ -81,6 +85,7 @@ impl SecondaryBar {
                 None,
             )?
         };
+        let target = (!isolated).then(|| crate::files::DropTarget::register(hwnd).ok()).flatten();
         let dcomp = if use_dcomp {
             crate::render_gpu::with_engine(|eng| {
                 eng.create_dcomp_surface(hwnd, (screen.right - screen.left).max(1) as u32, 46)
@@ -94,12 +99,13 @@ impl SecondaryBar {
             hwnd,
             device,
             screen,
-            canvas: Canvas::new(1, 1, 1.)?,
+            canvas,
             use_dcomp,
             dcomp,
             dcomp_retry: None,
             glass: Glass::default(),
             music: bar::MusicBarState::default(),
+            target,
             pills: Vec::new(),
             overflow: Vec::new(),
             hover: None,
@@ -164,9 +170,9 @@ impl SecondaryBar {
         dynamic_accent: Option<u32>,
         opened: Option<&bar::Pill>,
         panel_screen: RECT,
-    ) {
+    ) -> bool {
         if self.covered {
-            return;
+            return false;
         }
         self.canvas.apply_theme_params(
             dark,
@@ -219,14 +225,48 @@ impl SecondaryBar {
         self.glass.revision().hash(&mut h);
         dark.hash(&mut h);
         dynamic_accent.hash(&mut h);
+        if let Some((r, txt)) = self.target.as_ref().and_then(|t| t.active()) {
+            (r.left, r.top, r.right, r.bottom, txt).hash(&mut h);
+        }
         let fp = h.finish();
         if !self.dirty && fp == self.last_hash && !self.music.needs_frame() {
-            return;
+            return false;
         }
         self.last_hash = fp;
+        if let Some(target) = &self.target {
+            let bh = bar::bar_height(s);
+            target.update(
+                pills
+                    .iter()
+                    .filter(|v| matches!(v.id, "folders" | "recycle") && !v.path.is_empty())
+                    .map(|v| (v.zone_rect_in(c.dpi, bh), v.path.clone()))
+                    .collect(),
+                s.yes("CopyOnFolderDrop"),
+            );
+        }
         self.pills = pills;
         self.overflow = overflow;
         self.dirty = false;
+        // 将到期 DComp 重建前置到 paint 之前，避免恢复首帧走软件绘底色又被 Pass 0 叠加造成双叠闪烁。
+        if self.use_dcomp
+            && self.dcomp.is_none()
+            && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
+        {
+            self.dcomp = crate::render_gpu::with_engine(|eng| {
+                eng.create_dcomp_surface(
+                    self.hwnd,
+                    c.dib.size.cx as u32,
+                    c.dib.size.cy as u32,
+                )
+                .ok()
+            })
+            .flatten();
+            if self.dcomp.is_none() {
+                self.dcomp_retry = Some(Instant::now() + Duration::from_millis(500));
+            } else {
+                self.dcomp_retry = None;
+            }
+        }
         let use_dcomp = self.dcomp.is_some();
         let mut batch = Vec::new();
         c.start();
@@ -242,28 +282,14 @@ impl SecondaryBar {
             &mut self.music,
             use_dcomp.then_some(&mut batch),
         );
+        if let Some(target) = &self.target {
+            crate::panels::feedback(c, target);
+        }
+        let mut need_global_reset = false;
         if c.end().is_ok() {
             if self.use_dcomp {
-                if self.dcomp.is_none()
-                    && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
-                {
-                    self.dcomp = crate::render_gpu::with_engine(|eng| {
-                        eng.create_dcomp_surface(
-                            self.hwnd,
-                            c.dib.size.cx as u32,
-                            c.dib.size.cy as u32,
-                        )
-                        .ok()
-                    })
-                    .flatten();
-                    if self.dcomp.is_none() {
-                        self.dcomp_retry = Some(Instant::now() + Duration::from_millis(500));
-                    } else {
-                        self.dcomp_retry = None;
-                    }
-                }
                 if let Some(surface) = self.dcomp.as_mut() {
-                    let src = self.glass.gpu_frame_source(s);
+                    let src = self.glass.gpu_frame_source(s, c.dpi);
                     let (fk, sharp_opt) = match src {
                         Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
                         None => (0, None),
@@ -284,24 +310,8 @@ impl SecondaryBar {
                     })
                     .unwrap_or(false);
                     if !ok {
-                        // 必须先释放旧 IDCompositionTarget 再重建，否则 CreateTargetForHwnd 必报 ALREADY_COMPOSED。
-                        self.dcomp = None;
-                        crate::render_gpu::reset_engine();
-                        self.dcomp = crate::render_gpu::with_engine(|eng| {
-                            eng.create_dcomp_surface(
-                                self.hwnd,
-                                c.dib.size.cx as u32,
-                                c.dib.size.cy as u32,
-                            )
-                            .ok()
-                        })
-                        .flatten();
-                        if self.dcomp.is_none() {
-                            self.dcomp_retry = Some(Instant::now() + Duration::from_millis(500));
-                        } else {
-                            self.dcomp_retry = None;
-                            self.dirty = true;
-                        }
+                        // 上抛给 App 统一清理全屏旧 IDCompositionTarget 再重建引擎，避免主副屏乒乓互炸。
+                        need_global_reset = true;
                     }
                 }
             } else {
@@ -312,27 +322,13 @@ impl SecondaryBar {
                 let _ = c.present(self.hwnd, pt, 255);
             }
         }
+        need_global_reset
     }
 
     pub fn hit(&self, screen_pt: POINT) -> Option<usize> {
         let x = (screen_pt.x - self.screen.left) as f32 / self.canvas.dpi;
         let y = (screen_pt.y - self.screen.top) as f32 / self.canvas.dpi;
         self.pills.iter().position(|p| p.hit_in(x, y, self.canvas.h))
-    }
-
-    pub fn opaque_at(&self, screen_pt: POINT, s: &Value) -> bool {
-        if s.dec("BarBgOpacity") > 0.01
-            || (s.num("PillMaterial") >= 3 && s.dec("GlassGapFill") > 0.01)
-            || s.num("BarStyle") == 3
-            || self.hit(screen_pt).is_some()
-        {
-            return true;
-        }
-        let x = (screen_pt.x - self.screen.left) as f32 / self.canvas.dpi;
-        let y = (screen_pt.y - self.screen.top) as f32 / self.canvas.dpi;
-        bar::island_rects(&self.pills, self.canvas.w, s)
-            .into_iter()
-            .any(|(ix, iy, iw, ih)| x >= ix && x < ix + iw && y >= iy && y < iy + ih)
     }
 }
 
@@ -465,9 +461,10 @@ impl MultiBar {
         dynamic_accent: Option<u32>,
         opened: Option<&bar::Pill>,
         panel_screen: RECT,
-    ) {
+    ) -> bool {
+        let mut need_reset = false;
         for b in &mut self.bars {
-            b.render(
+            if b.render(
                 s,
                 folders,
                 folders_loaded,
@@ -479,13 +476,61 @@ impl MultiBar {
                 dynamic_accent,
                 opened,
                 panel_screen,
-            );
+            ) {
+                need_reset = true;
+            }
         }
+        need_reset
+    }
+
+    pub fn clear_all_dcomp(&mut self) {
+        for b in &mut self.bars {
+            b.dcomp = None;
+            b.dcomp_retry = None;
+            b.dirty = true;
+        }
+    }
+
+    pub fn clear_music_caches(&mut self) {
+        for b in &mut self.bars {
+            b.music.clear();
+        }
+    }
+
+    /// 锁屏解锁或睡眠恢复后同步清除副屏遮挡状态并触发重绘。
+    pub fn on_resume(&mut self) {
+        for b in &mut self.bars {
+            b.covered = false;
+            b.covered_since = None;
+            b.dirty = true;
+        }
+    }
+
+    pub fn any_hovered(&self) -> bool {
+        self.bars
+            .iter()
+            .any(|b| b.hover.is_some() || b.pressed.is_some())
+    }
+
+    pub fn any_drop_active(&self) -> bool {
+        self.bars
+            .iter()
+            .any(|b| b.target.as_ref().is_some_and(|t| t.active().is_some()))
     }
 
     pub fn release_all_glass(&mut self) {
         for b in &mut self.bars {
             b.glass.sleep();
+        }
+    }
+
+    /// 胶囊材质切回纯色时彻底释放副屏玻璃状态并撤销 `WDA_EXCLUDEFROMCAPTURE`，避免截屏/录屏中副屏隐身。
+    pub fn reset_all_glass(&mut self) {
+        for b in &mut self.bars {
+            b.glass = Default::default();
+            unsafe {
+                let _ = SetWindowDisplayAffinity(b.hwnd, WDA_NONE);
+            }
         }
     }
 

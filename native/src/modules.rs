@@ -7,14 +7,24 @@ use crate::config::Pref;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    ffi::OsString,
     io::Read,
-    os::windows::process::CommandExt,
+    os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt},
+    path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        },
+        SystemInformation::GetSystemDirectoryW,
+    },
     UI::WindowsAndMessaging::PostMessageW,
 };
 
@@ -116,6 +126,7 @@ pub struct ModuleRegistry {
     specs: Vec<WidgetSpec>,
     outputs: Arc<Mutex<HashMap<String, String>>>,
     ctl: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>, // (stop, paused)
+    paused: bool,
     wake: isize,
 }
 
@@ -135,7 +146,8 @@ impl ModuleRegistry {
         self.wake = hwnd.0 as isize;
     }
 
-    pub fn set_paused(&self, paused: bool) {
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
         if let Some(ctl) = &self.ctl
             && let Ok(mut g) = ctl.0.lock()
             && g.1 != paused
@@ -166,7 +178,7 @@ impl ModuleRegistry {
         if self.specs.is_empty() {
             return;
         }
-        let ctl = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let ctl = Arc::new((Mutex::new((false, self.paused)), Condvar::new()));
         self.ctl = Some(ctl.clone());
         let specs = self.specs.clone();
         let outputs = self.outputs.clone();
@@ -259,13 +271,62 @@ impl ModuleRegistry {
     }
 }
 
+fn system_exe(name: &str) -> Option<PathBuf> {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if !(1..=buf.len()).contains(&n) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..n])).join(name))
+}
+
+struct KillJob(HANDLE);
+impl KillJob {
+    fn new_kill_on_close() -> Option<Self> {
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+    fn attach(&self, child: &std::process::Child) {
+        unsafe {
+            let _ = AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle()));
+        }
+    }
+}
+impl Drop for KillJob {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 fn run_command_line_timeout(
     cmd: &str,
     timeout: Duration,
     ctl: &Arc<(Mutex<(bool, bool)>, Condvar)>,
 ) -> String {
-    let Ok(mut child) = Command::new("cmd")
-        .args(["/C", cmd])
+    let Some(cmd_exe) = system_exe("cmd.exe") else {
+        return String::new();
+    };
+    let job = KillJob::new_kill_on_close();
+    // 使用 /S /C + raw_arg 精确透传带空格/引号的命令，防止 Rust MSVC 参数转义破坏合法命令。
+    let Ok(mut child) = Command::new(cmd_exe)
+        .raw_arg(format!("/S /C \"{cmd}\""))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -274,13 +335,16 @@ fn run_command_line_timeout(
     else {
         return String::new();
     };
-    // 异步消耗 stdout（限量 8KB），防止输出超 4KB 填满 Windows 匿名管道缓冲区死锁。
-    let reader = child.stdout.take().map(|mut pipe| {
-        std::thread::Builder::new()
+    if let Some(j) = &job {
+        j.attach(&child);
+    }
+    // 异步消耗 stdout（限量 4KB），并通过有界超时通道回传，绝不因孙进程继承管道句柄而永久死锁 join()。
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = std::thread::Builder::new()
             .name("YukiDesk PluginRead".into())
             .spawn(move || {
                 let mut buf = Vec::with_capacity(512);
-                let mut discard = [0u8; 512];
                 let mut chunk = [0u8; 512];
                 loop {
                     let Ok(n) = pipe.read(&mut chunk) else {
@@ -292,14 +356,13 @@ fn run_command_line_timeout(
                     if buf.len() < 4096 {
                         let take = n.min(4096 - buf.len());
                         buf.extend_from_slice(&chunk[..take]);
-                    } else {
-                        let _ = &mut discard;
                     }
                 }
-                buf
-            })
-            .ok()
-    });
+                let _ = tx.send(buf);
+            });
+    } else {
+        drop(tx);
+    }
     let start = Instant::now();
     let mut timed_out = false;
     loop {
@@ -308,28 +371,28 @@ fn run_command_line_timeout(
         }
         if start.elapsed() >= timeout || ctl.0.lock().unwrap_or_else(|e| e.into_inner()).0 {
             timed_out = true;
-            // 优先使用 taskkill /T 清理子进程树，失败再退回 child.kill()
-            let pid = child.id().to_string();
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid, "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            if let Some(tk) = system_exe("taskkill.exe") {
+                let pid = child.id().to_string();
+                let _ = Command::new(tk)
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    let out = reader
-        .flatten()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // 显式关闭 Job 句柄由内核立即清扫整棵进程树与遗留管道写端。
+    drop(job);
     if timed_out {
         return String::new();
     }
+    let out = rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
     let text = String::from_utf8_lossy(&out);
     text.lines()
         .next()

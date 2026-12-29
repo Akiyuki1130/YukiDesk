@@ -82,8 +82,18 @@ try {
     if (-not (Test-Path -LiteralPath $installersDir)) {
         New-Item -ItemType Directory -Path $installersDir | Out-Null
     }
-    # 可选代码签名钩子：设置 $env:SIGNTOOL 与 $env:SIGN_CERT_SHA1 时自动签名二进制与安装包
-    if ($env:SIGNTOOL -and $env:SIGN_CERT_SHA1 -and (Test-Path -LiteralPath $env:SIGNTOOL)) {
+    # 可选代码签名钩子：一旦配置了 SIGNTOOL 或 SIGN_CERT_SHA1，必须两者齐全且路径有效，避免静默产出未签名包
+    $doSign = $false
+    if ($env:SIGNTOOL -or $env:SIGN_CERT_SHA1) {
+        if (-not $env:SIGNTOOL -or -not $env:SIGN_CERT_SHA1) {
+            throw 'SIGNTOOL and SIGN_CERT_SHA1 must both be set for code signing.'
+        }
+        if (-not (Test-Path -LiteralPath $env:SIGNTOOL -PathType Leaf)) {
+            throw "SIGNTOOL executable not found: $env:SIGNTOOL"
+        }
+        $doSign = $true
+    }
+    if ($doSign) {
         & $env:SIGNTOOL sign /sha1 $env:SIGN_CERT_SHA1 /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $file.FullName
         if ($LASTEXITCODE -ne 0) { throw 'Code signing binary failed.' }
     }
@@ -93,7 +103,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
         $name = "YukiDesk-Setup-$Arch-$releaseVersion.exe"
         $path = Join-Path $installersDir $name
-        if ($env:SIGNTOOL -and $env:SIGN_CERT_SHA1 -and (Test-Path -LiteralPath $env:SIGNTOOL)) {
+        if ($doSign) {
             & $env:SIGNTOOL sign /sha1 $env:SIGN_CERT_SHA1 /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $path
             if ($LASTEXITCODE -ne 0) { throw 'Code signing installer failed.' }
         }

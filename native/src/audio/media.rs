@@ -55,7 +55,7 @@ impl Timeline {
             .PlaybackRate()
             .and_then(|r| r.Value())
             .ok()
-            .filter(|x| x.is_finite())
+            .filter(|x| x.is_finite() && *x > 0. && *x <= 16.)
             .unwrap_or(1.);
         let Ok(info) = session.GetTimelineProperties() else {
             return Ok(Self {
@@ -284,20 +284,40 @@ impl ManagerWatch {
 
     fn select(&self, preferred: &str, state: &Shared<State>) -> Result<Option<Session>> {
         let mut sources = Vec::<(String, String)>::new();
-        let mut selected = None;
+        let current = self.manager.GetCurrentSession().ok();
+        let mut selected: Option<(u8, Session)> = None;
         for s in self.manager.GetSessions()? {
             let Ok(id) = s.SourceAppUserModelId() else {
                 continue;
             };
             let id = id.to_string();
-            if id.is_empty() || sources.iter().any(|(key, _)| key.eq_ignore_ascii_case(&id)) {
+            if id.is_empty() {
                 continue;
             }
-            if preferred.eq_ignore_ascii_case(&id) {
-                selected = Some(s)
+            if !sources.iter().any(|(key, _)| key.eq_ignore_ascii_case(&id)) {
+                let title = source_title(&id);
+                sources.push((id.clone(), title));
             }
-            let title = source_title(&id);
-            sources.push((id, title));
+            // 同应用多标签页（如 Chrome/Edge）按「正在播放 > 系统当前会话 > 其余」择优，绝不锁死首个已暂停标签页。
+            if !preferred.is_empty() && preferred.eq_ignore_ascii_case(&id) {
+                let is_playing = s
+                    .GetPlaybackInfo()
+                    .and_then(|p| p.PlaybackStatus())
+                    .is_ok_and(|st| st == Playback::Playing);
+                let is_current = current.as_ref().is_some_and(|c| c == &s);
+                let rank = if is_playing && is_current {
+                    3
+                } else if is_playing {
+                    2
+                } else if is_current {
+                    1
+                } else {
+                    0
+                };
+                if selected.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    selected = Some((rank, s));
+                }
+            }
         }
         {
             let mut data = state.lock().unwrap();
@@ -308,9 +328,10 @@ impl ManagerWatch {
         }
         // 固定了来源却未运行时，保持空闲，避免操控别的播放器。
         if preferred.is_empty() {
-            selected = self.manager.GetCurrentSession().ok()
+            Ok(current)
+        } else {
+            Ok(selected.map(|(_, s)| s))
         }
-        Ok(selected)
     }
 }
 
@@ -454,9 +475,13 @@ impl SessionWatch {
         };
         if wait!(self.session.TryChangePlaybackPositionAsync(ticks))? {
             let mut data = state.lock().unwrap();
-            data.timeline.position = ticks as f64 / TICKS - data.timeline.start;
-            data.timeline.observed = Some(Instant::now());
-            data.bump();
+            // 异步 seek 返回时若期间已切歌，绝不把旧曲进度覆写到新曲。
+            if data.track == track {
+                data.timeline.position =
+                    (ticks as f64 / TICKS - data.timeline.start).clamp(0., data.timeline.duration);
+                data.timeline.observed = Some(Instant::now());
+                data.bump();
+            }
         }
         Ok(())
     }

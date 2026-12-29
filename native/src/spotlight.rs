@@ -67,24 +67,36 @@ pub struct SpotItem {
 
 static START_APPS: OnceLock<Vec<(String, String)>> = OnceLock::new();
 static START_APPS_WARMING: AtomicBool = AtomicBool::new(false);
+static INDEX_DIRTY: AtomicBool = AtomicBool::new(false);
 
-fn start_apps_cached() -> &'static [(String, String)] {
+fn start_apps_cached(wake: isize) -> &'static [(String, String)] {
     if let Some(list) = START_APPS.get() {
         return list.as_slice();
     }
-    warm_start_apps_async();
+    warm_start_apps_async(wake);
     &[]
 }
 
-pub fn warm_start_apps_async() {
+pub fn warm_start_apps_async(wake: isize) {
     if START_APPS.get().is_some() || START_APPS_WARMING.swap(true, Ordering::AcqRel) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("YukiDesk StartApps".into())
-        .spawn(|| {
+        .spawn(move || {
             let _ = START_APPS.set(scan_start_menu());
             START_APPS_WARMING.store(false, Ordering::Release);
+            INDEX_DIRTY.store(true, Ordering::Release);
+            if wake != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(wake as *mut _)),
+                        crate::WM_WAKE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         });
 }
 
@@ -261,6 +273,9 @@ pub fn eval_unit_convert(q: &str) -> Option<(String, String)> {
     let split = left
         .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')?;
     let num: f64 = left[..split].trim().parse().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
     let from_unit = left[split..].trim();
     if from_unit.is_empty() || to_unit.is_empty() {
         return None;
@@ -274,6 +289,9 @@ pub fn eval_unit_convert(q: &str) -> Option<(String, String)> {
         _ => None,
     };
     if let Some((res, sym)) = temp {
+        if !res.is_finite() {
+            return None;
+        }
         let txt = format!("{res:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
         return Some((format!("{txt} {sym}"), format!("温度换算：{left} → {txt} {sym}")));
     }
@@ -290,6 +308,9 @@ pub fn eval_unit_convert(q: &str) -> Option<(String, String)> {
     };
     if let (Some(f), Some(t)) = (len_m(from_unit), len_m(to_unit)) {
         let res = num * f / t;
+        if !res.is_finite() {
+            return None;
+        }
         let txt = format!("{res:.4}").trim_end_matches('0').trim_end_matches('.').to_owned();
         return Some((format!("{txt} {to_unit}"), format!("长度换算：{left} → {txt} {to_unit}")));
     }
@@ -304,6 +325,9 @@ pub fn eval_unit_convert(q: &str) -> Option<(String, String)> {
     };
     if let (Some(f), Some(t)) = (data_b(from_unit), data_b(to_unit)) {
         let res = num * f / t;
+        if !res.is_finite() {
+            return None;
+        }
         let txt = format!("{res:.4}").trim_end_matches('0').trim_end_matches('.').to_owned();
         return Some((format!("{txt} {}", to_unit.to_ascii_uppercase()), format!("存储换算：{left} → {txt} {}", to_unit.to_ascii_uppercase())));
     }
@@ -317,6 +341,9 @@ pub fn eval_unit_convert(q: &str) -> Option<(String, String)> {
     };
     if let (Some(f), Some(t)) = (wt_g(from_unit), wt_g(to_unit)) {
         let res = num * f / t;
+        if !res.is_finite() {
+            return None;
+        }
         let txt = format!("{res:.4}").trim_end_matches('0').trim_end_matches('.').to_owned();
         return Some((format!("{txt} {to_unit}"), format!("重量换算：{left} → {txt} {to_unit}")));
     }
@@ -387,7 +414,7 @@ fn parse_mul_div(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
             Some(b'/') => {
                 *pos += 1;
                 let rhs = parse_pow(b, pos, depth + 1)?;
-                if rhs.abs() < 1e-15 {
+                if rhs == 0.0 {
                     return None;
                 }
                 acc /= rhs;
@@ -395,7 +422,7 @@ fn parse_mul_div(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
             Some(b'%') => {
                 *pos += 1;
                 let rhs = parse_pow(b, pos, depth + 1)?;
-                if rhs.abs() < 1e-15 {
+                if rhs == 0.0 {
                     return None;
                 }
                 acc %= rhs;
@@ -565,6 +592,7 @@ pub struct Spotlight {
     last_index_at: Option<Instant>,
     open_windows: Vec<(isize, String)>,
     frecency: HashMap<String, u32>,
+    frecency_dirty: bool,
 }
 
 impl Spotlight {
@@ -590,11 +618,23 @@ impl Spotlight {
             last_index_at: None,
             open_windows: Vec::new(),
             frecency: HashMap::new(),
+            frecency_dirty: false,
         }
     }
 
     pub fn set_wake(&mut self, hwnd: HWND) {
         self.wake = hwnd.0 as isize;
+    }
+
+    pub fn take_index_dirty(&self) -> bool {
+        INDEX_DIRTY.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn flush_frecency_if_dirty(&mut self, dir: &Path) {
+        if self.frecency_dirty {
+            self.frecency_dirty = false;
+            self.save_frecency(dir);
+        }
     }
 
     pub fn load_frecency(&mut self, dir: &Path) {
@@ -643,19 +683,29 @@ impl Spotlight {
         self.pressed = None;
         self.composing = false;
         self.high_surrogate = None;
-        warm_start_apps_async();
+        warm_start_apps_async(self.wake);
         self.schedule_file_index(folders);
         self.open_windows = enum_open_windows(self.hwnd);
         self.refresh_results(s, clip);
         let screen = os::reveal_screen(s);
         let dpi = os::dpi_for_rect(screen) * s.dec("Scale");
-        let w = (640. * dpi).round() as i32;
-        let h = (448. * dpi).round() as i32;
+        let avail_w = (screen.right - screen.left - 24).max(320);
+        let avail_h = (screen.bottom - screen.top - 48).max(280);
+        let scale = dpi
+            .min(avail_w as f32 / 640.)
+            .min(avail_h as f32 / 448.)
+            .max(0.5);
+        let w = (640. * scale).round().min(avail_w as f32) as i32;
+        let h = (448. * scale).round().min(avail_h as f32) as i32;
+        let max_x = (screen.right - w - 8).max(screen.left + 8);
+        let max_y = (screen.bottom - h - 12).max(screen.top + 12);
         self.point = POINT {
-            x: screen.left + (screen.right - screen.left - w) / 2,
-            y: screen.top + ((screen.bottom - screen.top) as f32 * 0.22) as i32,
+            x: (screen.left + (screen.right - screen.left - w) / 2)
+                .clamp(screen.left + 8, max_x),
+            y: (screen.top + ((screen.bottom - screen.top) as f32 * 0.22) as i32)
+                .clamp(screen.top + 12, max_y),
         };
-        if let Ok(c) = Canvas::new(w, h, dpi) {
+        if let Ok(c) = Canvas::new(w, h, scale) {
             self.canvas = Some(c);
             self.visible = true;
             self.draw(s);
@@ -765,6 +815,7 @@ impl Spotlight {
                 if let Ok(mut guard) = target.lock() {
                     *guard = out;
                 }
+                INDEX_DIRTY.store(true, Ordering::Release);
                 if wake != 0 {
                     unsafe {
                         let _ = PostMessageW(
@@ -894,7 +945,10 @@ impl Spotlight {
 
         // 1. 科学计算器
         if let Some(val) = eval_expr(q) {
-            let formatted = if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+            let val = if val == 0.0 { 0.0 } else { val };
+            let formatted = if val != 0.0 && (val.abs() >= 1e15 || val.abs() < 1e-6) {
+                format!("{val:.6e}")
+            } else if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
                 format!("{}", val.round() as i64)
             } else {
                 format!("{val:.6}")
@@ -1051,7 +1105,7 @@ impl Spotlight {
                     SpotAction::OpenPath(path),
                 );
             }
-            for (name, path) in start_apps_cached() {
+            for (name, path) in start_apps_cached(self.wake) {
                 if files::matches(name, q) {
                     self.push_item(
                         format!("app:{path}"),
@@ -1204,7 +1258,17 @@ impl Spotlight {
 
     fn execute_index(&mut self, idx: usize) -> Option<SpotAction> {
         let item = self.items.get(idx)?.clone();
-        *self.frecency.entry(item.key).or_insert(0) += 1;
+        if !item.key.starts_with("win:") {
+            let entry = self.frecency.entry(item.key).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if self.frecency.len() > 512 {
+                let mut sorted: Vec<(String, u32)> = self.frecency.drain().collect();
+                sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                sorted.truncate(256);
+                self.frecency = sorted.into_iter().collect();
+            }
+            self.frecency_dirty = true;
+        }
         self.close();
         Some(item.action)
     }

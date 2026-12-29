@@ -40,16 +40,18 @@ fn dropped_paths(data: &IDataObject) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         if let Ok(mut medium) = data.GetData(&fmt) {
-            let hdrop = HDROP(medium.u.hGlobal.0);
-            if !hdrop.0.is_null() {
-                let count = DragQueryFileW(hdrop, u32::MAX, None).min(256);
-                for i in 0..count {
-                    let needed = DragQueryFileW(hdrop, i, None) as usize;
-                    if needed > 0 && needed < 32768 {
-                        let mut buf = vec![0u16; needed + 1];
-                        let n = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
-                        if n > 0 && n <= needed {
-                            out.push(String::from_utf16_lossy(&buf[..n]));
+            if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+                let hdrop = HDROP(medium.u.hGlobal.0);
+                if !hdrop.0.is_null() {
+                    let count = DragQueryFileW(hdrop, u32::MAX, None).min(256);
+                    for i in 0..count {
+                        let needed = DragQueryFileW(hdrop, i, None) as usize;
+                        if needed > 0 && needed < 32768 {
+                            let mut buf = vec![0u16; needed + 1];
+                            let n = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                            if n > 0 && n <= needed {
+                                out.push(String::from_utf16_lossy(&buf[..n]));
+                            }
                         }
                     }
                 }
@@ -163,14 +165,18 @@ fn save_dropped_text(data: &IDataObject, dir: &str) -> Option<String> {
     };
     let text = unsafe {
         let mut medium = data.GetData(&format).ok()?;
-        let max_u16 = (GlobalSize(medium.u.hGlobal) / 2).min(65536);
-        let ptr = GlobalLock(medium.u.hGlobal).cast::<u16>();
         let mut s = String::new();
-        if !ptr.is_null() && max_u16 > 0 {
-            let slice = std::slice::from_raw_parts(ptr, max_u16);
-            let len = slice.iter().position(|&ch| ch == 0).unwrap_or(slice.len());
-            s = String::from_utf16_lossy(&slice[..len]);
-            let _ = GlobalUnlock(medium.u.hGlobal);
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let max_u16 = (GlobalSize(medium.u.hGlobal) / 2).min(65536);
+            let ptr = GlobalLock(medium.u.hGlobal).cast::<u16>();
+            if !ptr.is_null() {
+                if max_u16 > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, max_u16);
+                    let len = slice.iter().position(|&ch| ch == 0).unwrap_or(slice.len());
+                    s = String::from_utf16_lossy(&slice[..len]);
+                }
+                let _ = GlobalUnlock(medium.u.hGlobal);
+            }
         }
         ReleaseStgMedium(&mut medium);
         s
@@ -180,8 +186,9 @@ fn save_dropped_text(data: &IDataObject, dir: &str) -> Option<String> {
         return None;
     }
     let stamp = shell::now();
+    // 严格拦截 \r/\n 等控制字符与空白，防止 .url INI 键注入（如 IconFile=\\attacker\... SMB 凭据外泄）。
     let is_url = (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && !trimmed.contains('\n')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
         && trimmed.len() < 1024;
     let (name, body) = if is_url {
         let host = trimmed

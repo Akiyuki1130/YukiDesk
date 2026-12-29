@@ -356,7 +356,8 @@ impl Frame {
         for (j, row) in bytes.chunks_exact_mut(width as usize * 4).enumerate() {
             let py = (j as f32 + 0.5) * dy;
             let sy = (y + py) * scale;
-            let y_inside = r == 0. || (py >= inner_y_min && py <= inner_y_max);
+            let y_in_edge = py >= inner_y_min && py <= inner_y_max;
+            let y_in_r = py >= r && py <= h - r;
             let vy = py - cy;
             let qy = vy.abs() - cy + r;
             let row_idx = ((sy as usize).min(self.height - 1)) * self.width;
@@ -369,7 +370,11 @@ impl Frame {
                 } else {
                     0
                 };
-                if y_inside && (r == 0. || (px >= inner_x_min && px <= inner_x_max)) {
+                // 仅对严格位于圆角十字安全内区的像素走查表快路径，避免在 45° 圆角高光区切出直角阶梯。
+                let safe_interior = r == 0.
+                    || (y_in_r && px >= inner_x_min && px <= inner_x_max)
+                    || (y_in_edge && px >= r && px <= w - r);
+                if safe_interior {
                     if style.opacity <= 0. {
                         continue;
                     }
@@ -725,8 +730,9 @@ impl Glass {
         let style_cfg = Style::new(s);
         let blur_radius = if panel { 34. } else { style_cfg.blur };
         let blur = (blur_radius * c.dpi * 0.21).round().clamp(0., 80.) as usize;
-        // 仅在顶栏确实使用 DComp GPU 批量管线时跳过后台 CPU 3 趟模糊，软件降级路径保留真模糊。
-        let skip_cpu_blur = !panel && use_dcomp_batch && s["GpuAccel"] != false;
+        // 仅依据实际运行的 DComp 管线决定是否跳过后台 CPU 模糊；
+        // 运行时切换 GpuAccel 不会销毁重建窗口，防止关开关后双算。
+        let skip_cpu_blur = !panel && use_dcomp_batch;
         let spec = Spec {
             hwnd: key.0,
             area,
@@ -813,8 +819,8 @@ impl Glass {
         changed
     }
 
-    /// 为零 CPU 回读 GPU 批量液态玻璃管线提供当前整帧源纹理信息 `(frame_key, sharp_bgra, w, h, blur_radius)`。
-    pub fn gpu_frame_source(&self, s: &Value) -> Option<(u64, &[u8], u32, u32, f32)> {
+    /// 为零 CPU 回读 GPU 批量液态玻璃管线提供当前整帧源纹理信息 `(frame_key, sharp_bgra, w, h, blur_radius_px)`。
+    pub fn gpu_frame_source(&self, s: &Value, dpi: f32) -> Option<(u64, &[u8], u32, u32, f32)> {
         let spec = self.spec?;
         if self.frame.sharp.is_empty() || self.frame.width == 0 || self.frame.height == 0 {
             return None;
@@ -832,7 +838,7 @@ impl Glass {
             bytes,
             self.frame.width as u32,
             self.frame.height as u32,
-            style.blur,
+            style.blur * dpi.max(0.5),
         ))
     }
 
@@ -1098,7 +1104,7 @@ impl Glass {
                         sharp_bytes,
                         src_w,
                         src_h,
-                        shape.style.blur,
+                        shape.style.blur * c.dpi.max(0.5),
                         width,
                         height,
                         uniforms,

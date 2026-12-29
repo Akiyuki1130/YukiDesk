@@ -194,6 +194,10 @@ impl App {
 
     pub(super) fn sync_file_menu(&mut self) {
         let Some(file) = &self.file else { return };
+        if file.menu_layout().is_none() {
+            self.finish_file_menu();
+            return;
+        }
         let first = self.flyout.canvas.is_none();
         if file.menu_closing() {
             if self.flyout.canvas.is_none()

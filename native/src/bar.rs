@@ -18,6 +18,8 @@ use windows::Win32::Foundation::RECT;
 pub struct MusicBarState {
     inner: Option<NowPlaying>,
     accent_cover_ptr: usize,
+    accent_thumb: Vec<u8>,
+    accent_thumb_id: u64,
     accent_color: Option<u32>,
 }
 
@@ -33,18 +35,25 @@ impl MusicBarState {
         self.inner = None;
     }
 
-    /// 预同步专辑主色（按封面指针缓存，保证频谱在音乐胶囊之前或单独启用时零滞后联动）。
+    /// 预同步专辑缩略图与主色（按封面指针单次计算并复用于频谱与音乐胶囊，消除双算与色偏）。
     fn sync_album_accent(&mut self, a: &audio::Snapshot) {
         if let Some(cover) = &a.cover {
             let ptr = Arc::as_ptr(cover) as usize;
             if ptr != self.accent_cover_ptr {
                 self.accent_cover_ptr = ptr;
-                let thumb = thumbnail(cover);
-                self.accent_color = (!thumb.is_empty())
-                    .then(|| crate::draw::dominant_color(&thumb, 72, 72));
+                self.accent_thumb = thumbnail(cover);
+                self.accent_thumb_id = if self.accent_thumb.is_empty() {
+                    0
+                } else {
+                    crate::draw::next_bitmap_id()
+                };
+                self.accent_color = (!self.accent_thumb.is_empty())
+                    .then(|| crate::draw::dominant_color(&self.accent_thumb, 72, 72));
             }
         } else {
             self.accent_cover_ptr = 0;
+            self.accent_thumb.clear();
+            self.accent_thumb_id = 0;
             self.accent_color = None;
         }
     }
@@ -77,31 +86,31 @@ struct Song {
     id: u64,
     label: String,
     width: f32,
+    dpi_bits: u32,
     offset: f32,
     cover: Option<Arc<audio::Cover>>,
     thumb: Vec<u8>,
     thumb_id: u64,
-    accent: u32,
 }
 
 impl Song {
-    fn new(c: &Canvas, p: &Pill, a: &audio::Snapshot) -> Self {
+    fn new(c: &Canvas, p: &Pill, a: &audio::Snapshot, cached: (&[u8], u64)) -> Self {
         let width = media_title_width(c, &p.name);
         let mut song = Self {
             id: a.track,
             label: p.name.clone(),
             width,
+            dpi_bits: c.dpi.to_bits(),
             offset: 0.,
             cover: None,
             thumb: vec![],
             thumb_id: 0,
-            accent: 0xffb995,
         };
-        song.album(a);
+        song.album(a, cached);
         song
     }
 
-    fn album(&mut self, a: &audio::Snapshot) {
+    fn album(&mut self, a: &audio::Snapshot, cached: (&[u8], u64)) {
         if let Some(cover) = &a.cover {
             if self
                 .cover
@@ -110,22 +119,17 @@ impl Song {
             {
                 return;
             }
-            self.thumb = thumbnail(cover);
-            self.thumb_id = if self.thumb.is_empty() {
-                0
-            } else {
-                crate::draw::next_bitmap_id()
-            };
-            self.accent = crate::draw::dominant_color(&cover.bgra, cover.width, cover.height);
+            self.thumb = cached.0.to_vec();
+            self.thumb_id = cached.1;
             self.cover = Some(cover.clone());
         } else {
             self.cover = None;
             self.thumb.clear();
             self.thumb_id = 0;
-            self.accent = 0xffb995;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         c: &Canvas,
@@ -267,14 +271,23 @@ impl NowPlaying {
         pill_h: f32,
         a: &audio::Snapshot,
         duration: Duration,
+        cached_thumb: (&[u8], u64),
+        accent_color: u32,
     ) {
         let now = Instant::now();
         if self.current.id != a.track || self.current.label != p.name {
-            self.previous = Some(std::mem::replace(&mut self.current, Song::new(c, p, a)));
+            self.previous = Some(std::mem::replace(
+                &mut self.current,
+                Song::new(c, p, a, cached_thumb),
+            ));
             self.changed = now;
             self.enabled = animations_enabled();
         } else {
-            self.current.album(a)
+            if self.current.dpi_bits != c.dpi.to_bits() {
+                self.current.width = media_title_width(c, &self.current.label);
+                self.current.dpi_bits = c.dpi.to_bits();
+            }
+            self.current.album(a, cached_thumb)
         }
         self.animating = false;
         self.resume = None;
@@ -316,7 +329,7 @@ impl NowPlaying {
             let py = bar_y + pill_h - 3.0;
             c.tint(bx, py, bar_w, 1.8, 0.9, fg, 0.14);
             if frac > 0.01 {
-                c.tint(bx, py, bar_w * frac, 1.8, 0.9, self.current.accent, 0.92);
+                c.tint(bx, py, bar_w * frac, 1.8, 0.9, accent_color, 0.92);
             }
         }
     }
@@ -578,11 +591,17 @@ pub fn build_with_widgets(
 }
 pub fn arrange(mut p: Vec<Pill>, width: f32) -> (Vec<Pill>, Vec<Pill>) {
     let space = (width - 16.).max(0.);
+    let zone_gaps = |items: &[Pill], has_more: bool| -> f32 {
+        let z0 = items.iter().any(|v| v.zone.clamp(0, 2) == 0);
+        let z1 = items.iter().any(|v| v.zone.clamp(0, 2) == 1);
+        let z2 = has_more || items.iter().any(|v| v.zone.clamp(0, 2) == 2);
+        (if z0 && z1 { 6. } else { 0. }) + (if z1 && z2 { 6. } else { 0. })
+    };
     let mut used: f32 = p.iter().map(|v| v.width + 6.).sum();
     let mut overflow = vec![];
-    if used > space {
+    if used + zone_gaps(&p, false) > space {
         used += 44.;
-        while used > space && !p.is_empty() {
+        while used + zone_gaps(&p, true) > space && !p.is_empty() {
             let index = p
                 .iter()
                 .rposition(|v| !v.keep)
@@ -808,7 +827,10 @@ pub fn paint_with_music_batch(
             }
             if min_x.is_finite() && max_r > min_x {
                 let ix = (min_x - 3.).max(2.);
-                let iw = (max_r - min_x + 6.).min(c.w - ix - 2.);
+                let iw = (max_r - min_x + 6.).min((c.w - ix - 2.).max(0.));
+                if iw <= 0. {
+                    continue;
+                }
                 if !use_gpu_batch {
                     c.shadow(ix, y, iw, pill_h, r, 1.5, c.dark);
                 }
@@ -855,7 +877,8 @@ pub fn paint_with_music_batch(
             .map(|p| p.x + p.width)
             .fold(f32::NEG_INFINITY, f32::max);
         let ix = (min_x - 5.).max(4.);
-        let iw = (max_r - min_x + 10.).min(c.w - ix - 4.);
+        let iw = (max_r - min_x + 10.).min((c.w - ix - 4.).max(0.));
+        if iw > 0. {
         if !use_gpu_batch {
             c.shadow(ix, y, iw, pill_h, r, 1.8, c.dark);
         }
@@ -890,6 +913,7 @@ pub fn paint_with_music_batch(
                 s.dec("BorderOpacity"),
                 s.dec("BorderThickness").clamp(0., 4.),
             );
+        }
         }
     } else if bar_style == 3 {
         // 贴边极简整条：顶部零边距贴合 + 花壁纸护底 + 1px 底边精致分隔线
@@ -1066,18 +1090,15 @@ pub fn paint_with_music_batch(
                             );
                         }
                     }
-                    // 2: 丝滑贝塞尔波浪
+                    // 2: 丝滑贝塞尔波浪（栈数组零堆分配）
                     2 => {
-                        let pts: Vec<(f32, f32)> = a
-                            .bands
-                            .iter()
-                            .enumerate()
-                            .map(|(i, b)| {
-                                let v = b.clamp(0., 1.);
-                                (base_x + 1.6 + i as f32 * 6., y + pill_h - 9. - 18. * v)
-                            })
-                            .collect();
-                        c.draw_area_curve(&pts, y + 6., y + pill_h - 8., spec_col, 0.28, 1.8);
+                        let mut pts = [(0f32, 0f32); 16];
+                        let n = a.bands.len().min(16);
+                        for (i, b) in a.bands.iter().take(n).enumerate() {
+                            let v = b.clamp(0., 1.);
+                            pts[i] = (base_x + 1.6 + i as f32 * 6., y + pill_h - 9. - 18. * v);
+                        }
+                        c.draw_area_curve(&pts[..n], y + 6., y + pill_h - 8., spec_col, 0.28, 1.8);
                     }
                     // 3: 极简点阵
                     3 => {
@@ -1129,8 +1150,10 @@ pub fn paint_with_music_batch(
                 );
             }
             "music" => {
+                let cached = (music.accent_thumb.as_slice(), music.accent_thumb_id);
+                let accent_color = music.accent_color.unwrap_or(0xffb995);
                 let playback = music.inner.get_or_insert_with(|| NowPlaying {
-                    current: Song::new(c, p, a),
+                    current: Song::new(c, p, a, cached),
                     previous: None,
                     changed: Instant::now(),
                     enabled: animations_enabled(),
@@ -1145,6 +1168,8 @@ pub fn paint_with_music_batch(
                     pill_h,
                     a,
                     Duration::from_millis(s.num("AnimationDurationMs").clamp(0, 1200) as u64),
+                    cached,
+                    accent_color,
                 );
             }
             "volume" | "battery" => {
@@ -1348,7 +1373,7 @@ mod tests {
                 zone: 2,
                 keep: false,
             };
-            let mut song = Song::new(&canvas, &p, &audio);
+            let mut song = Song::new(&canvas, &p, &audio, (&[], 0));
             song.offset = 30.0;
             canvas.start();
             song.draw(&canvas, &p, 0xffffff, 4., 38., 0., true);

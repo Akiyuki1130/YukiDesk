@@ -205,13 +205,13 @@ impl Panel {
 
     fn draw_devices(&mut self, c: &Canvas, s: &Snapshot) {
         c.text("切换输出设备", 21., 12., 210., 38., 19., c.fg, true);
+        self.offset = self.offset.min(s.devices.len().saturating_sub(6));
         if self.offset > 0 {
             self.icon(c, BACK, "\u{e70e}", 12., false)
         }
         if self.offset + 6 < s.devices.len() {
             self.icon(c, MORE, "\u{e70d}", 12., false)
         }
-        self.offset = self.offset.min(s.devices.len().saturating_sub(6));
         if s.devices.is_empty() {
             c.center("正在检测活跃播放设备…", 20., 140., 360., 36., 14., c.sub, false);
         }
@@ -428,13 +428,13 @@ impl Panel {
 
     fn draw_sources(&mut self, c: &Canvas, s: &Snapshot) {
         c.text("播放来源", 21., 12., 200., 38., 19., c.fg, true);
+        self.offset = self.offset.min(s.sources.len().saturating_sub(5));
         if self.offset > 0 {
             self.icon(c, BACK, "\u{e70e}", 12., false)
         }
         if self.offset + 6 < s.sources.len() + 1 {
             self.icon(c, MORE, "\u{e70d}", 12., false)
         }
-        self.offset = self.offset.min(s.sources.len().saturating_sub(5));
         let system = (String::new(), "跟随系统".to_owned());
         for (i, (id, name)) in std::iter::once(&system)
             .chain(s.sources.iter())

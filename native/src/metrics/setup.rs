@@ -5,16 +5,31 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, process::CommandExt},
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
+        Security::{
+            Cryptography::{
+                CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO_PARAM,
+                CRYPT_INTEGER_BLOB, CertCloseStore, CertFindCertificateInStore,
+                CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
+                CryptMsgGetParam, CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING,
+                X509_ASN_ENCODING, CERT_FIND_SUBJECT_CERT, CERT_INFO,
+            },
+            WinTrust::{
+                WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+                WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN,
+                WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+            },
+        },
         System::{
             Com::CoCreateGuid,
             SystemInformation::GetSystemDirectoryW,
@@ -160,6 +175,86 @@ fn cache_verified(path: &Path) {
         let _ = copy_to_new(path, &dst);
     }
 }
+fn read_signer_simple_name(path_wide: &[u16]) -> Option<String> {
+    use std::ptr::null_mut;
+    unsafe {
+        let mut store = HCERTSTORE::default();
+        let mut msg: *mut std::ffi::c_void = null_mut();
+        if CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            path_wide.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            Some(&mut store),
+            Some(&mut msg),
+            None,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let mut signer_len = 0u32;
+            CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, None, &mut signer_len).ok()?;
+            if signer_len == 0 || signer_len > 65536 {
+                return None;
+            }
+            let mut signer_buf = vec![0u8; signer_len as usize];
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                Some(signer_buf.as_mut_ptr().cast()),
+                &mut signer_len,
+            )
+            .ok()?;
+            let signer = &*(signer_buf.as_ptr().cast::<windows::Win32::Security::Cryptography::CMSG_SIGNER_INFO>());
+            let cert_info = CERT_INFO {
+                Issuer: CRYPT_INTEGER_BLOB {
+                    cbData: signer.Issuer.cbData,
+                    pbData: signer.Issuer.pbData,
+                },
+                SerialNumber: CRYPT_INTEGER_BLOB {
+                    cbData: signer.SerialNumber.cbData,
+                    pbData: signer.SerialNumber.pbData,
+                },
+                ..Default::default()
+            };
+            let cert = CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                Some((&raw const cert_info).cast()),
+                None,
+            );
+            if cert.is_null() {
+                return None;
+            }
+            let mut name_buf = [0u16; 256];
+            let chars = CertGetNameStringW(
+                cert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                None,
+                Some(&mut name_buf),
+            ) as usize;
+            let _ = CertFreeCertificateContext(Some(cert));
+            if chars <= 1 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&name_buf[..(chars - 1).min(name_buf.len())]))
+        })();
+        let _ = CryptMsgClose(Some(msg));
+        let _ = CertCloseStore(Some(store), 0);
+        result
+    }
+}
+
 fn verify(path: &Path) -> Result<File, String> {
     let guard = OpenOptions::new()
         .read(true)
@@ -170,48 +265,47 @@ fn verify(path: &Path) -> Result<File, String> {
     if !(100 * 1024..=MAX).contains(&size) {
         return Err("PawnIO 安装包大小异常。".into());
     }
-    // 2.4 的兼容路径：显式加载系统模块，始终同时校验信任链与发布者身份。
-    const CHECK: &str = r"
-        $ErrorActionPreference = 'Stop'
-        $ProgressPreference = 'SilentlyContinue'
-        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
-        $s = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:YUKIDESK_AUTHENTICODE_FILE
-        if ($s.Status -ne 'Valid') {exit 2}
-        if ($s.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'namazso.eu') {exit 3}
-        exit 0";
-    let mut p = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?
-        .env("YUKIDESK_AUTHENTICODE_FILE", path)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-NoLogo",
-            "-Command",
-            CHECK,
-        ])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    loop {
-        match p.try_wait() {
-            Ok(Some(status)) => {
-                return match status.code() {
-                    Some(0) => Ok(guard),
-                    Some(3) => {
-                        Err("安装包签名发布者并非 namazso.eu，请选择官方 PawnIO 安装包。".into())
-                    }
-                    _ => Err("Windows 未能验证 PawnIO 数字签名，已停止安装。".into()),
-                };
-            }
-            Ok(None) if start.elapsed() < Duration::from_secs(35) => {
-                thread::sleep(Duration::from_millis(100))
-            }
-            _ => {
-                let _ = p.kill();
-                let _ = p.wait();
-                return Err("Windows 签名校验超时或不可用。".into());
-            }
-        }
+    // 进程内原生 WinVerifyTrust + CryptQueryObject 签名链与发布者校验，
+    // 零 PowerShell 依赖，彻底兼容 WDAC/AppLocker 受限语言模式 (CLM)。
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(path_wide.as_ptr()),
+        hFile: HANDLE(guard.as_raw_handle()),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe { WinVerifyTrust(HWND::default(), &mut action, (&raw mut data).cast()) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(HWND::default(), &mut action, (&raw mut data).cast());
     }
+    if status != 0 {
+        return Err("Windows 未能验证 PawnIO 数字签名，已停止安装。".into());
+    }
+    let Some(signer) = read_signer_simple_name(&path_wide) else {
+        return Err("无法读取 PawnIO 安装包签名发布者信息，已停止安装。".into());
+    };
+    if !signer.eq_ignore_ascii_case("namazso.eu") {
+        return Err("安装包签名发布者并非 namazso.eu，请选择官方 PawnIO 安装包。".into());
+    }
+    Ok(guard)
 }
 
 fn elevate(path: &Path, installer: bool) -> Result<(), String> {

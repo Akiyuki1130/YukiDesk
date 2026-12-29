@@ -406,10 +406,10 @@ impl Counters {
                     }
                 }
             } else {
-                // 短于最小差分窗口的补采直接复用上一次有效 PDH 读数；首次展开详情时可安全直读已 primed 的 CPU 频率。
+                // 短于最小差分窗口的补采直接复用上一次有效 PDH 读数；展开详情时直读最新已 primed CPU 频率避免闪现过期值。
                 if detailed {
-                    if self.last_cpu_mhz.is_none() && query.primed {
-                        self.last_cpu_mhz = query.read_cpu_mhz(self.base_mhz);
+                    if query.primed {
+                        self.last_cpu_mhz = query.read_cpu_mhz(self.base_mhz).or(self.last_cpu_mhz);
                     }
                     s.cpu_mhz = self.last_cpu_mhz;
                 }
@@ -503,8 +503,24 @@ impl Query {
         }
         let (send, recv) = (self.send, self.recv);
         let mut sum = |counter| {
-            self.array(counter)
-                .map(|items| items.iter().filter_map(|i| valid_value(&i.FmtValue)).sum())
+            self.array(counter).map(|items| {
+                let mut phys_sum = 0.0f64;
+                let mut any_phys = false;
+                let mut all_sum = 0.0f64;
+                for i in items {
+                    let Some(v) = valid_value(&i.FmtValue) else {
+                        continue;
+                    };
+                    all_sum += v;
+                    let is_virt = !i.szName.is_null()
+                        && is_virtual_nic(unsafe { i.szName.as_wide() });
+                    if !is_virt {
+                        phys_sum += v;
+                        any_phys = true;
+                    }
+                }
+                if any_phys { phys_sum } else { all_sum }
+            })
         };
         s.up = sum(send);
         s.down = sum(recv);
@@ -571,22 +587,85 @@ fn valid_value(v: &PDH_FMT_COUNTERVALUE) -> Option<f64> {
     (value.is_finite() && value >= 0.).then_some(value)
 }
 
+fn is_virtual_nic(name: &[u16]) -> bool {
+    let lower = String::from_utf16_lossy(name).to_ascii_lowercase();
+    const PATTERNS: [&str; 15] = [
+        "loopback",
+        "teredo",
+        "isatap",
+        "vethernet",
+        "wintun",
+        "tap-windows",
+        "wireguard",
+        "tailscale",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "zerotier",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 fn gpu_usage(items: &[PDH_FMT_COUNTERVALUE_ITEM_W], gpus: &mut [Gpu]) {
     for gpu in gpus.iter_mut() {
         gpu.usage = Some(0.);
     }
+    // 对齐 Windows 任务管理器计算口径：先按 (gpu_idx, phys, eng) 汇总同引擎跨进程占用（clamp 100%），
+    // 再取该 GPU 全部硬件引擎的最大值，彻底杜绝看视频/录屏时 3D+Decode+Copy 叠加虚报 100%。
+    let mut engines: Vec<(usize, u32, u32, f64)> = Vec::new();
     for i in items {
-        // 不为每个进程的 GPU 引擎分配字符串；只解析有占用的实例。
         if let Some(v) = valid_value(&i.FmtValue).filter(|n| *n > 0.)
             && !i.szName.is_null()
-            && let Some(id) = luid(unsafe { i.szName.as_wide() })
-            && let Some(gpu) = gpus
-                .iter_mut()
-                .find(|g| g.id == id || g.aliases.contains(&id))
+            && let Some((id, phys, eng)) = parse_gpu_engine(unsafe { i.szName.as_wide() })
+            && let Some(gpu_idx) = gpus
+                .iter()
+                .position(|g| g.id == id || g.aliases.contains(&id))
         {
-            gpu.usage = Some((gpu.usage.unwrap_or(0.) + v).min(100.));
+            if let Some(slot) = engines
+                .iter_mut()
+                .find(|(gi, p, e, _)| *gi == gpu_idx && *p == phys && *e == eng)
+            {
+                slot.3 = (slot.3 + v).min(100.);
+            } else {
+                engines.push((gpu_idx, phys, eng, v.min(100.)));
+            }
         }
     }
+    for (gpu_idx, _, _, usage) in engines {
+        let cur = gpus[gpu_idx].usage.unwrap_or(0.);
+        if usage > cur {
+            gpus[gpu_idx].usage = Some(usage);
+        }
+    }
+}
+
+fn parse_dec_after(name: &[u16], tag: &str) -> u32 {
+    let tag_len = tag.len();
+    let Some(pos) = name
+        .windows(tag_len)
+        .position(|s| s.iter().copied().eq(tag.encode_utf16()))
+    else {
+        return 0;
+    };
+    let mut val = 0u32;
+    for &c in &name[pos + tag_len..] {
+        if (b'0' as u16..=b'9' as u16).contains(&c) {
+            val = val.saturating_mul(10).saturating_add((c - b'0' as u16) as u32);
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+fn parse_gpu_engine(name: &[u16]) -> Option<(u64, u32, u32)> {
+    let id = luid(name)?;
+    let phys = parse_dec_after(name, "_phys_");
+    let eng = parse_dec_after(name, "_eng_");
+    Some((id, phys, eng))
 }
 
 fn luid(name: &[u16]) -> Option<u64> {

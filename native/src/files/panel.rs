@@ -1351,8 +1351,7 @@ impl Panel {
                 self.anchor = None;
                 self.focus = None;
             }
-            Control::More => self.context(
-                None,
+            Control::More => self.context_bg(
                 (self.viewport.width - 33., self.viewport.height - 28.),
             ),
             Control::Filter => self.filters(),
@@ -1719,13 +1718,10 @@ impl Panel {
                 self.down = None;
                 self.thumb_grab = None;
             }
-            WM_RBUTTONUP => self.context(
-                match at {
-                    Control::Item(i) => Some(i),
-                    _ => None,
-                },
-                (x, y),
-            ),
+            WM_RBUTTONUP => match at {
+                Control::Item(i) => self.context(Some(i), (x, y)),
+                _ => self.context_bg((x, y)),
+            },
             WM_MOUSEWHEEL if self.rename.is_none() && self.down.is_none() => {
                 let delta = (w.0 >> 16) as i16 as i32;
                 if self.preview.is_some() {

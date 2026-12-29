@@ -58,7 +58,52 @@ use windows::{
     },
     core::{PCWSTR, w},
 };
-thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    // 独立于 APP 的 DComp 命中区域缓存：即使在 poll_panel() 调用 WindowFromPoint(p) 或
+    // 模态对话框内层消息循环持有 APP borrow_mut 期间，WM_NCHITTEST 也能零阻塞精确返回
+    // 胶囊=HTCLIENT / 透明空白区=HTTRANSPARENT，既根治悬停闪烁又杜绝顶部隐形点击墙。
+    static HIT_CACHE: RefCell<Vec<BarHitZone>> = const { RefCell::new(Vec::new()) };
+}
+#[derive(Clone, Debug)]
+struct BarHitZone {
+    hwnd: isize,
+    enabled: bool,
+    opaque_all: bool,
+    screen: RECT,
+    dpi: f32,
+    bar_h: f32,
+    pills: Vec<(f32, f32)>,
+    islands: Vec<(f32, f32, f32, f32)>,
+}
+fn bar_hit_test(zones: &[BarHitZone], hwnd: HWND, l: LPARAM) -> Option<isize> {
+    let raw = hwnd.0 as isize;
+    let zone = zones.iter().find(|z| z.hwnd == raw)?;
+    if !zone.enabled {
+        return Some(HTTRANSPARENT as isize);
+    }
+    if zone.opaque_all {
+        return Some(HTCLIENT as isize);
+    }
+    let pt_x = (l.0 & 0xFFFF) as i16 as i32;
+    let pt_y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+    let dpi = zone.dpi.max(0.25);
+    let x = (pt_x - zone.screen.left) as f32 / dpi;
+    let y = (pt_y - zone.screen.top) as f32 / dpi;
+    let in_pill = y >= 2.0
+        && y <= (zone.bar_h - 2.0).max(20.0)
+        && zone.pills.iter().any(|&(px, pw)| x >= px && x < px + pw);
+    let in_island = !in_pill
+        && zone
+            .islands
+            .iter()
+            .any(|&(ix, iy, iw, ih)| x >= ix && x < ix + iw && y >= iy && y < iy + ih);
+    Some(if in_pill || in_island {
+        HTCLIENT as isize
+    } else {
+        HTTRANSPARENT as isize
+    })
+}
 const TIME: usize = 1;
 const TRIGGER: u32 = WM_APP + 4;
 const DRAG: u32 = WM_APP + 5;
@@ -90,9 +135,11 @@ fn log(err: impl std::fmt::Display) {
     use std::io::Write;
     let dir = env::var_os("YUKIDESK_PROFILE")
         .map(std::path::PathBuf::from)
+        .or_else(config::detect_portable)
         .unwrap_or_else(|| {
             std::path::PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("YukiDesk")
         });
+    let _ = fs::create_dir_all(&dir);
     let p = dir.join("YukiDesk.log");
     let rotate = p.metadata().is_ok_and(|m| m.len() > 1048576);
     if let Ok(mut f) = fs::OpenOptions::new()
@@ -314,27 +361,82 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         return LRESULT(1);
     }
     if msg == WM_NCHITTEST {
-        let hit = APP.with(|slot| {
-            let Ok(borrow) = slot.try_borrow() else {
+        let hit = HIT_CACHE.with(|cache| {
+            let Ok(zones) = cache.try_borrow() else {
                 return None;
             };
-            let app = borrow.as_ref()?;
-            app.dcomp_nchittest(hwnd, l)
+            bar_hit_test(&zones, hwnd, l)
         });
         if let Some(code) = hit {
             return LRESULT(code);
         }
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
+    const DEF_SCENE: u32 = 1 << 0;
+    const DEF_DISPLAY: u32 = 1 << 1;
+    const DEF_CLIPBOARD: u32 = 1 << 2;
+    const DEF_TASKBAR: u32 = 1 << 3;
+    const DEF_SETTING: u32 = 1 << 4;
+    const DEF_UNLOCK: u32 = 1 << 5;
+    thread_local! {
+        static DEFERRED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     let (handled, drag) = APP.with(|slot| {
         let Ok(mut borrow) = slot.try_borrow_mut() else {
-            // 文件选择和 Shell 命令可能进入内层消息循环，等当前操作返回再关闭。
+            // 模态对话框 / 文件选择器重入期间绝不静默丢弃边沿触发系统消息（尤其是 WM_WAKE(1) 避免 PENDING_SCENE_WAKE 永久卡死）。
+            if msg == WM_WAKE && w.0 == 1 {
+                scenes::ack_wake();
+                DEFERRED.with(|d| d.set(d.get() | DEF_SCENE));
+                return (true, None);
+            }
+            if msg == WM_DISPLAYCHANGE {
+                DEFERRED.with(|d| d.set(d.get() | DEF_DISPLAY));
+            } else if msg == 0x031D {
+                DEFERRED.with(|d| d.set(d.get() | DEF_CLIPBOARD));
+            } else if msg == WM_SETTINGCHANGE || msg == 0x0320 {
+                DEFERRED.with(|d| d.set(d.get() | DEF_SETTING));
+            } else if (msg == WM_WTSSESSION_CHANGE && w.0 == WTS_SESSION_UNLOCK as usize)
+                || (msg == WM_POWERBROADCAST
+                    && matches!(w.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND))
+            {
+                DEFERRED.with(|d| d.set(d.get() | DEF_UNLOCK));
+            } else if msg >= 0xC000 {
+                DEFERRED.with(|d| d.set(d.get() | DEF_TASKBAR));
+            }
             return (msg == WM_CLOSE, None);
         };
         let Some(app) = borrow.as_mut() else {
             return (false, None);
         };
         let handled = app.event(hwnd, msg, w, l);
+        let deferred = DEFERRED.with(|d| d.replace(0));
+        if deferred != 0 {
+            if (deferred & DEF_SCENE) != 0 {
+                app.eval_scenes();
+            }
+            if (deferred & DEF_CLIPBOARD) != 0 {
+                app.clipboard.on_update();
+            }
+            if (deferred & DEF_SETTING) != 0 {
+                os::invalidate_theme_cache();
+                glass::notify_wallpaper_changed();
+                app.dirty = true;
+            }
+            if (deferred & DEF_DISPLAY) != 0 {
+                let _ = app.event(app.bar, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+            }
+            if (deferred & DEF_UNLOCK) != 0 {
+                let _ = app.event(
+                    app.bar,
+                    WM_WTSSESSION_CHANGE,
+                    WPARAM(WTS_SESSION_UNLOCK as usize),
+                    LPARAM(0),
+                );
+            }
+            if (deferred & DEF_TASKBAR) != 0 && app.taskbar != 0 {
+                let _ = app.event(app.bar, app.taskbar, WPARAM(0), LPARAM(0));
+            }
+        }
         let drag = app.file.as_mut().and_then(files::Panel::take_drag);
         if drag.is_some() {
             app.dragging_out = true;
@@ -379,6 +481,8 @@ struct App {
     clip_panel: Option<clipboard::ClipboardPanel>,
     scene_hook: Option<scenes::ForegroundHook>,
     scene_hidden: bool,
+    user_hidden: bool,
+    revealed_secondary: Option<HWND>,
     music_bar: bar::MusicBarState,
     canvas: Canvas,
     use_dcomp_bar: bool,
@@ -389,7 +493,7 @@ struct App {
     prefs_motion: Option<window_motion::WindowMotion>,
     panel_morph: Option<window_motion::PanelMorph>,
     panel_closing: Option<window_motion::WindowMotion>,
-    hover_since: Option<Instant>,
+    hover_since: Option<(Instant, HWND)>,
     panel_dirty: bool,
     backdrop_since: Option<Instant>,
     ui: settings::Settings,
@@ -405,6 +509,7 @@ struct App {
     overflow: Vec<Pill>,
     hover: Option<usize>,
     bar_pressed: Option<usize>,
+    panel_choice_down: Option<usize>,
     opened: Option<Pill>,
     opened_screen: Option<RECT>,
     prev_foreground: HWND,
@@ -440,6 +545,7 @@ struct App {
     hidden: bool,
     covered: bool,
     covered_since: Option<Instant>,
+    bar_glass_slept: bool,
     all_covered_since: Option<Instant>,
     deep_slept: bool,
     session_locked: bool,
@@ -453,8 +559,36 @@ struct App {
     save_later: bool,
     save_retry: Option<Instant>,
 }
+impl App {
+    /// 进程退出或 Windows 关机/注销 (`WM_ENDSESSION`) 时立即刷盘待保存数据并释放系统级状态。
+    fn persist_and_release_system(&mut self) {
+        os::reserve(self.bar, &mut self.reserved, 0);
+        for sb in &mut self.multi.bars {
+            os::reserve_on(sb.hwnd, sb.screen, &mut sb.reserved, 0);
+        }
+        if self.awake.take().is_some() {
+            os::awake(false);
+        }
+        if !self.store.isolated {
+            self.clipboard.save_to(&self.store.dir);
+            self.spotlight.save_frecency(&self.store.dir);
+        }
+        if self.save_later {
+            self.save_later = false;
+            if let Err(e) = self.store.save() {
+                log(e);
+            }
+        }
+    }
+}
 impl Drop for App {
     fn drop(&mut self) {
+        self.persist_and_release_system();
+        let _ = HIT_CACHE.try_with(|c| {
+            if let Ok(mut zones) = c.try_borrow_mut() {
+                zones.clear();
+            }
+        });
         // 先于 DrawGuard 销毁全部 DirectComposition 表面，保证 COM 逆序安全释放。
         self.bar_dcomp = None;
         self.multi.bars.clear();
@@ -463,20 +597,7 @@ impl Drop for App {
                 let _ = WTSUnRegisterSessionNotification(self.bar);
             }
         }
-        os::reserve(self.bar, &mut self.reserved, 0);
-        if self.awake.is_some() {
-            os::awake(false);
-        }
         os::tray(self.bar, self.icon, NIM_DELETE, "");
-        if !self.store.isolated {
-            self.clipboard.save_to(&self.store.dir);
-            self.spotlight.save_frecency(&self.store.dir);
-        }
-        if self.save_later
-            && let Err(e) = self.store.save()
-        {
-            log(e);
-        }
     }
 }
 impl App {
@@ -529,6 +650,8 @@ impl App {
         } else {
             None
         };
+        let mut jobs = jobs::Jobs::default();
+        jobs.portable = store.portable;
         Ok(Self {
             store,
             s,
@@ -548,6 +671,8 @@ impl App {
             clip_panel: None,
             scene_hook,
             scene_hidden: false,
+            user_hidden: false,
+            revealed_secondary: None,
             music_bar: bar::MusicBarState::default(),
             canvas: Canvas::new(1, 1, 1.)?,
             use_dcomp_bar,
@@ -574,6 +699,7 @@ impl App {
             overflow: vec![],
             hover: None,
             bar_pressed: None,
+            panel_choice_down: None,
             opened: None,
             opened_screen: None,
             prev_foreground: HWND::default(),
@@ -587,7 +713,7 @@ impl App {
             clock,
             glass: Default::default(),
             pg: Default::default(),
-            jobs: Default::default(),
+            jobs,
             launches: Default::default(),
             scene: String::new(),
             front: String::new(),
@@ -609,6 +735,7 @@ impl App {
             hidden: false,
             covered: false,
             covered_since: None,
+            bar_glass_slept: false,
             all_covered_since: None,
             deep_slept: false,
             session_locked: false,
@@ -752,6 +879,7 @@ impl App {
             "FolderShortcuts",
             "SpotlightEnabled",
             "ClipboardHistoryEnabled",
+            "MicMuteHotkeyEnabled",
         ]);
         if !self.store.isolated {
             self.clipboard
@@ -773,6 +901,9 @@ impl App {
         if !self.store.isolated && (initial || root_changed || watcher_dead) {
             self.root_watcher = files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
         }
+        if old["AmbientVolume"] != self.s["AmbientVolume"] {
+            self.clock.sync_settings(&self.s);
+        }
         self.configure();
         if hotkeys && !os::hotkeys(self.bar, &self.s, !self.store.isolated) {
             os::tray(
@@ -784,10 +915,16 @@ impl App {
         }
         if self.s.num("PillMaterial") < 3 && old.num("PillMaterial") >= 3 {
             self.glass = Default::default();
-            self.multi.release_all_glass();
+            self.multi.reset_all_glass();
             unsafe {
                 let _ = SetWindowDisplayAffinity(self.bar, WDA_NONE);
             }
+        }
+        if old.str("UiFontFamily") != self.s.str("UiFontFamily")
+            || old.dec("Scale") != self.s.dec("Scale")
+        {
+            self.music_bar.clear();
+            self.multi.clear_music_caches();
         }
         if resize {
             self.resize()
@@ -825,7 +962,9 @@ impl App {
             // 休眠仅释放后台采集线程与暂存缓存，保留 WDA_EXCLUDEFROMCAPTURE 与末帧底图，
             // 避免在 WS_EX_NOREDIRECTIONBITMAP 窗口上反复开关亲和力引发 DWM 黑闪或重绘风暴。
             self.glass.sleep();
+            self.bar_glass_slept = true;
             self.multi.release_all_glass();
+            render_gpu::trim_offscreen();
             if !self.panel_open() {
                 self.popup = None;
                 self.pg = Default::default();
@@ -854,46 +993,55 @@ impl App {
             s.str("PreferredMediaSource"),
         );
     }
-    fn dcomp_nchittest(&self, hwnd: HWND, l: LPARAM) -> Option<isize> {
-        let pt = POINT {
-            x: (l.0 & 0xFFFF) as i16 as i32,
-            y: ((l.0 >> 16) & 0xFFFF) as i16 as i32,
-        };
-        if hwnd == self.bar && self.bar_dcomp.is_some() {
-            let opaque = self.s.dec("BarBgOpacity") > 0.01
-                || (self.s.num("PillMaterial") >= 3 && self.s.dec("GlassGapFill") > 0.01)
-                || self.s.num("BarStyle") == 3
-                || self.target.active().is_some()
-                || {
-                    let x = (pt.x - self.screen.left) as f32 / self.canvas.dpi;
-                    let y = (pt.y - self.screen.top) as f32 / self.canvas.dpi;
-                    let bh = bar::bar_height(&self.s);
-                    self.pills.iter().any(|p| p.hit_in(x, y, bh))
-                        || bar::island_rects(&self.pills, self.canvas.w, &self.s)
-                            .into_iter()
-                            .any(|(ix, iy, iw, ih)| {
-                                x >= ix && x < ix + iw && y >= iy && y < iy + ih
-                            })
-                };
-            return Some(if opaque {
-                HTCLIENT as isize
-            } else {
-                HTTRANSPARENT as isize
+    /// 统一释放主屏与全部副屏的 DComp 表面后再重置共享 GPU 引擎，根除多屏乒乓互炸与跨设备 COM 混用。
+    fn reset_all_dcomp(&mut self) {
+        self.bar_dcomp = None;
+        self.dcomp_retry = None;
+        self.multi.clear_all_dcomp();
+        render_gpu::reset_engine();
+        self.dirty = true;
+        self.sync_hit_cache();
+    }
+
+    /// 同步主副屏 DComp 顶栏的独立命中区域缓存，供 WM_NCHITTEST 零锁查表使用。
+    fn sync_hit_cache(&self) {
+        let base_opaque = self.s.dec("BarBgOpacity") > 0.01
+            || (self.s.num("PillMaterial") >= 3 && self.s.dec("GlassGapFill") > 0.01)
+            || self.s.num("BarStyle") == 3;
+        let bar_h = bar::bar_height(&self.s);
+        let mut zones = Vec::with_capacity(1 + self.multi.bars.len());
+        if self.use_dcomp_bar {
+            zones.push(BarHitZone {
+                hwnd: self.bar.0 as isize,
+                enabled: self.bar_dcomp.is_some(),
+                opaque_all: base_opaque || self.target.active().is_some(),
+                screen: self.screen,
+                dpi: self.canvas.dpi,
+                bar_h,
+                pills: self.pills.iter().map(|p| (p.x, p.width)).collect(),
+                islands: bar::island_rects(&self.pills, self.canvas.w, &self.s),
             });
         }
-        if let Some(sb) = self
-            .multi
-            .bars
-            .iter()
-            .find(|b| b.hwnd == hwnd && b.dcomp.is_some())
-        {
-            return Some(if sb.opaque_at(pt, &self.s) {
-                HTCLIENT as isize
-            } else {
-                HTTRANSPARENT as isize
-            });
+        for sb in &self.multi.bars {
+            if sb.use_dcomp {
+                zones.push(BarHitZone {
+                    hwnd: sb.hwnd.0 as isize,
+                    enabled: sb.dcomp.is_some(),
+                    opaque_all: base_opaque
+                        || sb.target.as_ref().is_some_and(|t| t.active().is_some()),
+                    screen: sb.screen,
+                    dpi: sb.canvas.dpi,
+                    bar_h,
+                    pills: sb.pills.iter().map(|p| (p.x, p.width)).collect(),
+                    islands: bar::island_rects(&sb.pills, sb.canvas.w, &self.s),
+                });
+            }
         }
-        None
+        let _ = HIT_CACHE.try_with(|cache| {
+            if let Ok(mut slot) = cache.try_borrow_mut() {
+                *slot = zones;
+            }
+        });
     }
 
     fn resize(&mut self) {
@@ -938,7 +1086,10 @@ impl App {
         }
     }
     fn pin(&self) {
-        platform::pin(self.bar, self.reveal.is_some());
+        platform::pin(self.bar, self.reveal.is_some() && self.revealed_secondary.is_none());
+        if let Some(sh) = self.revealed_secondary {
+            platform::pin(sh, self.reveal.is_some());
+        }
     }
     fn show_bar(&mut self, show: bool) {
         unsafe {
@@ -946,15 +1097,28 @@ impl App {
             self.hidden = !show;
             self.covered = false;
             self.covered_since = None;
+            self.bar_glass_slept = false;
             self.all_covered_since = None;
             self.deep_slept = false;
             self.close_panel();
             if !show {
                 self.reveal = None;
+                self.revealed_secondary = None;
                 self.screen = os::primary();
             }
             self.configure();
             self.resize();
+            if show {
+                // 若隐藏期间显示器变更导致副屏列表被清空，恢复显示时必须先同步重建副屏顶栏。
+                self.multi.sync(
+                    self.hinstance,
+                    w!("YukiDesk.Native.3"),
+                    os::primary(),
+                    &self.s,
+                    false,
+                    self.store.isolated,
+                );
+            }
             if visibility_changed {
                 self.preload_icons();
             }
@@ -968,10 +1132,38 @@ impl App {
         }
     }
     fn reveal(&mut self, shortcut: i32) {
+        let target_screen = os::reveal_screen(&self.s);
         self.reveal = Some(Instant::now() + ms(self.s.num("RevealDurationSeconds") as u64 * 1000));
-        self.screen = os::reveal_screen(&self.s);
-        self.panel_screen = self.screen;
-        self.show_bar(true);
+        self.panel_screen = target_screen;
+        // 若目标副屏已有独立 SecondaryBar，原地置顶该副屏而非把主栏搬过去叠压产生双层重影与主屏工作区跳动。
+        let existing_secondary = (self.s.num("BarDisplayMode") == 1 && target_screen != os::primary())
+            .then(|| {
+                self.multi
+                    .bars
+                    .iter()
+                    .find(|b| b.screen == target_screen)
+                    .map(|b| b.hwnd)
+            })
+            .flatten();
+        if let Some(sec_hwnd) = existing_secondary {
+            self.revealed_secondary = Some(sec_hwnd);
+            if self.hidden {
+                self.show_bar(true);
+            } else {
+                if let Some(sb) = self.multi.find_mut(sec_hwnd) {
+                    sb.covered = false;
+                    sb.covered_since = None;
+                    sb.dirty = true;
+                }
+                platform::pin(sec_hwnd, true);
+                self.render_bar();
+                self.schedule();
+            }
+        } else {
+            self.revealed_secondary = None;
+            self.screen = target_screen;
+            self.show_bar(true);
+        }
         if (0..3).contains(&shortcut)
             && let Some(path) = self.s["FolderShortcuts"][shortcut as usize].as_str()
             && let Some(item) = self
@@ -1059,7 +1251,9 @@ impl App {
                 b.to_bits().hash(&mut h);
             }
             self.glass.revision().hash(&mut h);
-            self.target.active().is_some().hash(&mut h);
+            if let Some((r, txt)) = self.target.active() {
+                (r.left, r.top, r.right, r.bottom, txt).hash(&mut h);
+            }
             c.dark.hash(&mut h);
             c.accent.hash(&mut h);
             let fp = h.finish();
@@ -1087,6 +1281,26 @@ impl App {
                 self.pills = pills;
                 self.overflow = overflow;
                 self.dirty = false;
+                // 前置 DComp 重建到 paint 之前，防止恢复首帧底色在 D2D 与 Pass 0 中双重叠加闪烁。
+                if self.use_dcomp_bar
+                    && self.bar_dcomp.is_none()
+                    && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
+                {
+                    self.bar_dcomp = render_gpu::with_engine(|eng| {
+                        eng.create_dcomp_surface(
+                            self.bar,
+                            c.dib.size.cx as u32,
+                            c.dib.size.cy as u32,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                    if self.bar_dcomp.is_none() {
+                        self.dcomp_retry = Some(Instant::now() + ms(500));
+                    } else {
+                        self.dcomp_retry = None;
+                    }
+                }
                 let use_dcomp = self.bar_dcomp.is_some();
                 let mut gpu_batch = Vec::new();
                 c.start();
@@ -1103,29 +1317,12 @@ impl App {
                     use_dcomp.then_some(&mut gpu_batch),
                 );
                 panels::feedback(c, &self.target);
+                let mut need_dcomp_reset = false;
                 if let Err(e) = c.end() {
                     log(e);
                 } else if self.use_dcomp_bar {
-                    if self.bar_dcomp.is_none()
-                        && self.dcomp_retry.is_none_or(|t| Instant::now() >= t)
-                    {
-                        self.bar_dcomp = render_gpu::with_engine(|eng| {
-                            eng.create_dcomp_surface(
-                                self.bar,
-                                c.dib.size.cx as u32,
-                                c.dib.size.cy as u32,
-                            )
-                            .ok()
-                        })
-                        .flatten();
-                        if self.bar_dcomp.is_none() {
-                            self.dcomp_retry = Some(Instant::now() + ms(500));
-                        } else {
-                            self.dcomp_retry = None;
-                        }
-                    }
                     if let Some(surface) = self.bar_dcomp.as_mut() {
-                        let src = self.glass.gpu_frame_source(&self.s);
+                        let src = self.glass.gpu_frame_source(&self.s, c.dpi);
                         let (fk, sharp_opt) = match src {
                             Some((k, bytes, sw, sh, br)) => (k, Some((bytes, sw, sh, br))),
                             None => (0, None),
@@ -1144,23 +1341,7 @@ impl App {
                             )
                         });
                         if matches!(res, Some(Err(_)) | None) {
-                            self.bar_dcomp = None;
-                            render_gpu::reset_engine();
-                            self.bar_dcomp = render_gpu::with_engine(|eng| {
-                                eng.create_dcomp_surface(
-                                    self.bar,
-                                    c.dib.size.cx as u32,
-                                    c.dib.size.cy as u32,
-                                )
-                                .ok()
-                            })
-                            .flatten();
-                            if self.bar_dcomp.is_none() {
-                                self.dcomp_retry = Some(Instant::now() + ms(500));
-                            } else {
-                                self.dcomp_retry = None;
-                                self.dirty = true;
-                            }
+                            need_dcomp_reset = true;
                         }
                     }
                 } else {
@@ -1172,6 +1353,10 @@ impl App {
                         log(e)
                     }
                 }
+                if need_dcomp_reset {
+                    self.reset_all_dcomp();
+                    self.dcomp_retry = Some(Instant::now() + ms(500));
+                }
             }
         }
         // 副屏独立按自身指纹渲染，绝不受主屏指纹早退或主屏被遮挡连坐阻断。
@@ -1182,7 +1367,7 @@ impl App {
                 2 => glass::wallpaper_dominant_color(),
                 _ => None,
             };
-            self.multi.render_all(
+            if self.multi.render_all(
                 &self.s,
                 &self.folders,
                 self.folders_loaded,
@@ -1194,8 +1379,12 @@ impl App {
                 dynamic_accent,
                 self.opened.as_ref(),
                 self.panel_screen,
-            );
+            ) {
+                self.reset_all_dcomp();
+                self.dcomp_retry = Some(Instant::now() + ms(500));
+            }
         }
+        self.sync_hit_cache();
     }
     fn schedule(&mut self) {
         if self.session_locked || self.suspended {
@@ -1212,7 +1401,7 @@ impl App {
         let shown = !self.hidden && (!self.covered || any_multi_visible);
         let need_edge_scan = self.s.yes("RevealOnTopEdge")
             && !self.hidden
-            && (self.covered || self.s.yes("RevealOnPointerScreen"));
+            && self.reveal.is_none();
         let mut dt = if self.reveal.is_some()
             || self.listing.is_some()
             || self.preloader.pending()
@@ -1234,7 +1423,11 @@ impl App {
             1000
         };
         if shown {
-            if self.panel_open() || self.edge.is_some() || self.hover.is_some() {
+            if self.panel_open()
+                || self.edge.is_some()
+                || self.hover.is_some()
+                || self.multi.any_hovered()
+            {
                 dt = dt.min(50);
             }
             if self.s.num("PillMaterial") >= 3 {
@@ -1257,7 +1450,7 @@ impl App {
         if self.launches.pending() {
             dt = dt.min(95);
         }
-        if let Some(start) = self.hover_since {
+        if let Some((start, _)) = self.hover_since {
             let rem = 48u32.saturating_sub(now.saturating_duration_since(start).as_millis() as u32);
             dt = dt.min(rem.max(10));
         }
@@ -1328,6 +1521,7 @@ impl App {
             }
             if !self.store.isolated {
                 self.clipboard.flush_if_dirty(&self.store.dir);
+                self.spotlight.flush_frecency_if_dirty(&self.store.dir);
             }
             if self.awake.is_some_and(|t| now >= t) {
                 os::awake(false);
@@ -1394,8 +1588,10 @@ impl App {
                         files::RootWatcher::start(self.s.str("StorageRoot"), self.bar);
                     self.list();
                 }
-                if !self.hidden && !self.covered {
-                    self.pin();
+                if !self.hidden {
+                    if !self.covered {
+                        self.pin();
+                    }
                     self.multi.pin_all();
                 }
             }
@@ -1436,13 +1632,25 @@ impl App {
                 self.edge = None
             }
             if self.reveal.is_some_and(|t| now >= t)
-                && !os::contains(os::bounds(self.bar), p)
+                && !os::contains(
+                    os::bounds(self.revealed_secondary.unwrap_or(self.bar)),
+                    p,
+                )
                 && !self.panel_open()
             {
+                let old_sec = self.revealed_secondary.take();
                 self.reveal = None;
-                self.screen = os::primary();
-                self.resize();
-                self.pin();
+                if let Some(sh) = old_sec {
+                    platform::pin(sh, false);
+                } else {
+                    self.screen = os::primary();
+                    self.resize();
+                    self.pin();
+                }
+                if self.scene_hidden || self.user_hidden {
+                    self.show_bar(false);
+                    return;
+                }
                 self.dirty = true
             }
             let mut cover_changed = false;
@@ -1454,12 +1662,24 @@ impl App {
                 if hidden != self.covered {
                     self.covered = hidden;
                     self.covered_since = hidden.then_some(now);
+                    if !hidden {
+                        self.bar_glass_slept = false;
+                    }
                     cover_changed = true;
                     self.dirty = true;
+                } else if hidden
+                    && !self.bar_glass_slept
+                    && self
+                        .covered_since
+                        .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(45))
+                {
+                    // 多屏下主屏单独遮挡满 45 秒也独立休眠主屏玻璃采样线程。
+                    self.glass.sleep();
+                    self.bar_glass_slept = true;
                 }
             }
             if !self.session_locked && !self.suspended {
-                if !self.covered {
+                if !self.covered || self.multi.bars.iter().any(|b| !b.covered) {
                     self.poll_panel(now);
                 }
                 let gl = !self.covered
@@ -1534,6 +1754,12 @@ impl App {
                 return true;
             }
             if hwnd == self.flyout.hwnd {
+                if msg == WM_ENDSESSION {
+                    if w.0 != 0 {
+                        self.persist_and_release_system();
+                    }
+                    return true;
+                }
                 if msg == WM_CLOSE {
                     if self.flyout.canvas.is_some() {
                         self.panel_event(WM_CANCELMODE, w, l);
@@ -1543,6 +1769,12 @@ impl App {
                 return self.flyout.canvas.is_some() && self.panel_event(msg, w, l);
             }
             if hwnd == self.spotlight.hwnd {
+                if msg == WM_ENDSESSION {
+                    if w.0 != 0 {
+                        self.persist_and_release_system();
+                    }
+                    return true;
+                }
                 if msg == WM_CLOSE {
                     self.spotlight.close();
                     return true;
@@ -1554,15 +1786,39 @@ impl App {
                 return handled;
             }
             if hwnd == self.quicklook.hwnd {
-                if msg == WM_CLOSE {
-                    self.quicklook.close();
+                if msg == WM_ENDSESSION {
+                    if w.0 != 0 {
+                        self.persist_and_release_system();
+                    }
                     return true;
                 }
+                if msg == WM_CLOSE {
+                    self.quicklook.close();
+                    if self.panel_open() && IsWindowVisible(self.panel).as_bool() {
+                        let _ = SetForegroundWindow(self.panel);
+                        let _ = SetFocus(Some(self.panel));
+                    }
+                    return true;
+                }
+                let was_visible = self.quicklook.visible;
                 let (handled, open_path) = self.quicklook.event(msg, w, &self.s);
                 if let Some(open_path) = open_path {
                     let _ = self.open_target(open_path, true);
+                } else if was_visible
+                    && !self.quicklook.visible
+                    && self.panel_open()
+                    && IsWindowVisible(self.panel).as_bool()
+                {
+                    let _ = SetForegroundWindow(self.panel);
+                    let _ = SetFocus(Some(self.panel));
                 }
                 return handled;
+            }
+            if msg == WM_ENDSESSION {
+                if w.0 != 0 {
+                    self.persist_and_release_system();
+                }
+                return true;
             }
             if msg == WM_CLOSE {
                 if hwnd == self.prefs {
@@ -1587,14 +1843,55 @@ impl App {
             if self.multi.has(hwnd) {
                 let p = os::cursor();
                 match msg {
+                    files::WM_DRAG => {
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            sb.dirty = true;
+                        }
+                        self.render_bar();
+                    }
+                    files::WM_CHANGED => {
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            if let Some((path, names)) =
+                                sb.target.as_ref().and_then(|t| t.take_dropped())
+                                && self.s.str("InboxFolder").eq_ignore_ascii_case(&path)
+                            {
+                                files::record_arrivals(&mut self.store.s, &path, &names);
+                                self.save_later = true;
+                            }
+                            sb.dirty = true;
+                        }
+                        self.list();
+                        self.render_bar();
+                    }
                     WM_MOUSEMOVE => {
+                        let mut changed_pill = None;
+                        let mut changed = false;
                         if let Some(sb) = self.multi.find_mut(hwnd) {
                             let h = sb.hit(p);
                             if sb.hover != h {
+                                changed = true;
                                 sb.hover = h;
+                                if sb.pressed.is_some() && sb.pressed != h {
+                                    sb.pressed = None;
+                                }
                                 sb.dirty = true;
-                                self.render_bar();
+                                changed_pill = h.and_then(|idx| sb.pills.get(idx)).cloned();
                             }
+                        }
+                        if changed {
+                            self.hover_since = None;
+                            if let Some(pill) = changed_pill {
+                                if !matches!(
+                                    pill.id,
+                                    "settings" | "power" | "thispc" | "recycle" | "spectrum" | "plugin"
+                                ) {
+                                    self.hover_since = Some((Instant::now(), hwnd));
+                                } else if self.opened.as_ref().is_some_and(|q| pill.id != q.id) {
+                                    self.close_panel();
+                                }
+                            }
+                            self.render_bar();
+                            self.schedule();
                         }
                     }
                     WM_LBUTTONDOWN => {
@@ -1621,10 +1918,12 @@ impl App {
                             Some((sb.screen, sb.pills[idx].clone()))
                         });
                         if let Some((scr, pill)) = clicked {
+                            self.hover_since = None;
                             self.panel_screen = scr;
                             self.activate(pill);
                         }
                         self.render_bar();
+                        self.schedule();
                     }
                     WM_LBUTTONDBLCLK => {
                         let dbl = self.multi.find_mut(hwnd).and_then(|sb| {
@@ -1642,6 +1941,8 @@ impl App {
                     }
                     WM_RBUTTONUP => {
                         let right = self.multi.find_mut(hwnd).map(|sb| {
+                            sb.pressed = None;
+                            sb.dirty = true;
                             let hit = sb.hit(p).and_then(|idx| sb.pills.get(idx).cloned());
                             (sb.screen, hit)
                         });
@@ -1667,7 +1968,19 @@ impl App {
                             self.audio.wheel_volume((w.0 >> 16) as i16);
                         }
                     }
-                    WM_DPICHANGED | os::SPACE => {
+                    WM_DPICHANGED => {
+                        os::invalidate_monitors_cache();
+                        let mons = os::monitors();
+                        if let Some(sb) = self.multi.find_mut(hwnd) {
+                            if let Some((_, rect)) = mons.into_iter().find(|(d, _)| d == &sb.device) {
+                                sb.screen = rect;
+                            }
+                            sb.resize(&self.s, self.store.isolated);
+                            sb.dirty = true;
+                        }
+                        self.render_bar();
+                    }
+                    os::SPACE if w.0 == ABN_POSCHANGED as usize => {
                         if let Some(sb) = self.multi.find_mut(hwnd) {
                             sb.resize(&self.s, self.store.isolated);
                             sb.dirty = true;
@@ -1689,15 +2002,26 @@ impl App {
                         self.dirty = true;
                         self.tick();
                     } else {
+                        if self.spotlight.visible && self.spotlight.take_index_dirty() {
+                            self.spotlight.refresh_results(&self.s, &self.clipboard);
+                            self.spotlight.draw(&self.s);
+                        }
                         self.dirty = true;
                         self.tick();
                     }
                 }
-                0x031D /* WM_CLIPBOARDUPDATE */ => self.clipboard.on_update(),
+                0x031D /* WM_CLIPBOARDUPDATE */ => {
+                    self.clipboard.on_update();
+                    if self.clip_panel.is_some() {
+                        self.panel_dirty = true;
+                        self.schedule();
+                    }
+                }
                 WM_HOTKEY if w.0 == 20 => {
                     if self.spotlight.visible {
                         self.spotlight.close();
                     } else {
+                        self.prev_foreground = Self::external_foreground();
                         self.close_panel();
                         self.spotlight.open(&self.s, &self.folders, &self.clipboard);
                     }
@@ -1706,7 +2030,7 @@ impl App {
                     if self.opened.as_ref().is_some_and(|p| p.id == "clipboard") {
                         self.close_panel();
                     } else {
-                        self.prev_foreground = GetForegroundWindow();
+                        self.prev_foreground = Self::external_foreground();
                         self.panel_screen = os::reveal_screen(&self.s);
                         self.show_panel(Pill {
                             id: "clipboard",
@@ -1716,11 +2040,26 @@ impl App {
                     }
                 }
                 WM_HOTKEY if w.0 == 22 => {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static MIC_BUSY: AtomicBool = AtomicBool::new(false);
+                    if MIC_BUSY
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_err()
+                    {
+                        return true;
+                    }
                     let bar_raw = self.bar.0 as isize;
                     let icon_raw = self.icon.0 as isize;
-                    let _ = std::thread::Builder::new()
+                    let spawned = std::thread::Builder::new()
                         .name("YukiDesk GlobalMic".into())
                         .spawn(move || {
+                            struct Guard;
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    MIC_BUSY.store(false, Ordering::Release);
+                                }
+                            }
+                            let _g = Guard;
                             if let Some(next) = audio::devices::toggle_mic_muted() {
                                 if bar_raw != 0 {
                                     let _ = PostMessageW(
@@ -1742,6 +2081,9 @@ impl App {
                                 );
                             }
                         });
+                    if spawned.is_err() {
+                        MIC_BUSY.store(false, Ordering::Release);
+                    }
                 }
                 WM_HOTKEY => self.reveal(w.0 as i32 - 10),
                 TRIGGER => self.show_settings(false),
@@ -1760,8 +2102,10 @@ impl App {
                         self.session_locked = false;
                         self.covered = false;
                         self.covered_since = None;
+                        self.bar_glass_slept = false;
                         self.all_covered_since = None;
                         self.deep_slept = false;
+                        self.multi.on_resume();
                         self.configure();
                         self.dirty = true;
                         self.render_bar();
@@ -1779,8 +2123,10 @@ impl App {
                         self.suspended = false;
                         self.covered = false;
                         self.covered_since = None;
+                        self.bar_glass_slept = false;
                         self.all_covered_since = None;
                         self.deep_slept = false;
+                        self.multi.on_resume();
                         self.configure();
                         self.metrics.refresh_now();
                         self.dirty = true;
@@ -1859,15 +2205,30 @@ impl App {
         let matched = scenes::match_scene(&self.store.s, &proc_name, &title, fullscreen, on_battery);
         if matched.hide_bar != self.scene_hidden {
             self.scene_hidden = matched.hide_bar;
-            if matched.hide_bar && !self.hidden {
-                self.show_bar(false);
-            } else if !matched.hide_bar && self.hidden {
-                self.show_bar(true);
+            let want_show = !self.user_hidden && !self.scene_hidden;
+            if want_show == self.hidden {
+                self.show_bar(want_show);
             }
         }
         if matched.preset != self.scene {
             self.scene = matched.preset;
             self.changed(false);
+        }
+    }
+    /// 获取非本进程的外部前台窗口（用于剪贴板历史自动 `Ctrl+V` 精准归还焦点，避免陈旧窗口误粘贴）。
+    pub(crate) fn external_foreground() -> HWND {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                return HWND::default();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == std::process::id() {
+                HWND::default()
+            } else {
+                fg
+            }
         }
     }
     fn run_spotlight_action(&mut self, act: spotlight::SpotAction) {
@@ -1937,5 +2298,47 @@ impl App {
     }
     fn tray_menu(&mut self) {
         self.show_quick(quick::Sheet::tray(self.hidden), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_hit_test_stays_accurate_without_borrowing_app() {
+        let hwnd = HWND(0x1234usize as *mut _);
+        let zones = vec![BarHitZone {
+            hwnd: hwnd.0 as isize,
+            enabled: true,
+            opaque_all: false,
+            screen: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dpi: 1.5,
+            bar_h: 46.0,
+            pills: vec![(10.0, 60.0), (100.0, 80.0)],
+            islands: vec![],
+        }];
+        let pack = |x: i32, y: i32| LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
+        // 命中胶囊物理像素 (10*1.5..70*1.5 = 15..105, y = 20) -> 必须返回 HTCLIENT（避免 WindowFromPoint 重入误穿透闪烁）
+        assert_eq!(bar_hit_test(&zones, hwnd, pack(40, 20)), Some(HTCLIENT as isize));
+        // 命中两胶囊之间透明缝隙 (x = 120 -> 逻辑 80) -> 必须返回 HTTRANSPARENT（穿透防隐形点击墙）
+        assert_eq!(
+            bar_hit_test(&zones, hwnd, pack(120, 20)),
+            Some(HTTRANSPARENT as isize)
+        );
+        // DComp 表面未就绪时必须整体穿透
+        let mut disabled = zones.clone();
+        disabled[0].enabled = false;
+        assert_eq!(
+            bar_hit_test(&disabled, hwnd, pack(40, 20)),
+            Some(HTTRANSPARENT as isize)
+        );
+        // 非 DComp 窗口返回 None 交由 DefWindowProcW 处理
+        assert_eq!(bar_hit_test(&zones, HWND(0x9999usize as *mut _), pack(40, 20)), None);
     }
 }

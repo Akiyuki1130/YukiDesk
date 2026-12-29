@@ -139,7 +139,8 @@ float4 main(PSIn i) : SV_Target {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
     float opacity = optics.x;
-    float alpha = saturate(dist + 0.5) * opacity;
+    float pxScale = max(2.0 * extra.y, 1.0);
+    float alpha = (r <= 0.0 ? 1.0 : saturate(dist * pxScale + 0.5)) * opacity;
     if (alpha <= 0.001) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
@@ -272,7 +273,8 @@ float4 ps_main(VSOut i) : SV_Target {
         discard;
     }
     float opacity = g.optics.x;
-    float alpha = saturate(dist + 0.5) * opacity;
+    float pxScale = max(2.0 * g.extra.y, 1.0);
+    float alpha = (r <= 0.0 ? 1.0 : saturate(dist * pxScale + 0.5)) * opacity;
     if (alpha <= 0.001) {
         discard;
     }
@@ -496,6 +498,7 @@ pub struct DCompSurface {
     _target: IDCompositionTarget,
     pub visual: IDCompositionVisual,
     pub swapchain: IDXGISwapChain1,
+    pub engine_gen: u64,
     pub width: u32,
     pub height: u32,
     back_rtv: Option<ID3D11RenderTargetView>,
@@ -505,11 +508,17 @@ pub struct DCompSurface {
 impl DCompSurface {
     pub fn resize(
         &mut self,
+        engine_gen: u64,
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         width: u32,
         height: u32,
     ) -> Result<()> {
+        if self.engine_gen != engine_gen {
+            return Err(windows::core::Error::from(
+                windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET,
+            ));
+        }
         let w = width.max(1);
         let h = height.max(1);
         if self.width == w && self.height == h && self.back_rtv.is_some() {
@@ -544,6 +553,7 @@ impl DCompSurface {
 }
 
 pub struct GpuEngine {
+    pub generation: u64,
     pub device: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
     pub dcomp: Option<IDCompositionDevice>,
@@ -582,11 +592,14 @@ pub struct GpuEngine {
     rt_tex: Option<ID3D11Texture2D>,
     rt_view: Option<ID3D11RenderTargetView>,
     staging: Option<ID3D11Texture2D>,
-    // 多尺寸 LRU 纹理池（最多 4 槽，避免异构分辨率/DPI 多屏交替渲染互相驱逐显存对象）
-    sharp_cache: Vec<(u64, u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    // 多尺寸 LRU 纹理池（最多 4 槽，按 owner + 尺寸隔离，避免同分多屏互相踩踏显存对象）
+    lru_tick: u64,
+    sharp_cache: Vec<(u64, u64, u32, u32, u64, ID3D11Texture2D, ID3D11ShaderResourceView)>,
     blur_ping: Vec<(
+        u64,
         u32,
         u32,
+        u64,
         ID3D11Texture2D,
         ID3D11RenderTargetView,
         ID3D11ShaderResourceView,
@@ -596,6 +609,8 @@ pub struct GpuEngine {
         (u64, u32),
     )>,
 }
+
+static NEXT_ENGINE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl GpuEngine {
     pub fn new() -> Result<Self> {
@@ -870,6 +885,7 @@ impl GpuEngine {
             )
         };
         Ok(Self {
+            generation: NEXT_ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device,
             ctx,
             dcomp,
@@ -906,6 +922,7 @@ impl GpuEngine {
             rt_tex: None,
             rt_view: None,
             staging: None,
+            lru_tick: 0,
             sharp_cache: Vec::new(),
             blur_ping: Vec::new(),
         })
@@ -957,6 +974,7 @@ impl GpuEngine {
             _target: target,
             visual,
             swapchain,
+            engine_gen: self.generation,
             width: w,
             height: h,
             back_rtv,
@@ -1041,10 +1059,15 @@ impl GpuEngine {
         ui_w: u32,
         ui_h: u32,
     ) -> Result<()> {
+        if surface.engine_gen != self.generation {
+            return Err(windows::core::Error::from(
+                windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET,
+            ));
+        }
         if ui_w == 0 || ui_h == 0 || ui_bgra.len() < (ui_w as usize * ui_h as usize * 4) {
             return Ok(());
         }
-        surface.resize(&self.device, &self.ctx, ui_w, ui_h)?;
+        surface.resize(self.generation, &self.device, &self.ctx, ui_w, ui_h)?;
         let Some(rtv) = surface.back_rtv.clone() else {
             return Ok(());
         };
@@ -1095,15 +1118,16 @@ impl GpuEngine {
             }
         };
 
+        let owner_key = surface._hwnd.0 as usize as u64;
         let glass_srvs = if !glass_items.is_empty()
             && let Some((bgra, sw, sh, blur_r)) = sharp_bgra
             && sw > 0
             && sh > 0
         {
-            let sharp_srv = self.ensure_sharp(frame_key, bgra, sw, sh)?;
+            let sharp_srv = self.ensure_sharp(owner_key, frame_key, bgra, sw, sh)?;
             let blur_q = (blur_r * 10.).round() as u32;
             let blur_srv = if blur_r > 0.5 {
-                self.kawase_blur_cached(frame_key, blur_q, &sharp_srv, sw, sh, blur_r)?
+                self.kawase_blur_cached(owner_key, frame_key, blur_q, &sharp_srv, sw, sh, blur_r)?
             } else {
                 sharp_srv.clone()
             };
@@ -1206,8 +1230,9 @@ impl GpuEngine {
         if self.rt_size.0 >= w && self.rt_size.1 >= h && self.rt_tex.is_some() {
             return Ok(());
         }
-        let alloc_w = w.max(self.rt_size.0).next_power_of_two().clamp(256, 16384);
-        let alloc_h = h.max(self.rt_size.1).next_power_of_two().clamp(64, 4096);
+        // 以 256px 步进向上对齐，避免 next_power_of_two 造成大面积闲置显存/内存驻留。
+        let alloc_w = w.max(self.rt_size.0).div_ceil(256).saturating_mul(256).clamp(256, 16384);
+        let alloc_h = h.max(self.rt_size.1).div_ceil(128).saturating_mul(128).clamp(64, 4096);
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: alloc_w,
             Height: alloc_h,
@@ -1243,32 +1268,45 @@ impl GpuEngine {
         Ok(())
     }
 
+    /// 释放离屏单胶囊渲染目标与回读 Staging 显存（用于深度休眠或弹窗关闭后缩减常驻内存）。
+    pub fn trim_offscreen(&mut self) {
+        self.rt_tex = None;
+        self.rt_view = None;
+        self.staging = None;
+        self.rt_size = (0, 0);
+    }
+
     fn ensure_sharp(
         &mut self,
+        owner: u64,
         frame_key: u64,
         bgra: &[u8],
         w: u32,
         h: u32,
     ) -> Result<ID3D11ShaderResourceView> {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
         if frame_key != 0
             && let Some(pos) = self
                 .sharp_cache
                 .iter()
-                .position(|(k, cw, ch, ..)| *k == frame_key && *cw == w && *ch == h)
+                .position(|(ow, k, cw, ch, ..)| *ow == owner && *k == frame_key && *cw == w && *ch == h)
         {
-            return Ok(self.sharp_cache[pos].4.clone());
+            self.sharp_cache[pos].4 = tick;
+            return Ok(self.sharp_cache[pos].6.clone());
         }
         if let Some(pos) = self
             .sharp_cache
             .iter()
-            .position(|(_, cw, ch, ..)| *cw == w && *ch == h)
+            .position(|(ow, _, cw, ch, ..)| *ow == owner && *cw == w && *ch == h)
         {
-            let (k, _, _, tex, srv) = &mut self.sharp_cache[pos];
+            let (_, k, _, _, t, tex, srv) = &mut self.sharp_cache[pos];
             unsafe {
                 self.ctx
                     .UpdateSubresource(&*tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
             }
             *k = frame_key;
+            *t = tick;
             return Ok(srv.clone());
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -1296,10 +1334,16 @@ impl GpuEngine {
             self.device
                 .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             let srv = srv.unwrap();
-            if self.sharp_cache.len() >= 4 {
-                self.sharp_cache.remove(0);
+            if self.sharp_cache.len() >= 4
+                && let Some((evict, _)) = self
+                    .sharp_cache
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.4)
+            {
+                self.sharp_cache.remove(evict);
             }
-            self.sharp_cache.push((frame_key, w, h, tex, srv.clone()));
+            self.sharp_cache.push((owner, frame_key, w, h, tick, tex, srv.clone()));
             Ok(srv)
         }
     }
@@ -1321,10 +1365,11 @@ impl GpuEngine {
         if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
             return Ok(());
         }
-        let sharp_srv = self.ensure_sharp(frame_key, sharp_bgra, src_w, src_h)?;
+        let owner_key = 0u64;
+        let sharp_srv = self.ensure_sharp(owner_key, frame_key, sharp_bgra, src_w, src_h)?;
         let blur_q = (blur_radius * 10.).round() as u32;
         let blur_srv = if blur_radius > 0.5 {
-            self.kawase_blur_cached(frame_key, blur_q, &sharp_srv, src_w, src_h, blur_radius)?
+            self.kawase_blur_cached(owner_key, frame_key, blur_q, &sharp_srv, src_w, src_h, blur_radius)?
         } else {
             sharp_srv.clone()
         };
@@ -1422,6 +1467,7 @@ impl GpuEngine {
 
     fn kawase_blur_cached(
         &mut self,
+        owner: u64,
         frame_key: u64,
         blur_q: u32,
         src: &ID3D11ShaderResourceView,
@@ -1429,13 +1475,16 @@ impl GpuEngine {
         h: u32,
         radius: f32,
     ) -> Result<ID3D11ShaderResourceView> {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
         let slot = if let Some(pos) = self
             .blur_ping
             .iter()
-            .position(|(bw, bh, ..)| *bw == w && *bh == h)
+            .position(|(ow, bw, bh, ..)| *ow == owner && *bw == w && *bh == h)
         {
-            if frame_key != 0 && self.blur_ping[pos].8 == (frame_key, blur_q) {
-                return Ok(self.blur_ping[pos].7.clone());
+            self.blur_ping[pos].3 = tick;
+            if frame_key != 0 && self.blur_ping[pos].10 == (frame_key, blur_q) {
+                return Ok(self.blur_ping[pos].9.clone());
             }
             pos
         } else {
@@ -1465,12 +1514,20 @@ impl GpuEngine {
                     .CreateRenderTargetView(&t2, None, Some(&mut rtv2))?;
                 self.device
                     .CreateShaderResourceView(&t2, None, Some(&mut srv2))?;
-                if self.blur_ping.len() >= 4 {
-                    self.blur_ping.remove(0);
+                if self.blur_ping.len() >= 4
+                    && let Some((evict, _)) = self
+                        .blur_ping
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.3)
+                {
+                    self.blur_ping.remove(evict);
                 }
                 self.blur_ping.push((
+                    owner,
                     w,
                     h,
+                    tick,
                     t1,
                     rtv1.unwrap(),
                     srv1.unwrap(),
@@ -1482,10 +1539,10 @@ impl GpuEngine {
                 self.blur_ping.len() - 1
             }
         };
-        let rtv1 = self.blur_ping[slot].3.clone();
-        let srv1 = self.blur_ping[slot].4.clone();
-        let rtv2 = self.blur_ping[slot].6.clone();
-        let srv2 = self.blur_ping[slot].7.clone();
+        let rtv1 = self.blur_ping[slot].5.clone();
+        let srv1 = self.blur_ping[slot].6.clone();
+        let rtv2 = self.blur_ping[slot].8.clone();
+        let srv2 = self.blur_ping[slot].9.clone();
         unsafe {
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.,
@@ -1505,10 +1562,11 @@ impl GpuEngine {
             self.ctx
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            // 可分离 1D 高斯模糊：半分辨率下采样步长严格 <= 1.35 纹素，大半径自动拆 2 轮 H+V，
+            // 可分离 1D 高斯模糊：半分辨率下采样步长严格 <= 1.35 纹素，
+            // 按 sigma 自适应拆 1~4 轮 H+V（保持每轮 sigma_round <= 3.0 * step 避免 7-tap 截断），
             // 彻底根除离散步进采样在软件窗口文字/细线上产生的重影分身。
-            let sigma_tex = (radius * 0.25).clamp(0.45, 16.0);
-            let rounds = if sigma_tex > 4.2 { 2 } else { 1 };
+            let sigma_tex = (radius * 0.25).clamp(0.45, 24.0);
+            let rounds = ((sigma_tex / 4.05).powi(2).ceil() as usize).clamp(1, 4);
             let sigma_round = sigma_tex / (rounds as f32).sqrt();
             let step = (sigma_round / 3.0).clamp(0.65, 1.35);
             let sigma_steps = (sigma_round / step).max(0.45);
@@ -1558,27 +1616,56 @@ impl GpuEngine {
                 }
             }
         }
-        self.blur_ping[slot].8 = (frame_key, blur_q);
+        self.blur_ping[slot].10 = (frame_key, blur_q);
         Ok(srv2)
     }
 }
 
-thread_local! {
-    static GPU_ENGINE: RefCell<Option<Option<GpuEngine>>> = const { RefCell::new(None) };
+enum EngineSlot {
+    Uninit,
+    Ready(GpuEngine),
+    Failed(std::time::Instant),
 }
 
-/// 在当前线程惰性获取共享 GPU 渲染引擎（若设备丢失自动热重建；不支持时缓存 None 快速降级软件渲染）。
+thread_local! {
+    static GPU_ENGINE: RefCell<EngineSlot> = const { RefCell::new(EngineSlot::Uninit) };
+}
+
+/// 在当前线程惰性获取共享 GPU 渲染引擎（设备丢失自动热重建；瞬时创建失败带 2 秒退避重试，绝不永久锁死）。
 pub fn with_engine<R>(f: impl FnOnce(&mut GpuEngine) -> R) -> Option<R> {
     GPU_ENGINE.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if let Some(Some(eng)) = slot.as_ref()
-            && eng.is_device_lost()
-        {
-            *slot = None;
+        match &*slot {
+            EngineSlot::Ready(eng) if eng.is_device_lost() => {
+                *slot = EngineSlot::Uninit;
+            }
+            EngineSlot::Failed(at) if at.elapsed() >= std::time::Duration::from_secs(2) => {
+                *slot = EngineSlot::Uninit;
+            }
+            _ => {}
         }
-        let inner = slot.get_or_insert_with(|| GpuEngine::new().ok());
-        inner.as_mut().map(f)
+        if matches!(*slot, EngineSlot::Uninit) {
+            *slot = match GpuEngine::new() {
+                Ok(eng) => EngineSlot::Ready(eng),
+                Err(_) => EngineSlot::Failed(std::time::Instant::now()),
+            };
+        }
+        match &mut *slot {
+            EngineSlot::Ready(eng) => Some(f(eng)),
+            _ => None,
+        }
     })
+}
+
+/// 主动释放离屏单胶囊渲染显存（用于深度休眠或弹窗长期空闲时）。
+pub fn trim_offscreen() {
+    let _ = GPU_ENGINE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let EngineSlot::Ready(eng) = &mut *slot
+        {
+            eng.trim_offscreen();
+        }
+    });
 }
 
 /// 检查当前环境是否具备 DirectComposition 硬件合成能力（仅在真实硬件 GPU 上启用）。
@@ -1605,7 +1692,7 @@ pub fn backend_status() -> String {
 pub fn reset_engine() {
     let _ = GPU_ENGINE.try_with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = None;
+            *slot = EngineSlot::Uninit;
         }
     });
 }
@@ -1614,7 +1701,7 @@ pub fn reset_engine() {
 pub fn shutdown() {
     let _ = GPU_ENGINE.try_with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = None;
+            *slot = EngineSlot::Uninit;
         }
     });
 }
@@ -1652,7 +1739,7 @@ mod tests {
     fn async_luma_probe_converges_on_flat_bright_source() {
         let mut engine = GpuEngine::new().expect("应能创建 D3D11 引擎");
         let bright = vec![240u8; 64 * 16 * 4];
-        let srv = engine.ensure_sharp(42, &bright, 64, 16).unwrap();
+        let srv = engine.ensure_sharp(1, 42, &bright, 64, 16).unwrap();
         let _ = engine.probe_luma_async(&srv);
         let luma = engine.probe_luma_async(&srv);
         // 至少有读回或第二帧收敛到高亮均值

@@ -8,6 +8,7 @@ use crate::{
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicI32, Ordering},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -15,7 +16,10 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::WM_MOUSELEAVE,
-            Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN},
+            Input::KeyboardAndMouse::{
+                EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+                VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -37,9 +41,13 @@ struct DialogState {
     point: POINT,
     title: String,
     lines: Vec<String>,
+    visible_lines: usize,
+    scroll: usize,
     confirm: bool,
-    hover: u8, // 0 none, 1 ok, 2 cancel
+    hover: u8,     // 0 none, 1 ok, 2 cancel
     down: u8,
+    focus_btn: u8, // 1 ok, 2 cancel（危险确认默认焦点在取消，等效 MB_DEFBUTTON2）
+    opened_at: Instant,
     tracking: bool,
     result: Option<bool>,
 }
@@ -96,7 +104,7 @@ fn wrap_lines(c: &Canvas, text: &str, max_w: f32) -> Vec<String> {
     if out.is_empty() {
         out.push(String::new());
     }
-    out.truncate(14);
+    out.truncate(160);
     out
 }
 
@@ -107,8 +115,28 @@ impl DialogState {
         c.start();
         c.draw_surface(8., 6., w - 16., h - 16., 18., 2.6, 0.98);
         c.text_w(&self.title, 28., 22., w - 56., 28., 16., c.fg, 700);
-        for (i, line) in self.lines.iter().enumerate() {
-            c.text(line, 28., 58. + i as f32 * 22., w - 56., 22., 13.5, c.sub, false);
+        let text_w = if self.lines.len() > self.visible_lines {
+            w - 64.
+        } else {
+            w - 56.
+        };
+        for (i, line) in self
+            .lines
+            .iter()
+            .skip(self.scroll)
+            .take(self.visible_lines)
+            .enumerate()
+        {
+            c.text(line, 28., 58. + i as f32 * 22., text_w, 22., 13.5, c.sub, false);
+        }
+        if self.lines.len() > self.visible_lines {
+            let track_h = self.visible_lines as f32 * 22.;
+            let max_scroll = self.lines.len() - self.visible_lines;
+            let thumb_h = (track_h * self.visible_lines as f32 / self.lines.len() as f32)
+                .clamp(24., track_h);
+            let ty = 58. + (track_h - thumb_h) * (self.scroll as f32 / max_scroll.max(1) as f32);
+            c.tint(w - 22., 58., 4., track_h, 2., c.fg, 0.08);
+            c.tint(w - 22., ty, 4., thumb_h, 2., c.accent, 0.55);
         }
         let by = h - 62.;
         if self.confirm {
@@ -122,7 +150,10 @@ impl DialogState {
                 17.,
                 if self.hover == 2 { c.line } else { c.card },
             );
-            c.center("取消", cx, by, 92., 34., 13., c.fg, false);
+            if self.focus_btn == 2 {
+                c.border(cx + 0.5, by + 0.5, 91., 33., 16.5, c.accent, 0.85, 1.5);
+            }
+            c.center("取消", cx, by, 92., 34., 13., c.fg, self.focus_btn == 2);
 
             let ok_bg = if self.hover == 1 {
                 mix(c.accent, c.fg, 0.14)
@@ -137,6 +168,9 @@ impl DialogState {
                 0x16161c
             };
             c.fill(okx, by, 92., 34., 17., ok_bg);
+            if self.focus_btn == 1 {
+                c.border(okx - 1.5, by - 1.5, 95., 37., 18.5, c.fg, 0.72, 1.5);
+            }
             c.center("确定", okx, by, 92., 34., 13., ok_ink, true);
         } else {
             let okx = w - 118.;
@@ -233,9 +267,19 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let x = (p.x - r.left) as f32 / dlg.canvas.dpi;
                 let y = (p.y - r.top) as f32 / dlg.canvas.dpi;
                 dlg.down = dlg.hit(x, y);
+                if dlg.down != 0 {
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
                 true
             }
             WM_LBUTTONUP => {
+                if unsafe { GetCapture() } == hwnd {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 let r = os::bounds(hwnd);
                 let p = os::cursor();
                 let x = (p.x - r.left) as f32 / dlg.canvas.dpi;
@@ -251,13 +295,41 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 true
             }
+            WM_CAPTURECHANGED => {
+                dlg.down = 0;
+                true
+            }
+            WM_MOUSEWHEEL => {
+                if dlg.lines.len() > dlg.visible_lines {
+                    let delta = (w.0 >> 16) as i16;
+                    let max_scroll = dlg.lines.len() - dlg.visible_lines;
+                    let next = if delta > 0 {
+                        dlg.scroll.saturating_sub(2)
+                    } else {
+                        (dlg.scroll + 2).min(max_scroll)
+                    };
+                    if next != dlg.scroll {
+                        dlg.scroll = next;
+                        dlg.draw();
+                    }
+                }
+                true
+            }
             WM_KEYDOWN => {
                 let vk = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(w.0 as u16);
-                if vk == VK_RETURN {
-                    dlg.result = Some(true);
-                    true
-                } else if vk == VK_ESCAPE {
+                let is_repeat = (l.0 & (1 << 30)) != 0;
+                if vk == VK_ESCAPE {
                     dlg.result = Some(!dlg.confirm);
+                    true
+                } else if matches!(vk, VK_TAB | VK_LEFT | VK_RIGHT) && dlg.confirm {
+                    dlg.focus_btn = if dlg.focus_btn == 1 { 2 } else { 1 };
+                    dlg.draw();
+                    true
+                } else if matches!(vk, VK_RETURN | VK_SPACE) {
+                    // 防误触：屏蔽按键自动重复及弹窗打开 250ms 内的残余回车（例如 Spotlight 触发关机确认）。
+                    if !is_repeat && dlg.opened_at.elapsed() >= Duration::from_millis(250) {
+                        dlg.result = Some(dlg.focus_btn == 1);
+                    }
                     true
                 } else {
                     false
@@ -291,17 +363,26 @@ pub fn show(owner: HWND, title: &str, text: &str, confirm: bool) -> Option<bool>
     if ACTIVE_DLG.with(|s| s.borrow().is_some()) || !ensure_class() {
         return None;
     }
-    let owner_rect = (!owner.is_invalid() && unsafe { IsWindowVisible(owner).as_bool() })
-        .then(|| os::bounds(owner));
+    let owner_valid = !owner.is_invalid()
+        && unsafe { IsWindow(Some(owner)).as_bool() && IsWindowVisible(owner).as_bool() }
+        && unsafe { (GetWindowLongW(owner, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0) == 0 };
+    let owner_rect = owner_valid.then(|| os::bounds(owner));
     let work = {
         use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromWindow,
         };
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mon = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+        let mon = unsafe {
+            if owner_valid {
+                MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromPoint(os::cursor(), MONITOR_DEFAULTTONEAREST)
+            }
+        };
         if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
             mi.rcWork
         } else {
@@ -311,8 +392,9 @@ pub fn show(owner: HWND, title: &str, text: &str, confirm: bool) -> Option<bool>
     let dpi = os::dpi_for_rect(work).clamp(1., 3.);
     let w_dip = 436f32;
     let probe = Canvas::new((w_dip * dpi).round() as i32, (200. * dpi).round() as i32, dpi).ok()?;
-    let lines = wrap_lines(&probe, text, w_dip - 56.);
-    let h_dip = (138. + lines.len() as f32 * 22.).clamp(168., 460.);
+    let lines = wrap_lines(&probe, text, w_dip - 64.);
+    let visible_lines = lines.len().clamp(1, 14);
+    let h_dip = (138. + visible_lines as f32 * 22.).clamp(168., 460.);
     let pw = (w_dip * dpi).round() as i32;
     let ph = (h_dip * dpi).round() as i32;
     let mut canvas = Canvas::new(pw, ph, dpi).ok()?;
@@ -341,7 +423,7 @@ pub fn show(owner: HWND, title: &str, text: &str, confirm: bool) -> Option<bool>
             point.y,
             pw,
             ph,
-            (!owner.is_invalid()).then_some(owner),
+            owner_valid.then_some(owner),
             None,
             Some(hinst.into()),
             None,
@@ -355,16 +437,20 @@ pub fn show(owner: HWND, title: &str, text: &str, confirm: bool) -> Option<bool>
         point,
         title: title.to_owned(),
         lines,
+        visible_lines,
+        scroll: 0,
         confirm,
         hover: 0,
         down: 0,
+        focus_btn: if confirm { 2 } else { 1 },
+        opened_at: Instant::now(),
         tracking: false,
         result: None,
     };
     state.draw();
     ACTIVE_DLG.with(|s| *s.borrow_mut() = Some(state));
 
-    let disable_owner = !owner.is_invalid() && unsafe { IsWindow(Some(owner)).as_bool() };
+    let disable_owner = owner_valid;
     unsafe {
         if disable_owner {
             let _ = EnableWindow(owner, false);

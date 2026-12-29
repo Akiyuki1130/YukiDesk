@@ -411,16 +411,14 @@ impl Clock {
         if msg == WM_MOUSEMOVE {
             self.pointer = (x, y);
             if self.vol_dragging {
-                self.ambient.set_volume(Self::volume_from_x(x));
+                if (w.0 & 1) == 0 {
+                    // 左键已在窗口外释放却遗漏捕获通知时，立即收尾提交音量避免滑块粘连。
+                    self.vol_dragging = false;
+                    s["AmbientVolume"] = (self.ambient.volume() as i32).into();
+                } else {
+                    self.ambient.set_volume(Self::volume_from_x(x));
+                }
             }
-            return false;
-        }
-        if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
-            if self.vol_dragging {
-                self.vol_dragging = false;
-                s["AmbientVolume"] = (self.ambient.volume() as i32).into();
-            }
-            self.pressed = false;
             return false;
         }
         if msg == WM_LBUTTONDOWN {

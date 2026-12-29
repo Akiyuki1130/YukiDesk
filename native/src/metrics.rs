@@ -306,7 +306,8 @@ fn sample_loop(samples: Arc<Mutex<Samples>>, wake: mpsc::Receiver<()>) {
             }
             let start = Instant::now();
             let mut sample = Snapshot::default();
-            // 折叠态每 5s 做一次不唤醒独显的低频 CPU 温度巡检，使后台高温预警 Toast 真正生效。
+            // 折叠态仅缓存 AMD PawnIO 5 秒低频温度巡检；Intel 及无 PawnIO 路径始终交由 counters.poll_thermal() 周期更新，
+            // 避免 Intel 平台温度永久卡死在首次开机读数导致后台高温预警 Toast 失效。
             if enabled.cpu && cpu_is_amd() && (detailed || last_bg_temp.elapsed() >= Duration::from_secs(5)) {
                 sample.cpu_temp = pawn.temperature().or_else(|| pawn.shared_temperature());
                 sample.native_temp = sample.cpu_temp.is_some();
@@ -314,16 +315,13 @@ fn sample_loop(samples: Arc<Mutex<Samples>>, wake: mpsc::Receiver<()>) {
                     cached_bg_temp = sample.cpu_temp;
                     last_bg_temp = Instant::now();
                 }
-            } else if !detailed && enabled.cpu {
+            } else if !detailed && enabled.cpu && cpu_is_amd() {
                 sample.cpu_temp = cached_bg_temp;
             }
             if enabled.gpu || (detailed && enabled.cpu && cpu_is_amd() && !sample.native_temp) {
                 sensors.poll(enabled, detailed, &mut sample);
             }
             counters.poll(detailed, &mut sample);
-            if !detailed && sample.cpu_temp.is_some() {
-                cached_bg_temp = sample.cpu_temp;
-            }
             if detailed {
                 if last_extra.elapsed() >= Duration::from_secs(2) {
                     cached_procs = processes::top_memory_processes(3);

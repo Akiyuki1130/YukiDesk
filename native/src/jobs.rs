@@ -42,6 +42,7 @@ pub struct Jobs {
     pub note: String,
     pub status: String,
     pub beta: bool,
+    pub portable: bool,
     phase: Phase,
     next: Option<Instant>,
     automatic: bool,
@@ -126,16 +127,22 @@ impl Jobs {
         self.phase = Phase::Idle;
         match result {
             UpdateEvent::Checked(Ok(Some(release))) => {
-                self.note = format!("发现 v{}，点击下载", release.version);
+                self.note = if self.portable {
+                    format!("发现 v{}，请前往 GitHub 下载便携版", release.version)
+                } else {
+                    format!("发现 v{}，点击下载", release.version)
+                };
                 self.release = Some(release);
-                if auto_download {
+                if auto_download && !self.portable {
                     self.download();
                     return;
                 }
             }
             UpdateEvent::Checked(Ok(None)) => {
                 self.release = None;
-                self.downloaded = None;
+                if let Some(p) = self.downloaded.take() {
+                    let _ = std::fs::remove_file(p);
+                }
                 self.note = format!("v{} 已是最新版本", env!("CARGO_PKG_VERSION"));
                 if self.automatic {
                     return;
@@ -166,7 +173,9 @@ impl Jobs {
                 return;
             }
             UpdateEvent::Started(Err(e)) => {
-                self.downloaded = None;
+                if let Some(p) = self.downloaded.take() {
+                    let _ = std::fs::remove_file(p);
+                }
                 self.note = compact(&format!("安装未启动 · {e}"));
             }
         }
@@ -257,7 +266,14 @@ impl Jobs {
                 let r = self.release.as_ref()?;
                 let mut p = Picker::new(id, &format!("YukiDesk v{}", r.version));
                 let action = |name: &str| format!("{name}:{}", r.version);
-                if self.downloaded.is_some() {
+                if self.portable {
+                    p.add(
+                        action("releases"),
+                        "前往 GitHub 下载便携包",
+                        "便携模式不运行安装程序，避免覆盖本机数据目录",
+                        false,
+                    );
+                } else if self.downloaded.is_some() {
                     p.add(
                         action("install"),
                         "安装更新",
@@ -273,7 +289,7 @@ impl Jobs {
                     );
                 }
                 p.add(action("notes"), "查看发行说明", "查看此版本的改动", false);
-                if self.downloaded.is_some() {
+                if !self.portable && self.downloaded.is_some() {
                     p.add(action("later"), "稍后安装", "保留已下载的安装包", false);
                 } else {
                     p.add(action("check"), "重新检查", "再次检查可用的正式版本", false);
@@ -306,7 +322,10 @@ impl Jobs {
                 }
                 let ready = self.downloaded.is_some();
                 match action {
-                    "install" if ready => {
+                    "releases" => {
+                        os::open("https://github.com/Akiyuki1130/YukiDesk/releases/latest");
+                    }
+                    "install" if ready && !self.portable => {
                         if os::confirm(
                             hwnd,
                             &format!("现在安装 v{}？安装器启动后 YukiDesk 将退出。", r.version),
@@ -314,7 +333,7 @@ impl Jobs {
                             self.install();
                         }
                     }
-                    "download" if !ready => self.download(),
+                    "download" if !ready && !self.portable => self.download(),
                     "notes" => {
                         let text = if r.notes.is_empty() {
                             "此版本未提供发行说明。".into()
@@ -457,5 +476,23 @@ mod tests {
             jobs.picker("pawn").unwrap().items.last().unwrap().value,
             "error"
         );
+    }
+    #[test]
+    fn portable_mode_never_auto_downloads_or_installs_setup_exe() {
+        let mut jobs = Jobs::default();
+        jobs.portable = true;
+        let rel = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "YukiDesk-Setup-x64-9.9.9.exe", "size": 100, "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "browser_download_url": "https://github.com/Akiyuki1130/YukiDesk/releases/download/v9.9.9/YukiDesk-Setup-x64-9.9.9.exe"}
+            ]
+        });
+        let parsed = updater::select(&rel, "3.1.3", "x64").unwrap().unwrap();
+        jobs.update_result(UpdateEvent::Checked(Ok(Some(parsed))), true);
+        assert_eq!(jobs.phase, Phase::Idle, "便携版不应触发自动下载安装程序");
+        let picker = jobs.picker("update").unwrap();
+        assert_eq!(picker.items[0].value, "releases:9.9.9");
     }
 }

@@ -34,6 +34,9 @@ pub struct DiskUsage {
 /// 采集当前内存占用最高的 Top-N 进程（聚合同名或直接按进程工作集降序）。
 pub fn top_memory_processes(limit: usize) -> Vec<ProcEntry> {
     let mut list = Vec::new();
+    if limit == 0 {
+        return list;
+    }
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return list;
@@ -42,6 +45,7 @@ pub fn top_memory_processes(limit: usize) -> Vec<ProcEntry> {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
+        let mut top: Vec<(u32, u32, [u16; 260])> = Vec::with_capacity(limit + 1);
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
@@ -59,15 +63,11 @@ pub fn top_memory_processes(limit: usize) -> Vec<ProcEntry> {
                     )
                     .is_ok()
                     {
-                        let end = entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len());
-                        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                         let mem_mb = (pmc.WorkingSetSize / (1024 * 1024)) as u32;
-                        if mem_mb >= 10 {
-                            list.push(ProcEntry { pid, name, mem_mb });
+                        if mem_mb >= 10 && (top.len() < limit || top.last().is_some_and(|t| mem_mb > t.0)) {
+                            top.push((mem_mb, pid, entry.szExeFile));
+                            top.sort_by(|a, b| b.0.cmp(&a.0));
+                            top.truncate(limit);
                         }
                     }
                     let _ = CloseHandle(h);
@@ -78,9 +78,12 @@ pub fn top_memory_processes(limit: usize) -> Vec<ProcEntry> {
             }
         }
         let _ = CloseHandle(snap);
+        for (mem_mb, pid, raw) in top {
+            let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let name = String::from_utf16_lossy(&raw[..end]);
+            list.push(ProcEntry { pid, name, mem_mb });
+        }
     }
-    list.sort_by(|a, b| b.mem_mb.cmp(&a.mem_mb));
-    list.truncate(limit);
     list
 }
 

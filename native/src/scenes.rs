@@ -83,10 +83,10 @@ impl ForegroundHook {
         // 必须先显式卸载旧实例，避免旧 Drop 在新 install 写入 HOOK_WAKE_HWND 后将其抹零。
         *slot = None;
         PENDING_SCENE_WAKE.store(false, Ordering::Release);
-        *slot = Some(Self::install(wake_hwnd, need_title));
+        *slot = Self::install(wake_hwnd, need_title);
     }
 
-    pub fn install(wake_hwnd: HWND, watch_title: bool) -> Self {
+    pub fn install(wake_hwnd: HWND, watch_title: bool) -> Option<Self> {
         HOOK_WAKE_HWND.store(wake_hwnd.0 as isize, Ordering::Relaxed);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let h1 = unsafe {
@@ -100,8 +100,12 @@ impl ForegroundHook {
                 flags,
             )
         };
+        if h1.is_invalid() {
+            HOOK_WAKE_HWND.store(0, Ordering::Relaxed);
+            return None;
+        }
         let h2 = if watch_title {
-            unsafe {
+            let h = unsafe {
                 SetWinEventHook(
                     EVENT_OBJECT_NAMECHANGE,
                     EVENT_OBJECT_NAMECHANGE,
@@ -111,14 +115,22 @@ impl ForegroundHook {
                     0,
                     flags,
                 )
+            };
+            if h.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(h1);
+                }
+                HOOK_WAKE_HWND.store(0, Ordering::Relaxed);
+                return None;
             }
+            h
         } else {
             HWINEVENTHOOK::default()
         };
-        Self {
+        Some(Self {
             hooks: [h1, h2],
             watch_title,
-        }
+        })
     }
 }
 

@@ -266,13 +266,19 @@ pub(in crate::files) fn fill_cached(
 }
 
 pub(super) fn load_class(item: &Item) -> Option<Image> {
-    let key = class_key(item)?;
+    let base_key = class_key(item)?;
+    // 将 OneDrive 离线占位文件与本地高清文件分槽缓存，避免低清 SHGFI 图标永久锁死同类本地文件。
+    let cache_key = if item.offline {
+        format!("{base_key}:offline")
+    } else {
+        base_key.clone()
+    };
     let slot = {
         let mut map = CLASS_CACHE.lock().ok()?;
-        if map.len() >= CLASS_CACHE_LIMIT && !map.contains_key(&key) {
+        if map.len() >= CLASS_CACHE_LIMIT && !map.contains_key(&cache_key) {
             map.clear();
         }
-        map.entry(key.clone()).or_default().clone()
+        map.entry(cache_key).or_default().clone()
     };
     if let Some(img) = slot.get() {
         return Some(img.clone());
@@ -280,9 +286,9 @@ pub(super) fn load_class(item: &Item) -> Option<Image> {
     // 非离线文件仍优先用高清 IShellItemImageFactory（72px）并共享到同类扩展名；
     // 离线文件走 SHGFI_USEFILEATTRIBUTES 绝不触发 OneDrive 云端下载。
     let img = if item.offline {
-        extract_class_icon(&key)?
+        extract_class_icon(&base_key)?
     } else {
-        extract(item, false).or_else(|| extract_class_icon(&key))?
+        extract(item, false).or_else(|| extract_class_icon(&base_key))?
     };
     Some(slot.get_or_init(|| img).clone())
 }

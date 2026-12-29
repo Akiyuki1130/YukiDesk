@@ -373,13 +373,20 @@ impl Panel {
         }
         self.menu = Some(menu);
     }
+    pub(super) fn context_bg(&mut self, anchor: (f32, f32)) {
+        self.context_inner(None, anchor, false);
+    }
     pub(super) fn context(&mut self, index: Option<usize>, anchor: (f32, f32)) {
+        self.context_inner(index, anchor, true);
+    }
+    fn context_inner(&mut self, index: Option<usize>, anchor: (f32, f32), use_selection: bool) {
         if self.preview.is_some() || self.rename.is_some() || self.down.is_some() {
             return;
         }
         let bin = self.bin();
-        let selected =
-            !self.selected.is_empty() && index.is_none_or(|i| self.selected.contains(&i));
+        let selected = use_selection
+            && !self.selected.is_empty()
+            && index.is_none_or(|i| self.selected.contains(&i));
         let index = if selected {
             if self.selected.len() == 1 {
                 self.selected.iter().copied().next()

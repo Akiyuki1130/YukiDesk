@@ -821,40 +821,47 @@ impl Canvas {
         if w <= 0. || h <= 0. || (lf <= 0.01 && rf <= 0.01) {
             return false;
         }
-        let mut stops = Vec::with_capacity(4);
+        let mut stops = [D2D1_GRADIENT_STOP::default(); 4];
+        let mut n = 0usize;
         if lf > 0.01 {
-            stops.push(D2D1_GRADIENT_STOP {
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: 0.,
                 color: color(0xffffff, 0.),
-            });
-            stops.push(D2D1_GRADIENT_STOP {
+            };
+            n += 1;
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: (lf / w).clamp(0.001, 0.49),
                 color: color(0xffffff, 1.),
-            });
+            };
+            n += 1;
         } else {
-            stops.push(D2D1_GRADIENT_STOP {
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: 0.,
                 color: color(0xffffff, 1.),
-            });
+            };
+            n += 1;
         }
         if rf > 0.01 {
-            stops.push(D2D1_GRADIENT_STOP {
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: (1. - rf / w).clamp(0.51, 0.999),
                 color: color(0xffffff, 1.),
-            });
-            stops.push(D2D1_GRADIENT_STOP {
+            };
+            n += 1;
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: 1.,
                 color: color(0xffffff, 0.),
-            });
+            };
+            n += 1;
         } else {
-            stops.push(D2D1_GRADIENT_STOP {
+            stops[n] = D2D1_GRADIENT_STOP {
                 position: 1.,
                 color: color(0xffffff, 1.),
-            });
+            };
+            n += 1;
         }
         unsafe {
             let Ok(coll) = self.rt.CreateGradientStopCollection(
-                &stops,
+                &stops[..n],
                 D2D1_GAMMA_1_0,
                 D2D1_EXTEND_MODE_CLAMP,
             ) else {
@@ -1246,6 +1253,9 @@ impl Canvas {
         }
     }
     pub fn border(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, a: f32, th: f32) {
+        if w <= 0. || h <= 0. || a <= 0. || th <= 0. {
+            return;
+        }
         unsafe {
             self.rt.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {

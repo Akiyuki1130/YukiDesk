@@ -124,6 +124,7 @@ pub struct QuickLook {
     wake_hwnd: isize,
     load_gen: u64,
     cancel_token: Arc<AtomicBool>,
+    pdf_cancel: Arc<AtomicBool>,
     load_rx: Option<Receiver<(u64, PreviewContent)>>,
     pdf_rx: Option<Receiver<(u64, u32, Option<PreviewBitmap>)>>,
     siblings: Vec<String>,
@@ -150,6 +151,7 @@ impl QuickLook {
             wake_hwnd: 0,
             load_gen: 0,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pdf_cancel: Arc::new(AtomicBool::new(false)),
             load_rx: None,
             pdf_rx: None,
             siblings: Vec::new(),
@@ -176,6 +178,13 @@ impl QuickLook {
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter(|e| {
+                use std::os::windows::fs::MetadataExt;
+                const HIDDEN_OR_SYS: u32 = 0x2 | 0x4; // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+                if e.metadata()
+                    .is_ok_and(|m| (m.file_attributes() & HIDDEN_OR_SYS) != 0)
+                {
+                    return false;
+                }
                 let name = e.file_name();
                 let n = name.to_string_lossy();
                 !n.eq_ignore_ascii_case("desktop.ini") && !n.eq_ignore_ascii_case("thumbs.db")
@@ -211,6 +220,7 @@ impl QuickLook {
         self.load_gen = self.load_gen.wrapping_add(1);
         let generation = self.load_gen;
         self.cancel_token.store(true, Ordering::Release);
+        self.pdf_cancel.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_token = cancel.clone();
         self.copied_msg = None;
@@ -282,6 +292,7 @@ impl QuickLook {
         self.visible = false;
         self.load_gen = self.load_gen.wrapping_add(1);
         self.cancel_token.store(true, Ordering::Release);
+        self.pdf_cancel.store(true, Ordering::Release);
         self.load_rx = None;
         self.pdf_rx = None;
         self.down_btn = None;
@@ -752,6 +763,41 @@ impl QuickLook {
         ((body_h - 16.) / row_h).floor().max(1.) as usize
     }
 
+    fn clamp_pan(&mut self) {
+        let Some(c) = &self.canvas else { return };
+        if let PreviewContent::Image {
+            frames,
+            frame_idx,
+            zoom,
+            pan_x,
+            pan_y,
+            ..
+        } = &mut self.content
+            && let Some(bmp) = frames.get(*frame_idx)
+        {
+            let body_w = (c.w - 48.).max(1.);
+            let body_h = (c.h - 114.).max(1.);
+            let fit = (body_w / bmp.w.max(1) as f32)
+                .min(body_h / bmp.h.max(1) as f32)
+                .min(1.0);
+            let scale = fit * *zoom;
+            let dw = bmp.w as f32 * scale;
+            let dh = bmp.h as f32 * scale;
+            if dw <= body_w {
+                *pan_x = 0.;
+            } else {
+                let lim = (dw - body_w) * 0.5 + 32.;
+                *pan_x = pan_x.clamp(-lim, lim);
+            }
+            if dh <= body_h {
+                *pan_y = 0.;
+            } else {
+                let lim = (dh - body_h) * 0.5 + 32.;
+                *pan_y = pan_y.clamp(-lim, lim);
+            }
+        }
+    }
+
     pub fn event(&mut self, msg: u32, w: WPARAM, s: &Value) -> (bool, Option<String>) {
         if !self.visible {
             return (false, None);
@@ -822,6 +868,7 @@ impl QuickLook {
                                 f.rotate_cw90();
                             }
                             std::mem::swap(orig_w, orig_h);
+                            self.clamp_pan();
                             self.draw(s);
                         }
                     }
@@ -894,6 +941,7 @@ impl QuickLook {
                     }
                     PreviewContent::Loading | PreviewContent::Empty(_) => {}
                 }
+                self.clamp_pan();
                 self.draw(s);
                 return (true, None);
             }
@@ -982,6 +1030,7 @@ impl QuickLook {
                         *pan_x = sx + (cur.x - start_cur.x) as f32 / c.dpi;
                         *pan_y = sy + (cur.y - start_cur.y) as f32 / c.dpi;
                     }
+                    self.clamp_pan();
                     self.draw(s);
                     return (true, None);
                 }
@@ -1030,6 +1079,7 @@ impl QuickLook {
                                         f.rotate_cw90();
                                     }
                                     std::mem::swap(orig_w, orig_h);
+                                    self.clamp_pan();
                                     self.draw(s);
                                 }
                             }
@@ -1069,6 +1119,9 @@ impl QuickLook {
             if next != *page {
                 *page = next;
                 *loading = true;
+                self.pdf_cancel.store(true, Ordering::Release);
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.pdf_cancel = cancel.clone();
                 let generation = self.load_gen;
                 let target_path = path.clone();
                 let wake = self.wake_hwnd;
@@ -1078,11 +1131,16 @@ impl QuickLook {
                     .name("YukiDesk QuickLook PDF".into())
                     .spawn(move || {
                         let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-                        let bmp = render_pdf_page(&target_path, next).ok().map(|(b, _)| b);
+                        let bmp = render_pdf_page(&target_path, next, &cancel)
+                            .ok()
+                            .map(|(b, _)| b);
                         if init {
                             unsafe { CoUninitialize() };
                         }
-                        if tx.send((generation, next, bmp)).is_ok() && wake != 0 {
+                        if !cancel.load(Ordering::Acquire)
+                            && tx.send((generation, next, bmp)).is_ok()
+                            && wake != 0
+                        {
                             unsafe {
                                 let _ = PostMessageW(
                                     Some(HWND(wake as *mut _)),
@@ -1213,7 +1271,7 @@ fn load_content(path: &str, cancel: &AtomicBool) -> PreviewContent {
         return PreviewContent::Empty(String::new());
     }
     if ext == "pdf" {
-        if let Ok((bmp, total)) = render_pdf_page(path, 0) {
+        if let Ok((bmp, total)) = render_pdf_page(path, 0, cancel) {
             return PreviewContent::Pdf {
                 path: path.to_owned(),
                 page: 0,
@@ -1329,9 +1387,17 @@ fn read_text_preview(path: &str, markdown: bool) -> std::io::Result<PreviewConte
                 "UTF-8",
             ),
             Err(_) => {
-                if let Some(gbk) = decode_codepage(body, 936) {
+                // 128KB 截断时双字节 GBK/Shift-JIS 汉字可能恰好被拦腰切开，少退 1 字节重试防止误退化为乱码
+                let try_cp = |cp: u32| -> Option<String> {
+                    decode_codepage(body, cp).or_else(|| {
+                        (truncated && body.len() > 1)
+                            .then(|| decode_codepage(&body[..body.len() - 1], cp))
+                            .flatten()
+                    })
+                };
+                if let Some(gbk) = try_cp(936) {
                     (gbk, "GBK (CP936)")
-                } else if let Some(sjis) = decode_codepage(body, 932) {
+                } else if let Some(sjis) = try_cp(932) {
                     (sjis, "Shift-JIS (CP932)")
                 } else {
                     (String::from_utf8_lossy(body).into_owned(), "UTF-8 (Lossy)")
@@ -1342,7 +1408,16 @@ fn read_text_preview(path: &str, markdown: bool) -> std::io::Result<PreviewConte
     let lines = text
         .lines()
         .take(2000)
-        .map(|l| l.replace('\t', "    "))
+        .map(|l| {
+            let expanded = l.replace('\t', "    ");
+            if expanded.chars().count() > 512 {
+                let mut s: String = expanded.chars().take(512).collect();
+                s.push('…');
+                s
+            } else {
+                expanded
+            }
+        })
         .collect();
     Ok(PreviewContent::Text {
         lines,
@@ -1364,9 +1439,13 @@ pub fn parse_zip_directory(path: &str) -> std::io::Result<Vec<(String, u64, u64)
     f.seek(SeekFrom::End(-(tail_len as i64)))?;
     let mut tail = vec![0u8; tail_len];
     f.read_exact(&mut tail)?;
-    let eocd_pos = (0..=tail_len.saturating_sub(22))
-        .rev()
-        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06");
+    let eocd_pos = (0..=tail_len.saturating_sub(22)).rev().find(|&i| {
+        if &tail[i..i + 4] != b"PK\x05\x06" {
+            return false;
+        }
+        let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+        i + 22 + comment_len == tail_len
+    });
     let Some(pos) = eocd_pos else {
         return Ok(Vec::new());
     };
@@ -1440,7 +1519,12 @@ fn decode_wic_images(
                 orig_w = w;
                 orig_h = h;
             }
-            if w == 0 || h == 0 {
+            if w == 0
+                || h == 0
+                || w > 32768
+                || h > 32768
+                || (w as u64).saturating_mul(h as u64) > 256_000_000
+            {
                 continue;
             }
             let max_side = if count > 1 { 1024u32 } else { 1600u32 };
@@ -1483,21 +1567,42 @@ fn decode_wic_images(
     }
 }
 
-fn render_pdf_page(path: &str, page_index: u32) -> windows::core::Result<(PreviewBitmap, u32)> {
+fn render_pdf_page(
+    path: &str,
+    page_index: u32,
+    cancel: &AtomicBool,
+) -> windows::core::Result<(PreviewBitmap, u32)> {
     use windows::{
-        Data::Pdf::PdfDocument,
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
         Storage::{FileAccessMode, StorageFile, Streams::InMemoryRandomAccessStream},
     };
+    if cancel.load(Ordering::Acquire) {
+        return Err(windows::core::Error::from(E_ABORT));
+    }
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(windows::core::Error::from(E_ABORT));
+    }
     let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
     let doc = PdfDocument::LoadFromStreamAsync(&stream)?.join()?;
     let total = doc.PageCount()?;
-    if total == 0 || page_index >= total {
+    if total == 0 || page_index >= total || cancel.load(Ordering::Acquire) {
         return Err(windows::core::Error::from(E_INVALIDARG));
     }
     let page = doc.GetPage(page_index)?;
     let mem = InMemoryRandomAccessStream::new()?;
-    page.RenderToStreamAsync(&mem)?.join()?;
+    let page_sz = page.Size()?;
+    let max_side = 2048.0f32;
+    let pw = page_sz.Width.max(1.0);
+    let ph = page_sz.Height.max(1.0);
+    let scale = (max_side / pw.max(ph)).min(2.0);
+    let opts = PdfPageRenderOptions::new()?;
+    opts.SetDestinationWidth((pw * scale).round().clamp(1.0, max_side) as u32)?;
+    opts.SetDestinationHeight((ph * scale).round().clamp(1.0, max_side) as u32)?;
+    page.RenderWithOptionsToStreamAsync(&mem, &opts)?.join()?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(windows::core::Error::from(E_ABORT));
+    }
     let size = mem.Size()? as usize;
     if size == 0 || size > 24 * 1024 * 1024 {
         return Err(windows::core::Error::from(E_FAIL));
@@ -1525,7 +1630,12 @@ fn decode_wic_memory(encoded: &[u8]) -> windows::core::Result<PreviewBitmap> {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        if w == 0 || h == 0 {
+        if w == 0
+            || h == 0
+            || w > 32768
+            || h > 32768
+            || (w as u64).saturating_mul(h as u64) > 256_000_000
+        {
             return Err(windows::core::Error::from(E_FAIL));
         }
         let max_side = 2048u32;
@@ -1607,7 +1717,14 @@ fn extract_sandboxed_thumbnail(path: &str, cancel: &AtomicBool) -> Option<Previe
     }
     let w = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let h = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    if w == 0 || h == 0 || data.len() != 8 + (w as usize * h as usize * 4) {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(4)?
+        .checked_add(8)?;
+    if data.len() != expected {
         return None;
     }
     Some(PreviewBitmap {

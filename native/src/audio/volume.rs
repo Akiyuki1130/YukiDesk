@@ -416,6 +416,7 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
     let mut refresh = Instant::now();
     let mut flush = refresh;
     let mut bt_last = Instant::now() - Duration::from_secs(60);
+    let mut mic_last = Instant::now() - Duration::from_secs(10);
     let mut need_extras = false;
     let mut stop = false;
     loop {
@@ -527,7 +528,10 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
                 endpoint = Endpoint::open(device, id, &watch).ok();
             }
         } else {
-            endpoint = None
+            if endpoint.take().is_some() {
+                epoch += 1;
+                revision = 0;
+            }
         }
         pending.clear();
         if stop {
@@ -536,22 +540,27 @@ pub(super) fn run(rx: Receiver<Command>, notify: Notify<Command>, out: Shared<St
         let state = endpoint
             .as_mut()
             .and_then(|e| e.snapshot(epoch, revision, mixer).ok());
-        if state.is_none() {
-            endpoint = None
+        if state.is_none() && endpoint.take().is_some() {
+            epoch += 1;
+            revision = 0;
         }
         out.lock().unwrap().refresh(state.unwrap_or(State {
             epoch,
+            revision,
             ..Default::default()
         }));
-        if need_extras || (mixer && bt_last.elapsed() >= Duration::from_secs(1)) {
+        let need_mic = need_extras || (mixer && mic_last.elapsed() >= Duration::from_secs(1));
+        let need_bt = need_extras || (mixer && bt_last.elapsed() >= Duration::from_secs(15));
+        if need_mic || need_bt {
             let devs = need_extras.then(super::devices::list_output_devices);
-            let mic = Some(super::devices::mic_muted());
-            let bt = if need_extras || bt_last.elapsed() >= Duration::from_secs(15) {
+            let mic = need_mic.then(|| {
+                mic_last = Instant::now();
+                super::devices::mic_muted()
+            });
+            let bt = need_bt.then(|| {
                 bt_last = Instant::now();
-                Some(super::devices::bluetooth_batteries())
-            } else {
-                None
-            };
+                super::devices::bluetooth_batteries()
+            });
             need_extras = false;
             out.lock().unwrap().update_extras(devs, mic, bt);
         }

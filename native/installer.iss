@@ -83,6 +83,30 @@ var
 function FindYukiWindow(ClassName, WindowName: String): HWND;
   external 'FindWindowW@user32.dll stdcall';
 
+function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: Cardinal;
+  lpSecurityAttributes: LongWord; dwCreationDisposition, dwFlagsAndAttributes: Cardinal;
+  hTemplateFile: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+
+function CloseFileHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsFileWritableExclusive(const FileName: String): Boolean;
+var
+  H: THandle;
+begin
+  if not FileExists(FileName) then begin
+    Result := True;
+    Exit;
+  end;
+  H := CreateFileW(FileName, $40000000, 0, 0, 3, $80, 0);
+  if (H <> 0) and (H <> $FFFFFFFF) then begin
+    CloseFileHandle(H);
+    Result := True;
+  end else
+    Result := False;
+end;
+
 function SameInstall(const Id, Dir: String): Boolean;
 var
   Installed: String;
@@ -128,9 +152,18 @@ begin
       if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') = 0 then Break;
       Sleep(50);
     end;
-    if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') <> 0 then
+    if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') <> 0 then begin
       Result := '请先完成正在进行的文件操作，并从托盘退出 YukiDesk。';
+      Exit;
+    end;
   end;
+  // 等待主进程完成退出落盘以及提权温度子进程（--temperature-session）彻底释放 YukiDesk.exe 映像锁。
+  for I := 1 to 50 do begin
+    if IsFileWritableExclusive(Dir + '\YukiDesk.exe') then Break;
+    Sleep(100);
+  end;
+  if not IsFileWritableExclusive(Dir + '\YukiDesk.exe') then
+    Result := 'YukiDesk.exe 仍被进程占用，请关闭 YukiDesk 及温度监测进程后重试。';
 end;
 
 // 仅在原目录覆盖成功后，按 2.x 自带的本地依赖清单清理已退役的运行时。
@@ -194,8 +227,18 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Value: String;
+  Window: HWND;
+  I: Integer;
 begin
   if CurUninstallStep <> usUninstall then Exit;
+  Window := FindYukiWindow('YukiDesk.Native.3', 'YukiDesk');
+  if Window <> 0 then begin
+    PostMessage(Window, $0010, 0, 0);
+    for I := 1 to 60 do begin
+      if FindYukiWindow('YukiDesk.Native.3', 'YukiDesk') = 0 then Break;
+      Sleep(50);
+    end;
+  end;
   if RegQueryStringValue(HKCU, RunKey, 'YukiDesk', Value)
     and (CompareText(RemoveQuotes(Value), ExpandConstant('{app}\YukiDesk.exe')) = 0) then
     RegDeleteValue(HKCU, RunKey, 'YukiDesk');

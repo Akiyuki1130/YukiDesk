@@ -44,12 +44,20 @@ struct Transfer {
 pub struct Release {
     pub version: String,
     pub notes: String,
+    is_prerelease: bool,
     tag: String,
     name: String,
     size: u64,
     digest: Option<String>,
     manifest: Option<String>,
     transfer: Arc<Transfer>,
+}
+
+impl Release {
+    fn semver_key(&self) -> Option<([u32; 4], Option<&str>)> {
+        let (num, pre) = parse_semver(&self.version)?;
+        Some((num, pre.or_else(|| self.is_prerelease.then_some("pre"))))
+    }
 }
 
 fn version_tuple(text: &str) -> Option<[u32; 4]> {
@@ -163,7 +171,7 @@ fn cmp_semver(a: ([u32; 4], Option<&str>), b: ([u32; 4], Option<&str>)) -> std::
 }
 
 #[cfg(test)]
-fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, String> {
+pub(crate) fn select(root: &Value, current: &str, arch: &str) -> Result<Option<Release>, String> {
     select_with_beta(root, current, arch, false)
 }
 
@@ -244,6 +252,7 @@ fn select_with_beta(
     Ok(Some(Release {
         version: display_ver,
         notes: root["body"].as_str().unwrap_or_default().to_owned(),
+        is_prerelease: root["prerelease"] == true,
         tag: tag.to_owned(),
         name,
         size,
@@ -343,6 +352,28 @@ fn get_range(
         )
         .map_err(error)?;
         let resumed = status == 206 && resume_from > 0;
+        if resumed {
+            // 校验 Content-Range 起始偏移严格等于 resume_from，避免异常服务端错位续传浪费整包流量。
+            let mut cr_buf = [0u16; 128];
+            let mut cr_bytes = (cr_buf.len() * 2) as u32;
+            let expected_prefix = format!("bytes {resume_from}-");
+            let range_ok = WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_RANGE,
+                None,
+                Some(cr_buf.as_mut_ptr().cast()),
+                &mut cr_bytes,
+                null_mut(),
+            )
+            .is_ok()
+                && String::from_utf16_lossy(&cr_buf[..(cr_bytes as usize / 2).min(cr_buf.len())])
+                    .trim_matches('\0')
+                    .to_ascii_lowercase()
+                    .starts_with(&expected_prefix);
+            if !range_ok {
+                return Err("RANGE_416".into());
+            }
+        }
         if status == 416 && resume_from > 0 {
             return Err("RANGE_416".into());
         }
@@ -397,32 +428,15 @@ fn text(host: PCWSTR, path: &str, cancel: &AtomicBool) -> Result<String, String>
     String::from_utf8(bytes).map_err(error)
 }
 
-pub fn check_with_channel(beta: bool) -> Result<Option<Release>, String> {
-    if !beta {
-        let json = text(
-            w!("api.github.com"),
-            &format!("/repos/{REPO}/releases/latest"),
-            &AtomicBool::new(false),
-        )?;
-        return select_with_beta(&serde_json::from_str(&json).map_err(error)?, CURRENT, ARCH, false);
-    }
-    let json = text(
-        w!("api.github.com"),
-        &format!("/repos/{REPO}/releases?per_page=10"),
-        &AtomicBool::new(false),
-    )?;
-    let list: Value = serde_json::from_str(&json).map_err(error)?;
-    let Some(arr) = list.as_array() else {
-        return Ok(None);
-    };
+fn select_best_beta(arr: &[Value], current: &str, arch: &str) -> Result<Option<Release>, String> {
     let mut best: Option<Release> = None;
     let mut last_err: Option<String> = None;
     for item in arr {
-        match select_with_beta(item, CURRENT, ARCH, true) {
+        match select_with_beta(item, current, arch, true) {
             Ok(Some(rel)) => {
                 let replace = match &best {
                     None => true,
-                    Some(prev) => match (parse_semver(&rel.version), parse_semver(&prev.version)) {
+                    Some(prev) => match (rel.semver_key(), prev.semver_key()) {
                         (Some(a), Some(b)) => cmp_semver(a, b) == std::cmp::Ordering::Greater,
                         _ => false,
                     },
@@ -446,6 +460,27 @@ pub fn check_with_channel(beta: bool) -> Result<Option<Release>, String> {
     } else {
         Ok(None)
     }
+}
+
+pub fn check_with_channel(beta: bool) -> Result<Option<Release>, String> {
+    if !beta {
+        let json = text(
+            w!("api.github.com"),
+            &format!("/repos/{REPO}/releases/latest"),
+            &AtomicBool::new(false),
+        )?;
+        return select_with_beta(&serde_json::from_str(&json).map_err(error)?, CURRENT, ARCH, false);
+    }
+    let json = text(
+        w!("api.github.com"),
+        &format!("/repos/{REPO}/releases?per_page=10"),
+        &AtomicBool::new(false),
+    )?;
+    let list: Value = serde_json::from_str(&json).map_err(error)?;
+    let Some(arr) = list.as_array() else {
+        return Ok(None);
+    };
+    select_best_beta(arr, CURRENT, ARCH)
 }
 
 struct Sha256(BCRYPT_HASH_HANDLE);
@@ -555,10 +590,16 @@ impl Release {
         transfer.progress.store(0, Relaxed);
         let digest = self.expected()?;
         let dir = std::env::temp_dir().join("YukiDeskUpdate");
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("临时更新目录不安全".into());
+        }
         fs::create_dir_all(&dir).map_err(error)?;
         // 基于目标版本和摘要前 16 位定位断点续传缓存，并清理陈旧临时文件防止无限累积。
         let part_name = format!("YukiDesk-Part-{}.part", &digest[..16.min(digest.len())]);
         let part_path = dir.join(&part_name);
+        if fs::symlink_metadata(&part_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&part_path);
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             let now = std::time::SystemTime::now();
             for entry in entries.flatten() {
@@ -766,5 +807,26 @@ mod tests {
         let rel = parse_semver("3.2.0").unwrap();
         assert_eq!(cmp_semver(b2, b10), std::cmp::Ordering::Less);
         assert_eq!(cmp_semver(b10, rel), std::cmp::Ordering::Less);
+    }
+    #[test]
+    fn beta_channel_preserves_prerelease_flag_so_stable_beats_untagged_pre() {
+        let mk = |tag: &str, pre: bool| {
+            let ver = tag.trim_start_matches('v');
+            let exe = format!("YukiDesk-Setup-x64-{ver}.exe");
+            json!({
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": pre,
+                "assets": [{
+                    "name": exe,
+                    "size": 100,
+                    "digest": format!("sha256:{}", "a".repeat(64)),
+                    "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{exe}")
+                }]
+            })
+        };
+        let list = vec![mk("v3.2.0", true), mk("v3.2.0", false)];
+        let best = select_best_beta(&list, "3.1.3", "x64").unwrap().unwrap();
+        assert!(!best.is_prerelease, "正式版 3.2.0 必须胜过排在前面的无后缀 prerelease 3.2.0");
     }
 }

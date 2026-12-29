@@ -107,13 +107,29 @@ pub fn normalize(s: &mut Value, root: &Path) {
         ("RevealEdgeDwellMs", 0., 1500.),
         ("DesktopSpaceHeight", 32., 200.),
         ("GlassMaxFps", 0., 300.),
+        ("WallpaperFadeDurationMs", 0., 1200.),
+        ("SettingsThemeMode", 0., 2.),
+        ("PillMaterial", 0., 4.),
+        ("GlassStyle", 0., 2.),
+        ("GlassBlurRadius", 0., 60.),
+        ("BorderThickness", 0., 6.),
+        ("ThemeOpacity", 0.05, 1.),
+        ("GlassOpacity", 0.05, 1.),
+        ("BorderOpacity", 0., 1.),
+        ("BarBgOpacity", 0., 1.),
+        ("GlassFrost", 0., 1.),
+        ("GlassTintOpacity", 0., 1.),
+        ("GlassGapFill", 0., 1.),
+        ("GlassRim", 0., 1.),
+        ("GlassRefraction", 0., 1.),
+        ("GlassChroma", 0., 1.),
         ("ThemePreset", 0., 5.),
         ("AccentSource", 0., 2.),
         ("BarStyle", 0., 3.),
         ("CapsuleRadius", 0., 2.),
         ("BarDensity", 0., 2.),
         ("SettingsWidth", 780., 1600.),
-        ("SettingsHeight", 560., 1100.),
+        ("SettingsHeight", 624., 1100.),
         ("BarDisplayMode", 0., 1.),
         ("SpectrumStyle", 0., 3.),
         ("CpuAlertTemp", 50., 105.),
@@ -177,8 +193,28 @@ pub struct Store {
     last_saved: std::cell::RefCell<Option<Value>>,
     last_stamp: std::cell::Cell<Option<(std::time::SystemTime, u64)>>,
 }
+/// 校验云同步目录是否为安全的本地盘符绝对路径（拒绝 UNC 共享 `\\...` / `//...` 与设备路径，防止 SMB 外连泄露凭据）。
+pub fn is_safe_local_sync_dir(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    matches!(
+        p.components().next(),
+        Some(std::path::Component::Prefix(pre))
+            if matches!(
+                pre.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    )
+}
+
 /// 检测便携模式（可执行文件同目录存在 `portable` 文件/目录或启动带 `--portable` 参数）。
-fn detect_portable() -> Option<PathBuf> {
+pub(crate) fn detect_portable() -> Option<PathBuf> {
     let exe_dir = env::current_exe().ok()?.parent()?.to_path_buf();
     let flag = env::args().any(|a| a == "--portable") || exe_dir.join("portable").exists();
     flag.then(|| exe_dir.join("data"))
@@ -243,7 +279,17 @@ impl Store {
             files.push(dir.join("../DesktopBar/settings.json"));
         }
         let existing = read(&dir.join("settings-v3.json")).ok();
-        let mut s = recover(&files)?.unwrap_or_else(|| defaults(&root));
+        let mut s = match recover(&files) {
+            Ok(Some(v)) => v,
+            Ok(None) => defaults(&root),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                // 所有配置文件均已损坏且已被 recover() 备份为 *.corrupt-<pid>；
+                // 移除无法解析的主配置并回退默认设置，避免程序永久无法启动。
+                let _ = fs::remove_file(dir.join("settings-v3.json"));
+                defaults(&root)
+            }
+            Err(e) => return Err(e),
+        };
         if test.is_none() {
             // 预览版曾使用独立启动项，覆盖升级后以实际登录启动项为准。
             s["AutoStart"] = crate::os::autostart_enabled().into();
@@ -337,13 +383,16 @@ impl Store {
             }
         }
     }
-    /// 若设置了云同步目录（如 OneDrive/坚果云），自动镜像一份路径变量化的同步文件。
+    /// 若设置了安全的本地云同步目录（如 OneDrive/坚果云本地同步盘），自动镜像一份路径变量化的同步文件。
     fn mirror_to_sync_dir(&self) {
         let sync = self.s.str("SyncDirectory").trim();
-        if sync.is_empty() {
+        if !is_safe_local_sync_dir(sync) {
             return;
         }
         let dir = Path::new(sync);
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
         if dir.is_dir() {
             let payload = export(&self.s, true);
             let _ = write(&dir.join("yukidesk-sync.json"), &payload);
@@ -431,7 +480,12 @@ impl ConfigWatcher {
             .name("YukiDesk ConfigWatch".into())
             .spawn(move || {
                 let path = dir.join("settings-v3.json");
-                let mut last_mod = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let read_stamp = |p: &Path| {
+                    fs::metadata(p)
+                        .ok()
+                        .and_then(|m| Some((m.modified().ok()?, m.len())))
+                };
+                let mut last_stamp = read_stamp(&path);
                 let dir_w = HSTRING::from(dir.as_os_str());
                 let notify_h = unsafe {
                     FindFirstChangeNotificationW(
@@ -450,16 +504,19 @@ impl ConfigWatcher {
                     if s2.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
                         break;
                     }
-                    // 等待原子重命名/写入落盘完成再检测时间戳（可被 stop_event 立即打断）
+                    // 先重置目录通知再等待防抖，避免防抖期间的原子重命名落盘丢失事件。
+                    if unsafe { FindNextChangeNotification(notify_h) }.is_err() {
+                        break;
+                    }
                     let _ = unsafe {
                         windows::Win32::System::Threading::WaitForSingleObject(ev2.handle(), 60)
                     };
                     if s2.load(Ordering::Acquire) {
                         break;
                     }
-                    let cur = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    if cur != last_mod && cur.is_some() {
-                        last_mod = cur;
+                    let cur = read_stamp(&path);
+                    if cur != last_stamp && cur.is_some() {
+                        last_stamp = cur;
                         c2.store(true, Ordering::Release);
                         if hwnd_raw != 0 {
                             unsafe {
@@ -471,9 +528,6 @@ impl ConfigWatcher {
                                 );
                             }
                         }
-                    }
-                    if unsafe { FindNextChangeNotification(notify_h) }.is_err() {
-                        break;
                     }
                 }
                 unsafe {
@@ -565,8 +619,8 @@ pub fn write(path: &Path, v: &Value) -> io::Result<()> {
     result
 }
 const PROFILE: &str = "BarLayout ShowPower ShowThisPc ShowRecycleBin ShowFolders ShowFavorites ShowMusic ShowVolume ShowSpectrum ShowMonitorCpu ShowMonitorGpu ShowMonitorMemory ShowMonitorNetwork CombinePerfModules PillMaterial GlassStyle FreezePanelGlass GlassMaxFps ShowInScreenCapture WallpaperOnlyCapture RevealOnTopEdge RevealWithHotkey RevealEdgeDwellMs RevealDurationSeconds RevealOnPointerScreen RevealDisplayName ReserveDesktopSpace ShowBattery ShowClock";
-// 安全约束：绝不将 PluginSettings（含可执行自定义命令）或 AllowCustomWidgetCommands 纳入布局导入/导出。
-const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode ThemePreset AccentSource BarStyle CapsuleRadius BarDensity UiFontFamily SettingsWidth SettingsHeight BarDisplayMode SyncDirectory SpectrumStyle ShowClockHolidays WeatherCity WeatherEnabled SpotlightEnabled ClipboardHistoryEnabled Todos Countdowns WorldClocks MonitorFormat CpuAlertTemp BetaChannel GpuAccel SingleClickSelect FolderThumbnails MicMuteHotkeyEnabled AmbientVolume TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop FolderCompact EcoWhenCovered SpectrumIdleAnimation";
+// 安全约束：绝不将 PluginSettings（含可执行自定义命令）、AllowCustomWidgetCommands 或本机 SyncDirectory 纳入布局导入/导出。
+const ARCHIVE: &str = "BarBgColor BarBgOpacity ThemeColor ThemeOpacity ThemeTextColor BorderEnabled BorderColor BorderOpacity BorderThickness Scale AutoTheme FollowCapsuleBackground HoverCloseDelayMs AnimationDurationMs GlassOpacity GlassBlurRadius GlassTint GlassTintOpacity GlassGapFill WallpaperFadeDurationMs GlassFrost GlassRefraction GlassRim GlassChroma SettingsThemeMode ThemePreset AccentSource BarStyle CapsuleRadius BarDensity UiFontFamily SettingsWidth SettingsHeight BarDisplayMode SpectrumStyle ShowClockHolidays WeatherCity WeatherEnabled SpotlightEnabled ClipboardHistoryEnabled Todos Countdowns WorldClocks MonitorFormat CpuAlertTemp BetaChannel GpuAccel SingleClickSelect FolderThumbnails MicMuteHotkeyEnabled AmbientVolume TimeOnRight ShowSeconds ShowDate ShowWeekday SecondTimeZoneId FocusMinutes BreakMinutes DesktopSpaceHeight RevealHotkeyKey RevealHotkeyModifiers EdgeExcludedApps AppScenes CopyOnFolderDrop FolderCompact EcoWhenCovered SpectrumIdleAnimation TrackRecentDesktopTargets";
 fn portable_path(path: &str) -> String {
     for var in ["OneDrive", "USERPROFILE"] {
         if let Ok(base) = env::var(var)
@@ -841,5 +895,28 @@ mod tests {
         assert!(!custom_root.join("收件箱").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn sync_directory_is_excluded_from_import_and_rejects_unc_paths() {
+        assert!(!is_safe_local_sync_dir(""));
+        assert!(!is_safe_local_sync_dir(r"\\attacker\share"));
+        assert!(!is_safe_local_sync_dir("//attacker/share"));
+        assert!(!is_safe_local_sync_dir(r"relative\dir"));
+        assert!(is_safe_local_sync_dir(r"C:\Users\Demo\OneDrive\YukiDesk"));
+
+        let mut target = json!({
+            "SyncDirectory": r"D:\LocalSync",
+            "TrackRecentDesktopTargets": false
+        });
+        let malicious = json!({
+            "Format": 1,
+            "Settings": {
+                "SyncDirectory": r"\\attacker\share",
+                "TrackRecentDesktopTargets": true
+            }
+        });
+        assert!(import(&mut target, &malicious));
+        assert_eq!(target.str("SyncDirectory"), r"D:\LocalSync");
+        assert!(target.yes("TrackRecentDesktopTargets"));
     }
 }

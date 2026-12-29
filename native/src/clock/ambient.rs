@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::JoinHandle,
 };
@@ -18,9 +18,9 @@ use windows::{
         Media::{
             Audio::{
                 AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient,
-                IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-                eConsole, eRender,
+                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, EDataFlow, ERole,
+                IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, IMMNotificationClient,
+                IMMNotificationClient_Impl, MMDeviceEnumerator, WAVEFORMATEX, eMultimedia, eRender,
             },
             MediaFoundation::{
                 IMFAttributes, IMFMediaType, IMFSourceReader, MF_BYTESTREAM_CONTENT_TYPE,
@@ -41,8 +41,34 @@ use windows::{
         },
         UI::Shell::SHCreateMemStream,
     },
-    core::{GUID, Interface, PCWSTR, w},
+    core::{GUID, Interface, PCWSTR, implement, w},
 };
+
+type PendingTrackSlot = Arc<Mutex<Option<(u64, u8, Option<DecodedTrack>)>>>;
+
+#[implement(IMMNotificationClient)]
+struct DefaultDevWatch(Arc<AtomicBool>);
+
+impl IMMNotificationClient_Impl for DefaultDevWatch_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: windows::Win32::Media::Audio::DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            self.0.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &windows::Win32::Foundation::PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
 
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -148,7 +174,9 @@ fn custom_override(mode: u8) -> Option<(Vec<u8>, PCWSTR)> {
         ("wav", w!("audio/wav")),
     ] {
         let path = dir.join(format!("{base}.{ext}"));
-        if let Ok(bytes) = std::fs::read(&path)
+        if let Ok(meta) = std::fs::metadata(&path)
+            && (257..=32 * 1024 * 1024).contains(&meta.len())
+            && let Ok(bytes) = std::fs::read(&path)
             && bytes.len() > 256
         {
             return Some((bytes, mime));
@@ -527,16 +555,21 @@ fn run_ambient_stream(
         let mut active_track = load_track(active_mode);
         let mut play_pos = 0.0f64;
         let mut brown = BrownSynth::new();
-        let pending_track: Arc<Mutex<Option<(u8, Option<DecodedTrack>)>>> =
-            Arc::new(Mutex::new(None));
-        let mut loading_mode: Option<u8> = None;
+        let pending_track: PendingTrackSlot = Arc::new(Mutex::new(None));
+        let decode_gen = Arc::new(AtomicU64::new(0));
+        let mut loading_mode: Option<(u64, u8)> = None;
+        let dev_changed = Arc::new(AtomicBool::new(false));
+        let watch_client: IMMNotificationClient = DefaultDevWatch(dev_changed.clone()).into();
 
         // 外层自动重连循环：耳机拔插或切换系统默认播放设备时无缝重连续播。
         while !stop.load(Ordering::Acquire) {
+            dev_changed.store(false, Ordering::Release);
             let session_res: windows::core::Result<()> = (|| {
                 let en: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                let registered = en.RegisterEndpointNotificationCallback(&watch_client).is_ok();
+                let res = (|| {
+                let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
                 let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
                 let mix_ptr = client.GetMixFormat()?;
                 let fmt = *mix_ptr;
@@ -578,19 +611,23 @@ fn run_ambient_stream(
                                        play_pos: &mut f64,
                                        fade_in: &mut f32,
                                        smooth_gain: &mut f32,
-                                       loading_mode: &mut Option<u8>|
+                                       loading_mode: &mut Option<(u64, u8)>,
+                                       fade_out: bool|
                  -> windows::core::Result<()> {
                     if avail == 0 {
                         return Ok(());
                     }
-                    // 检查异步预解码完成的音轨，绝不在 WASAPI 实时写缓冲中同步执行磁盘/MF 解码！
-                    if let Ok(mut slot) = pending_track.try_lock()
-                        && let Some((ready_mode, ready_track)) = slot.take()
+                    // 按递增代次校验异步预解码音轨，彻底根除快切多声源时的乱序覆盖卡死。
+                    if !fade_out
+                        && let Ok(mut slot) = pending_track.try_lock()
+                        && let Some((ready_gen, ready_mode, ready_track)) = slot.take()
                     {
-                        if *loading_mode == Some(ready_mode) {
+                        if loading_mode.is_some_and(|(lg, _)| lg == ready_gen) {
                             *loading_mode = None;
                         }
-                        if ready_mode == kind_atom.load(Ordering::Relaxed) {
+                        if ready_gen == decode_gen.load(Ordering::Acquire)
+                            && ready_mode == kind_atom.load(Ordering::Relaxed)
+                        {
                             *active_mode = ready_mode;
                             *active_track = ready_track;
                             *play_pos = 0.0;
@@ -598,17 +635,21 @@ fn run_ambient_stream(
                         }
                     }
                     let wanted = kind_atom.load(Ordering::Relaxed);
-                    if wanted != *active_mode && *loading_mode != Some(wanted) {
+                    if !fade_out
+                        && wanted != *active_mode
+                        && loading_mode.is_none_or(|(_, lm)| lm != wanted)
+                    {
+                        let next_gen = decode_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         if wanted == 1 {
-                            // 棕噪无需解码，立刻平滑切换
                             *active_mode = wanted;
                             *active_track = None;
                             *play_pos = 0.0;
                             *fade_in = 0.0;
                             *loading_mode = None;
                         } else {
-                            *loading_mode = Some(wanted);
+                            *loading_mode = Some((next_gen, wanted));
                             let slot = pending_track.clone();
+                            let gen_ref = decode_gen.clone();
                             let _ = std::thread::Builder::new()
                                 .name("YukiDesk AmbientDecode".into())
                                 .spawn(move || {
@@ -617,20 +658,35 @@ fn run_ambient_stream(
                                     if ci {
                                         CoUninitialize();
                                     }
-                                    if let Ok(mut g) = slot.lock() {
-                                        *g = Some((wanted, decoded));
+                                    if gen_ref.load(Ordering::Acquire) == next_gen
+                                        && let Ok(mut g) = slot.lock()
+                                    {
+                                        *g = Some((next_gen, wanted, decoded));
                                     }
                                 });
                         }
                     }
                     let ptr = render.GetBuffer(avail)?;
-                    let target_gain = volume_to_gain(vol_atom.load(Ordering::Relaxed));
+                    let target_gain = if fade_out {
+                        0.0
+                    } else {
+                        volume_to_gain(vol_atom.load(Ordering::Relaxed))
+                    };
                     let step = active_track
                         .as_ref()
                         .map_or(1.0, |t| t.sample_rate as f64 / sample_rate);
+                    let mut frame_i = 0u32;
+                    let total_f = avail.max(1) as f32;
                     let mut next_stereo = || -> (f32, f32) {
-                        let env = (*fade_in / fade_frames).min(1.0);
-                        *fade_in = (*fade_in + 1.0).min(fade_frames);
+                        let env = if fade_out {
+                            let rem = 1.0 - (frame_i as f32 / total_f);
+                            frame_i += 1;
+                            (*fade_in / fade_frames).min(1.0) * rem.clamp(0.0, 1.0)
+                        } else {
+                            let e = (*fade_in / fade_frames).min(1.0);
+                            *fade_in = (*fade_in + 1.0).min(fade_frames);
+                            e
+                        };
                         *smooth_gain += (target_gain - *smooth_gain) * gain_coeff;
                         let g = *smooth_gain * env;
                         let (l, r) = if let Some(track) = active_track.as_ref() {
@@ -716,14 +772,36 @@ fn run_ambient_stream(
                     &mut fade_in,
                     &mut smooth_gain,
                     &mut loading_mode,
+                    false,
                 );
                 client.Start()?;
 
                 let handles = [stop_ev.handle(), audio_ev];
                 let mut loop_err = Ok(());
                 while !stop.load(Ordering::Acquire) {
+                    if dev_changed.swap(false, Ordering::AcqRel) {
+                        loop_err = Err(windows::core::Error::from(AUDCLNT_E_DEVICE_INVALIDATED));
+                        break;
+                    }
                     let wait = WaitForMultipleObjects(&handles, false, 200);
                     if stop.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
+                        // 停止前补写一帧短时线性淡出静音，消除突然 Stop 带来的爆音咔嗒。
+                        if let Ok(padding) = client.GetCurrentPadding() {
+                            let avail = buf_frames.saturating_sub(padding).min((sample_rate * 0.02) as u32);
+                            if avail > 0 {
+                                let _ = fill_buffer(
+                                    avail,
+                                    &mut active_mode,
+                                    &mut active_track,
+                                    &mut play_pos,
+                                    &mut fade_in,
+                                    &mut smooth_gain,
+                                    &mut loading_mode,
+                                    true,
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(18));
+                            }
+                        }
                         break;
                     }
                     let padding = match client.GetCurrentPadding() {
@@ -742,6 +820,7 @@ fn run_ambient_stream(
                         &mut fade_in,
                         &mut smooth_gain,
                         &mut loading_mode,
+                        false,
                     ) {
                         loop_err = Err(e);
                         break;
@@ -750,6 +829,11 @@ fn run_ambient_stream(
                 let _ = client.Stop();
                 let _ = CloseHandle(audio_ev);
                 loop_err
+                })();
+                if registered {
+                    let _ = en.UnregisterEndpointNotificationCallback(&watch_client);
+                }
+                res
             })();
             if stop.load(Ordering::Acquire) {
                 break;

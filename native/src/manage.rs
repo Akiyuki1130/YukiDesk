@@ -402,16 +402,49 @@ pub(super) fn inbox(s: &mut Value, path: &str) {
     }
 }
 
-/// 重新绑定目录时保留子目录的视图和常用项。移除入口仅取消收件箱与直达键。
+/// 大小写不敏感、规范化斜杠并严格按路径段边界判断 `path` 是否等于或在 `old` 之下。
+fn split_prefix_ci<'a>(path: &'a str, old: &str) -> Option<&'a str> {
+    let old_clean = old.trim_end_matches(['\\', '/']);
+    let path_clean = path.trim_end_matches(['\\', '/']);
+    if old_clean.is_empty() {
+        return None;
+    }
+    let old_norm: String = old_clean
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect::<String>()
+        .to_lowercase();
+    let path_norm: String = path_clean
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect::<String>()
+        .to_lowercase();
+    if path_norm == old_norm {
+        return Some("");
+    }
+    // 严格校验目录分隔边界（避免 C:\a 误匹配 C:\ab），并用原始路径前缀字符数做安全切片
+    let prefix_with_sep = format!("{old_norm}\\");
+    if !path_norm.starts_with(&prefix_with_sep) {
+        return None;
+    }
+    let skip_chars = old_clean.chars().count();
+    let mut iter = path_clean.char_indices();
+    let byte_after_old = iter.nth(skip_chars).map_or(path_clean.len(), |(i, _)| i);
+    let tail = path_clean[byte_after_old..].trim_start_matches(['\\', '/']);
+    Some(tail)
+}
+
+/// 重新绑定目录时保留子目录的视图和常用项。移除入口仅取消收件箱、直达键并清理关联旧视图。
 fn remap(s: &mut Value, old: &str, new: Option<&str>) {
     let replace = |v: &mut Value| {
         let Some(path) = v.as_str() else { return };
-        if same(path, old) {
-            *v = new.map_or(Value::Null, Value::from);
-        } else if let Some(base) = new
-            && let Ok(rest) = Path::new(path).strip_prefix(old)
-        {
-            *v = json!(Path::new(base).join(rest));
+        if let Some(rest) = split_prefix_ci(path, old) {
+            if rest.is_empty() {
+                *v = new.map_or(Value::Null, Value::from);
+            } else if let Some(base) = new {
+                let norm_rest = rest.replace('/', "\\");
+                *v = json!(Path::new(base).join(norm_rest));
+            }
         }
     };
     if let Some(paths) = s["FolderShortcuts"].as_array_mut() {
@@ -431,7 +464,7 @@ fn remap(s: &mut Value, old: &str, new: Option<&str>) {
         }
         links.retain(|link| !link.is_null());
     }
-    if new.is_some() {
+    if let Some(base) = new {
         if let Some(links) = s["DesktopLinks"].as_array_mut() {
             for link in links.iter_mut().filter(|v| v.is_object()) {
                 replace(&mut link["Target"]);
@@ -439,11 +472,24 @@ fn remap(s: &mut Value, old: &str, new: Option<&str>) {
         }
         if let Some(views) = s["FolderViews"].as_object_mut() {
             for (path, view) in std::mem::take(views) {
-                let mut key = Value::String(path.clone());
-                replace(&mut key);
-                views.entry(key.as_str().unwrap_or(&path)).or_insert(view);
+                let target_key = if let Some(rest) = split_prefix_ci(&path, old) {
+                    if rest.is_empty() {
+                        base.to_owned()
+                    } else {
+                        let norm_rest = rest.replace('/', "\\");
+                        Path::new(base)
+                            .join(norm_rest)
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                } else {
+                    path
+                };
+                views.insert(target_key, view);
             }
         }
+    } else if let Some(views) = s["FolderViews"].as_object_mut() {
+        views.retain(|path, _| split_prefix_ci(path, old).is_none());
     }
 }
 
@@ -555,7 +601,7 @@ fn preset(hwnd: HWND, i: usize, s: &mut Value, text: Option<&str>, choice: Optio
         if next == name {
             return None;
         }
-        if preset_exists(s, next) {
+        if !next.eq_ignore_ascii_case(&name) && preset_exists(s, next) {
             notice(hwnd, "已有同名预设。");
             return None;
         }
@@ -982,6 +1028,27 @@ mod tests {
         assert_eq!(s.items("LinkedFolders").len(), 1);
         assert!(s.str("InboxFolder").is_empty());
         assert!(s["FolderShortcuts"][0].is_null());
+        assert!(s["FolderViews"].as_object().unwrap().is_empty());
+    }
+    #[test]
+    fn remap_is_case_insensitive_and_respects_segment_boundary() {
+        let mut s = profile();
+        s["DesktopLinks"] = json!([
+            {"Target": r"c:/Users/Demo/sub/note.txt"},
+            {"Target": r"C:\Users\Demo2\keep.txt"}
+        ]);
+        s["FolderViews"] = json!({
+            r"c:\users\demo\sub": {"ListView": true},
+            r"C:\Users\Demo2": {"ListView": false}
+        });
+        remap(&mut s, r"C:\Users\Demo", Some(r"D:\Archive"));
+        assert_eq!(s["DesktopLinks"][0]["Target"], r"D:\Archive\sub\note.txt");
+        assert_eq!(s["DesktopLinks"][1]["Target"], r"C:\Users\Demo2\keep.txt");
+        assert!(s["FolderViews"][r"D:\Archive\sub"].yes("ListView"));
+        assert!(s["FolderViews"].get(r"C:\Users\Demo2").is_some());
+        remap(&mut s, r"d:\archive", None);
+        assert!(s["FolderViews"].get(r"D:\Archive\sub").is_none());
+        assert!(s["FolderViews"].get(r"C:\Users\Demo2").is_some());
     }
     #[test]
     fn examples_are_idempotent_and_rename_updates_rules() {

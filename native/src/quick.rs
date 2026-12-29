@@ -679,7 +679,11 @@ impl App {
                     self.action(&format!("page:{page}"))
                 }
             }
-            Action::ToggleBar => self.show_bar(self.hidden),
+            Action::ToggleBar => {
+                let next_show = self.hidden;
+                self.user_hidden = !next_show;
+                self.show_bar(next_show);
+            }
             Action::Wizard => self.show_settings(true),
             Action::DataDirectory => {
                 let _ = self.open_target(self.store.dir.to_string_lossy().into_owned(), false);
@@ -729,6 +733,7 @@ impl App {
                 });
             }
             Action::ShowClipboard => {
+                self.prev_foreground = Self::external_foreground();
                 self.panel_screen = self.screen;
                 self.show_panel(Pill {
                     id: "clipboard",

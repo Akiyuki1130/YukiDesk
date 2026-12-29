@@ -511,6 +511,7 @@ pub fn watch(path: String) -> (JobSender, Receiver<Update>, DirectorySnapshot) {
                     false,
                     FILE_NOTIFY_CHANGE_FILE_NAME
                         | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_ATTRIBUTES
                         | FILE_NOTIFY_CHANGE_LAST_WRITE
                         | FILE_NOTIFY_CHANGE_SIZE,
                 )
@@ -643,8 +644,14 @@ pub fn watch(path: String) -> (JobSender, Receiver<Update>, DirectorySnapshot) {
                 } else {
                     let handles = [wake_h];
                     let res = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if res == WAIT_FAILED {
                         std::thread::sleep(Duration::from_millis(wait_ms.min(500) as u64));
+                    }
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
                     }
                     if bin {
                         reload = totals != bin_state() || last.elapsed() >= Duration::from_secs(30);

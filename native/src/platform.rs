@@ -73,17 +73,24 @@ fn insertion_point(hwnd: HWND) -> Option<HWND> {
         if h.is_invalid() {
             h = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
         }
+        let mut pid = 0u32;
+        let self_pid = std::process::id();
         // Z 序遍历期间窗口可能销毁或移动，限制搜索长度并限定在非置顶区域内。
         let above = std::iter::from_fn(move || {
             h = GetWindow(h, GW_HWNDPREV).ok()?;
             Some(h)
         })
         .take(512)
-        .filter_map(|h| {
+        .filter_map(move |h| {
             if h == hwnd {
                 return Some(Layer::Bar);
             }
             if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return None;
+            }
+            // 跳过 YukiDesk 自身其他顶栏/辅助窗口，避免多屏 DComp 顶栏互判为壁纸每 3 秒无限互顶 Z 序。
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == self_pid {
                 return None;
             }
             let ex = exstyle(h);

@@ -270,7 +270,7 @@ fn rows(
             );
             row!(
                 "硬件加速渲染 (DComp)",
-                "自动启用 DirectComposition / GPU 液态玻璃，旧环境自动降级",
+                "自动启用 DirectComposition / GPU 液态玻璃，更改后重启生效",
                 "?GpuAccel"
             );
         }
@@ -380,7 +380,7 @@ fn rows(
                         clock_rows(&mut r);
                         continue;
                     }
-                    let group = ["左侧", "中间", "右侧"][v.num("Zone") as usize];
+                    let group = ["左侧", "中间", "右侧"][v.num("Zone").clamp(0, 2) as usize];
                     row!(
                         title,
                         format!(
@@ -671,6 +671,17 @@ impl Settings {
     }
     pub fn edit(&mut self, id: &str, title: &str, v: &str) {
         self.input.focus(v.len(), true);
+        if id.starts_with('$') {
+            let trimmed = v.trim().trim_start_matches('#');
+            if trimmed.len() == 6
+                && let Ok(rgb) = u32::from_str_radix(trimmed, 16)
+            {
+                let (h, s, val) = crate::draw::rgb_to_hsv(rgb);
+                self.hsv_hue = if s > 0.05 && val > 0.05 { h } else { 20. };
+            } else {
+                self.hsv_hue = 20.;
+            }
+        }
         self.editor = Some(Editor {
             id: id.into(),
             title: title.into(),
@@ -681,6 +692,10 @@ impl Settings {
         if let Some(e) = &self.editor {
             self.input.focus(e.value.len(), false);
         }
+    }
+    pub fn focus_search_end(&mut self) {
+        self.input.reset();
+        self.input.focus(self.query.len(), false);
     }
     pub fn hit(&self, x: f32, y: f32) -> String {
         let x = self.anim.as_ref().map_or(x, |a| a.source_x(x, y));
@@ -951,9 +966,17 @@ impl Settings {
                             .contains(&item.2.as_str()),
                         2 => true,
                         3 => item.2.starts_with("layout:") && !item.2.ends_with(':'),
-                        4 => {
-                            !matches!(item.2.as_str(), "pawn" | "gpu" | "source" | "?ShowSpectrum")
-                        }
+                        4 => matches!(
+                            item.2.as_str(),
+                            "?ShowClock"
+                                | "clockPosition"
+                                | "?ShowSeconds"
+                                | "?ShowDate"
+                                | "?ShowWeekday"
+                                | "?ShowClockHolidays"
+                                | "#AmbientVolume"
+                                | "zone"
+                        ),
                         _ => ["gpu", "pawn", "source"].contains(&item.2.as_str()),
                     };
                     if allow {
@@ -1407,32 +1430,45 @@ impl Settings {
                 );
                 c.center("吸取壁纸主色", x + 24., bar_y, 128., 28., 11.5, c.accent, false);
 
-                let pair_rgb = if edit_key == "$ThemeTextColor" {
-                    s.rgb("ThemeColor")
-                } else {
-                    s.rgb("ThemeTextColor")
-                };
-                let ratio = crate::draw::wcag_contrast(cur_rgb, pair_rgb);
-                let (badge_txt, badge_col) = if ratio >= 7.0 {
-                    (format!("WCAG {ratio:.1}:1 AAA"), 0x22c55e)
-                } else if ratio >= 4.5 {
-                    (format!("WCAG {ratio:.1}:1 AA"), c.accent)
-                } else {
-                    (format!("对比偏低 {ratio:.1}:1"), 0xef4444)
-                };
-                c.tint(x + 160., bar_y, 146., 28., 10., badge_col, 0.16);
-                c.center(&badge_txt, x + 160., bar_y, 146., 28., 11.5, badge_col, true);
+                if matches!(edit_key.as_str(), "$ThemeColor" | "$ThemeTextColor") {
+                    let pair_rgb = if edit_key == "$ThemeTextColor" {
+                        s.rgb("ThemeColor")
+                    } else {
+                        s.rgb("ThemeTextColor")
+                    };
+                    let ratio = crate::draw::wcag_contrast(cur_rgb, pair_rgb);
+                    let (badge_txt, badge_col) = if ratio >= 7.0 {
+                        (format!("WCAG {ratio:.1}:1 AAA"), 0x22c55e)
+                    } else if ratio >= 4.5 {
+                        (format!("WCAG {ratio:.1}:1 AA"), c.accent)
+                    } else {
+                        (format!("对比偏低 {ratio:.1}:1"), 0xef4444)
+                    };
+                    c.tint(x + 160., bar_y, 146., 28., 10., badge_col, 0.16);
+                    c.center(&badge_txt, x + 160., bar_y, 146., 28., 11.5, badge_col, true);
 
-                let cal_hot = self.add(x + 314., bar_y, 98., 28., "swatch:calibrate");
-                c.fill(
-                    x + 314.,
-                    bar_y,
-                    98.,
-                    28.,
-                    10.,
-                    if cal_hot { c.line } else { c.card },
-                );
-                c.center("自动校准", x + 314., bar_y, 98., 28., 11.5, c.fg, false);
+                    let cal_hot = self.add(x + 314., bar_y, 98., 28., "swatch:calibrate");
+                    c.fill(
+                        x + 314.,
+                        bar_y,
+                        98.,
+                        28.,
+                        10.,
+                        if cal_hot { c.line } else { c.card },
+                    );
+                    c.center("自动校准", x + 314., bar_y, 98., 28., 11.5, c.fg, false);
+                } else {
+                    c.text(
+                        "支持拖动色盘、点击色块或手动输入十六进制",
+                        x + 160.,
+                        bar_y,
+                        254.,
+                        28.,
+                        11.5,
+                        c.sub,
+                        false,
+                    );
+                }
 
                 // 实时预览圆片
                 c.fill(x + 422., bar_y, 30., 28., 10., cur_rgb);
@@ -1814,7 +1850,7 @@ impl Settings {
                 {
                     continue;
                 }
-                zones[row.num("Zone") as usize].push(id);
+                zones[row.num("Zone").clamp(0, 2) as usize].push(id);
             }
         }
         let date = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

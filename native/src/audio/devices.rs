@@ -157,17 +157,41 @@ pub fn mic_muted() -> Option<bool> {
     }
 }
 
-/// 切换默认麦克风静音状态并返回切换后的状态。
+/// 同步对默认控制台（eConsole）与默认通信（eCommunications）麦克风端点执行静音设置（按 ID 去重）。
 pub fn set_mic_muted(muted: bool) -> Option<bool> {
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let res = (|| -> Option<bool> {
             let en: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let dev = en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
-            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
-            vol.SetMute(muted, std::ptr::null()).ok()?;
-            Some(muted)
+            let mut applied = false;
+            let mut first_id = String::new();
+            for role in [eConsole, eCommunications] {
+                let Ok(dev) = en.GetDefaultAudioEndpoint(eCapture, role) else {
+                    continue;
+                };
+                let id = dev
+                    .GetId()
+                    .ok()
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(p.0.cast()));
+                        s
+                    })
+                    .unwrap_or_default();
+                if !first_id.is_empty() && id.eq_ignore_ascii_case(&first_id) {
+                    continue;
+                }
+                if first_id.is_empty() {
+                    first_id = id;
+                }
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    && vol.SetMute(muted, std::ptr::null()).is_ok()
+                {
+                    applied = true;
+                }
+            }
+            applied.then_some(muted)
         })();
         if init {
             CoUninitialize();
@@ -176,7 +200,7 @@ pub fn set_mic_muted(muted: bool) -> Option<bool> {
     }
 }
 
-/// 单次 COM 会话原子切换默认麦克风静音状态（防并发连按竞态）。
+/// 单次 COM 会话原子切换默认控制台与通信麦克风静音状态（防并发连按竞态）。
 pub fn toggle_mic_muted() -> Option<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
@@ -191,12 +215,40 @@ pub fn toggle_mic_muted() -> Option<bool> {
         let out = (|| -> Option<bool> {
             let en: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let dev = en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
-            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
-            let cur = vol.GetMute().ok()?.as_bool();
-            let next = !cur;
-            vol.SetMute(next, std::ptr::null()).ok()?;
-            Some(next)
+            let primary = en
+                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eCommunications))
+                .ok()?;
+            let pvol: IAudioEndpointVolume = primary.Activate(CLSCTX_ALL, None).ok()?;
+            let next = !pvol.GetMute().ok()?.as_bool();
+            let mut applied = false;
+            let mut first_id = String::new();
+            for role in [eConsole, eCommunications] {
+                let Ok(dev) = en.GetDefaultAudioEndpoint(eCapture, role) else {
+                    continue;
+                };
+                let id = dev
+                    .GetId()
+                    .ok()
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(p.0.cast()));
+                        s
+                    })
+                    .unwrap_or_default();
+                if !first_id.is_empty() && id.eq_ignore_ascii_case(&first_id) {
+                    continue;
+                }
+                if first_id.is_empty() {
+                    first_id = id;
+                }
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    && vol.SetMute(next, std::ptr::null()).is_ok()
+                {
+                    applied = true;
+                }
+            }
+            applied.then_some(next)
         })();
         if init {
             CoUninitialize();

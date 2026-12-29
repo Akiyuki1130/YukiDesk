@@ -20,8 +20,8 @@ use windows::{
         System::{
             DataExchange::{
                 AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-                RemoveClipboardFormatListener, SetClipboardData,
+                GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+                RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Threading::GetCurrentProcessId,
@@ -34,8 +34,9 @@ use windows::{
             },
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowThreadProcessId, WM_KEYDOWN, WM_LBUTTONUP,
-                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+                GetForegroundWindow, GetWindowThreadProcessId, WM_CANCELMODE, WM_CAPTURECHANGED,
+                WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_RBUTTONUP,
             },
         },
     },
@@ -73,10 +74,10 @@ pub struct ClipboardHistory {
     enabled: bool,
     next_id: u64,
     fmt_exclude: u32,
+    fmt_viewer_ignore: u32,
     fmt_can_history: u32,
     entries: VecDeque<ClipEntry>,
-    ignore_next: Option<String>,
-    ignore_next_image: bool,
+    ignore_seq: Option<u32>,
     dirty: bool,
 }
 
@@ -88,10 +89,10 @@ impl Default for ClipboardHistory {
             enabled: true,
             next_id: 1,
             fmt_exclude: 0,
+            fmt_viewer_ignore: 0,
             fmt_can_history: 0,
             entries: VecDeque::new(),
-            ignore_next: None,
-            ignore_next_image: false,
+            ignore_seq: None,
             dirty: false,
         }
     }
@@ -223,13 +224,22 @@ pub fn simulate_ctrl_v(target_hwnd: HWND) {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
-                    ready = !mods_down && external_fg;
+                    // 指定了原目标窗口但超时未切回时宁可放弃自动粘贴，避免误粘贴到其他前台窗口。
+                    ready = !mods_down && external_fg && target_raw == 0;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             if !ready {
                 return;
+            }
+            // 目标窗口刚切回前台时留出 25ms 让其输入焦点队列就绪，并二次校验焦点未漂移。
+            std::thread::sleep(Duration::from_millis(25));
+            if target_raw != 0 {
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0 as isize != target_raw {
+                    return;
+                }
             }
             let key = |vk: u16, up: bool| INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -262,7 +272,10 @@ fn make_dib_thumb(dib: &[u8]) -> Option<(u32, u32, (u64, u32, u32, Vec<u8>))> {
         return None;
     }
     let hdr = unsafe { std::ptr::read_unaligned(dib.as_ptr().cast::<BITMAPINFOHEADER>()) };
-    let w = hdr.biWidth.unsigned_abs();
+    if hdr.biWidth <= 0 || !matches!(hdr.biCompression, 0 | 3) {
+        return None;
+    }
+    let w = hdr.biWidth as u32;
     let h = hdr.biHeight.unsigned_abs();
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return None;
@@ -275,18 +288,27 @@ fn make_dib_thumb(dib: &[u8]) -> Option<(u32, u32, (u64, u32, u32, Vec<u8>))> {
     if hdr_size > dib.len() {
         return None;
     }
-    // BI_BITFIELDS (3) 且 V3 头时附带 12 字节 RGB 掩码，另外跳过可选调色板表（biClrUsed * 4）
+    // BI_BITFIELDS (3) 时：V3 头(40B)在头后紧跟 12 字节 RGB 掩码；V4/V5 头(>=52B)掩码内嵌在 dib[40..52]
     let mut r_mask = 0x00ff_0000u32;
     let mut g_mask = 0x0000_ff00u32;
     let mut b_mask = 0x0000_00ffu32;
-    let masks_bytes = if hdr.biCompression == 3 && hdr_size == 40 {
-        if hdr_size + 12 > dib.len() {
+    let masks_bytes = if hdr.biCompression == 3 {
+        if hdr_size == 40 {
+            if 52 > dib.len() {
+                return None;
+            }
+            r_mask = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            g_mask = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            b_mask = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            12usize
+        } else if hdr_size >= 52 {
+            r_mask = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            g_mask = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            b_mask = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            0usize
+        } else {
             return None;
         }
-        r_mask = u32::from_le_bytes(dib[40..44].try_into().ok()?);
-        g_mask = u32::from_le_bytes(dib[44..48].try_into().ok()?);
-        b_mask = u32::from_le_bytes(dib[48..52].try_into().ok()?);
-        12usize
     } else {
         0usize
     };
@@ -308,11 +330,12 @@ fn make_dib_thumb(dib: &[u8]) -> Option<(u32, u32, (u64, u32, u32, Vec<u8>))> {
             return 0;
         }
         let shift = mask.trailing_zeros();
-        let maxv = mask >> shift;
+        let maxv = (mask >> shift) as u64;
         if maxv == 0 {
             0
         } else {
-            (((pix & mask) >> shift) * 255 / maxv).min(255) as u8
+            let val = ((pix & mask) >> shift) as u64;
+            ((val * 255) / maxv).min(255) as u8
         }
     };
     let custom_masks = hdr.biCompression == 3 && (r_mask != 0x00ff_0000 || g_mask != 0x0000_ff00 || b_mask != 0x0000_00ff);
@@ -360,6 +383,7 @@ impl ClipboardHistory {
             unsafe {
                 self.fmt_exclude =
                     RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+                self.fmt_viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
                 self.fmt_can_history =
                     RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
             }
@@ -436,24 +460,18 @@ impl ClipboardHistory {
         if !self.enabled {
             return;
         }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if self.ignore_seq == Some(seq) {
+            self.ignore_seq = None;
+            return;
+        }
+        self.ignore_seq = None;
         let Some(captured) = self.read_clipboard() else {
             return;
         };
         match captured {
-            Captured::Text(text, kind) => {
-                if self.ignore_next.as_deref() == Some(text.as_str()) {
-                    self.ignore_next = None;
-                    return;
-                }
-                self.push(text, kind);
-            }
-            Captured::Image(dib, w, h, thumb) => {
-                if self.ignore_next_image {
-                    self.ignore_next_image = false;
-                    return;
-                }
-                self.push_image(dib, w, h, thumb);
-            }
+            Captured::Text(text, kind) => self.push(text, kind),
+            Captured::Image(dib, w, h, thumb) => self.push_image(dib, w, h, thumb),
         }
     }
 
@@ -526,16 +544,21 @@ impl ClipboardHistory {
         };
         self.next_id += 1;
         self.entries.push_front(entry);
-        // 同时按张数上限与总内存上限（64 MB）淘汰旧图片，防止大图堆积占内存
+        // 先统计所有已置顶图片占用的内存，再按张数上限与总内存上限（64 MB）淘汰旧非置顶图片
+        let pinned_bytes: usize = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == ClipKind::Image && e.pinned)
+            .map(|e| e.dib.as_ref().map_or(0, Vec::len))
+            .sum();
         let mut img_count = 0usize;
-        let mut total_bytes = 0usize;
+        let mut total_bytes = pinned_bytes;
         self.entries.retain(|e| {
             if e.kind == ClipKind::Image {
-                let sz = e.dib.as_ref().map_or(0, Vec::len);
                 if e.pinned {
-                    total_bytes = total_bytes.saturating_add(sz);
                     true
                 } else {
+                    let sz = e.dib.as_ref().map_or(0, Vec::len);
                     img_count += 1;
                     let keep = img_count <= MAX_IMAGES_KEPT
                         && total_bytes.saturating_add(sz) <= MAX_IMAGE_TOTAL_BYTES;
@@ -571,18 +594,11 @@ impl ClipboardHistory {
         let Some(entry) = self.entries.iter().find(|e| e.id == id).cloned() else {
             return false;
         };
-        match entry.kind {
-            ClipKind::Image => {
-                if let Some(dib) = &entry.dib {
-                    let ok = copy_dib_raw(self.hwnd, dib);
-                    if ok {
-                        self.ignore_next_image = true;
-                    }
-                    ok
-                } else {
-                    false
-                }
-            }
+        let ok = match entry.kind {
+            ClipKind::Image => entry
+                .dib
+                .as_ref()
+                .is_some_and(|dib| copy_dib_raw(self.hwnd, dib)),
             ClipKind::Files => {
                 let existing: Vec<String> = entry
                     .text
@@ -590,25 +606,15 @@ impl ClipboardHistory {
                     .filter(|p| !p.is_empty() && Path::new(p).exists())
                     .map(str::to_owned)
                     .collect();
-                if !existing.is_empty() && copy_files_hdrop(self.hwnd, &existing) {
-                    self.ignore_next = Some(existing.join("\n"));
-                    true
-                } else if os::copy_text(self.hwnd, &entry.text) {
-                    self.ignore_next = Some(entry.text.clone());
-                    true
-                } else {
-                    false
-                }
+                (!existing.is_empty() && copy_files_hdrop(self.hwnd, &existing))
+                    || os::copy_text(self.hwnd, &entry.text)
             }
-            _ => {
-                if os::copy_text(self.hwnd, &entry.text) {
-                    self.ignore_next = Some(entry.text.clone());
-                    true
-                } else {
-                    false
-                }
-            }
+            _ => os::copy_text(self.hwnd, &entry.text),
+        };
+        if ok {
+            self.ignore_seq = Some(unsafe { GetClipboardSequenceNumber() });
         }
+        ok
     }
 
     pub fn toggle_pin(&mut self, id: u64) {
@@ -650,25 +656,32 @@ impl ClipboardHistory {
                 return None;
             }
             let result = (|| {
-                if self.fmt_exclude != 0 && IsClipboardFormatAvailable(self.fmt_exclude).is_ok() {
+                if (self.fmt_exclude != 0 && IsClipboardFormatAvailable(self.fmt_exclude).is_ok())
+                    || (self.fmt_viewer_ignore != 0
+                        && IsClipboardFormatAvailable(self.fmt_viewer_ignore).is_ok())
+                {
                     return None;
                 }
                 if self.fmt_can_history != 0
                     && IsClipboardFormatAvailable(self.fmt_can_history).is_ok()
-                    && let Ok(h) = GetClipboardData(self.fmt_can_history)
                 {
-                    let handle = HGLOBAL(h.0);
-                    let allowed = if GlobalSize(handle) >= size_of::<u32>() {
-                        let ptr = GlobalLock(handle).cast::<u32>();
-                        if !ptr.is_null() {
-                            let v = std::ptr::read_unaligned(ptr);
-                            let _ = GlobalUnlock(handle);
-                            v != 0
+                    // 隐私格式存在但锁内存失败或数据不完整时 fail-closed，绝不冒险收录密码
+                    let allowed = if let Ok(h) = GetClipboardData(self.fmt_can_history) {
+                        let handle = HGLOBAL(h.0);
+                        if GlobalSize(handle) >= size_of::<u32>() {
+                            let ptr = GlobalLock(handle).cast::<u32>();
+                            if !ptr.is_null() {
+                                let v = std::ptr::read_unaligned(ptr);
+                                let _ = GlobalUnlock(handle);
+                                v != 0
+                            } else {
+                                false
+                            }
                         } else {
-                            true
+                            false
                         }
                     } else {
-                        true
+                        false
                     };
                     if !allowed {
                         return None;
@@ -763,6 +776,15 @@ pub fn classify_text(text: &str) -> ClipKind {
     ClipKind::Text
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipDown {
+    Clear,
+    Tab(usize),
+    Remove(u64),
+    Pin(u64),
+    Paste(u64),
+}
+
 /// 可视化剪贴板历史浮窗面板（支持分类筛选、置顶、删除、滚轮浏览与点击自动粘贴）。
 #[derive(Default)]
 pub struct ClipboardPanel {
@@ -772,6 +794,7 @@ pub struct ClipboardPanel {
     hover_row: Option<usize>,
     hover_tab: Option<usize>,
     hover_clear: bool,
+    down: Option<ClipDown>,
     pub pasted_id: Option<u64>,
 }
 
@@ -941,7 +964,30 @@ impl ClipboardPanel {
         } else {
             None
         };
+        let hit_action = if clear_hit {
+            Some(ClipDown::Clear)
+        } else if let Some(t) = tab_hit {
+            Some(ClipDown::Tab(t))
+        } else if let Some(i) = row_hit
+            && let Some(&id) = ids.get(i)
+        {
+            if x >= width - 46. {
+                Some(ClipDown::Remove(id))
+            } else if x >= width - 74. {
+                Some(ClipDown::Pin(id))
+            } else {
+                Some(ClipDown::Paste(id))
+            }
+        } else {
+            None
+        };
         match msg {
+            WM_LBUTTONDOWN => {
+                self.down = hit_action;
+            }
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                self.down = None;
+            }
             WM_MOUSEMOVE => {
                 self.hover_clear = clear_hit;
                 self.hover_tab = tab_hit;
@@ -994,26 +1040,27 @@ impl ClipboardPanel {
                 }
             }
             WM_LBUTTONUP => {
-                if clear_hit {
-                    hist.clear_unpinned();
-                    self.scroll = 0;
-                    self.selected = 0;
-                } else if let Some(t) = tab_hit {
-                    self.tab = t;
-                    self.scroll = 0;
-                    self.selected = 0;
-                } else if let Some(i) = row_hit
-                    && let Some(&id) = ids.get(i)
-                {
-                    if x >= width - 46. {
-                        hist.remove(id);
-                    } else if x >= width - 74. {
-                        hist.toggle_pin(id);
-                    } else {
-                        if hist.copy_back(id) {
-                            self.pasted_id = Some(id);
+                let down = self.down.take();
+                if down.is_some() && down == hit_action {
+                    match down.unwrap() {
+                        ClipDown::Clear => {
+                            hist.clear_unpinned();
+                            self.scroll = 0;
+                            self.selected = 0;
                         }
-                        return true;
+                        ClipDown::Tab(t) => {
+                            self.tab = t;
+                            self.scroll = 0;
+                            self.selected = 0;
+                        }
+                        ClipDown::Remove(id) => hist.remove(id),
+                        ClipDown::Pin(id) => hist.toggle_pin(id),
+                        ClipDown::Paste(id) => {
+                            if hist.copy_back(id) {
+                                self.pasted_id = Some(id);
+                            }
+                            return true;
+                        }
                     }
                 }
             }
@@ -1049,5 +1096,35 @@ mod tests {
         hist.toggle_pin(list[1].id);
         let list2 = hist.items();
         assert_eq!(list2[0].text, "第二条");
+    }
+
+    #[test]
+    fn make_dib_thumb_supports_v5_bitfields_high_masks_and_rejects_jpeg() {
+        // 构造 BITMAPV5HEADER (124B) + BI_BITFIELDS (3) + 高位掩码 0xFF00_0000（不应溢出）
+        let mut dib = vec![0u8; 124 + 4];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // biWidth = 1
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight = 1
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes = 1
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount = 32
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        // V5 内嵌通道掩码：R=0xFF00_0000, G=0x00FF_0000, B=0x0000_FF00
+        dib[40..44].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        // 像素：R=0xAA, G=0x55, B=0x11 -> u32 = 0xAA55_1100
+        dib[124..128].copy_from_slice(&0xAA55_1100u32.to_le_bytes());
+        let (w, h, (_, _, _, px)) = make_dib_thumb(&dib).expect("V5 BI_BITFIELDS should decode");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(&px[0..4], &[0x11, 0x55, 0xAA, 255]);
+
+        // BI_JPEG (4) 必须被拒绝
+        dib[16..20].copy_from_slice(&4u32.to_le_bytes());
+        assert!(make_dib_thumb(&dib).is_none());
+
+        // 负宽度必须被拒绝
+        dib[16..20].copy_from_slice(&0u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(-4i32).to_le_bytes());
+        assert!(make_dib_thumb(&dib).is_none());
     }
 }

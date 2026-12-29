@@ -51,8 +51,30 @@ fn local(r: RECT, b: RECT) -> RECT {
     }
 }
 
-fn is_all_black(pixels: &[Pixel]) -> bool {
-    pixels.is_empty() || !pixels.iter().any(|p| (p[0] | p[1] | p[2]) != 0)
+fn is_mostly_black(pixels: &[Pixel], w: usize, h: usize) -> bool {
+    if pixels.is_empty() || w == 0 || h == 0 || pixels.len() < w * h {
+        return true;
+    }
+    // 避开外圈 15%（含窗口圆角 alpha==0 区域与独立胶囊缝隙），防止 WDA_EXCLUDEFROMCAPTURE 中心黑洞被边角像素放行。
+    let x0 = (w * 15 / 100).min(w.saturating_sub(1));
+    let x1 = (w - x0).max(x0 + 1).min(w);
+    let y0 = (h * 15 / 100).min(h.saturating_sub(1));
+    let y1 = (h - y0).max(y0 + 1).min(h);
+    let mut total = 0usize;
+    let mut black = 0usize;
+    let step_y = ((y1 - y0) / 16).max(1);
+    let step_x = ((x1 - x0) / 24).max(1);
+    for y in (y0..y1).step_by(step_y) {
+        let row = y * w;
+        for x in (x0..x1).step_by(step_x) {
+            let p = pixels[row + x];
+            total += 1;
+            if (p[0] | p[1] | p[2]) == 0 {
+                black += 1;
+            }
+        }
+    }
+    total == 0 || black * 100 >= total * 92
 }
 
 #[derive(Default)]
@@ -64,6 +86,7 @@ pub(super) struct Source {
     wallpaper: Wallpaper,
     layers: Option<Layers>,
     failed: Option<Instant>,
+    panel_valid: bool,
 }
 
 impl Source {
@@ -75,21 +98,31 @@ impl Source {
             self.spec = Some(spec);
             self.pixels.clear();
             self.layers = None;
+            self.panel_valid = false;
             if spec.mode == Mode::Screen
                 && let Some(d) = &mut self.desktop
                 && intersect(spec.area, d.bounds) == Some(spec.area)
             {
                 d.first = true;
+                d.has_frame = false;
             } else {
                 self.desktop = None;
             }
             self.gdi = None;
             self.failed = None;
         }
-        // 短时面板只读当前矩形，避免快速划过目录时反复创建整屏 DXGI 复制会话。
-        if spec.mode == Mode::Panel && self.gdi_capture(spec).is_ok() {
-            // 部分合成器对排除捕获的窗口返回黑色，退回壁纸，避免闪黑。
-            if !is_all_black(&self.pixels) {
+        let pw = spec.width();
+        let ph = spec.height();
+        // 短时面板优先读取当前矩形；若窗口显示后 GDI 因 WDA_EXCLUDEFROMCAPTURE 拍到中心黑洞，
+        // 保留开窗前首帧真实底图而不闪跳壁纸或染黑。
+        if spec.mode == Mode::Panel {
+            let mut probe = Vec::new();
+            if self.gdi_capture_into(spec, &mut probe).is_ok() && !is_mostly_black(&probe, pw, ph) {
+                self.pixels = probe;
+                self.panel_valid = true;
+                return false;
+            }
+            if self.panel_valid && !self.pixels.is_empty() {
                 return false;
             }
             self.pixels.clear();
@@ -108,7 +141,7 @@ impl Source {
             let mut dxgi_waiting = false;
             if let Some(desktop) = &mut self.desktop {
                 match desktop.capture(spec, &mut self.pixels) {
-                    Ok(()) if !self.pixels.is_empty() => return false,
+                    Ok(()) if desktop.has_frame && !self.pixels.is_empty() => return false,
                     Ok(()) => {
                         dxgi_waiting = true;
                     }
@@ -118,9 +151,11 @@ impl Source {
                     }
                 }
             }
-            // GDI BitBlt 对带 WDA_EXCLUDEFROMCAPTURE 的 DComp 窗口下方区域常返回全黑，
-            // 必须严格拦截全黑帧并退回壁纸，绝不把纯黑送入液态玻璃导致顶栏黑底。
-            if self.gdi_capture(spec).is_ok() && !is_all_black(&self.pixels) {
+            // GDI BitBlt 对带 WDA_EXCLUDEFROMCAPTURE 的窗口下方区域常返回中心黑洞，
+            // 严格拦截后退回壁纸，同时保持 dxgi_waiting 直到 DXGI 采出首个真实屏幕帧。
+            let mut probe = Vec::new();
+            if self.gdi_capture_into(spec, &mut probe).is_ok() && !is_mostly_black(&probe, pw, ph) {
+                self.pixels = probe;
                 return dxgi_waiting;
             }
             self.pixels.clear();
@@ -135,7 +170,7 @@ impl Source {
         fading
     }
 
-    fn gdi_capture(&mut self, spec: Spec) -> Result<()> {
+    fn gdi_capture_into(&mut self, spec: Spec, out: &mut Vec<Pixel>) -> Result<()> {
         let a = spec.area;
         if self.gdi.is_none() {
             self.gdi = Some(Dib::new(width(a), height(a))?)
@@ -166,7 +201,7 @@ impl Source {
             width(a) as usize * 4,
             width(a) as usize,
             height(a) as usize,
-            &mut self.pixels,
+            out,
             true,
         );
         Ok(())
@@ -321,6 +356,7 @@ struct Desktop {
     gpu: Gpu,
     bounds: RECT,
     first: bool,
+    has_frame: bool,
 }
 
 impl Desktop {
@@ -354,6 +390,7 @@ impl Desktop {
                         dup,
                         bounds: desc.DesktopCoordinates,
                         first: true,
+                        has_frame: false,
                     });
                 }
             }
@@ -362,11 +399,12 @@ impl Desktop {
     }
 
     fn dirty(&self, area: RECT, info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
-        if self.first {
-            return true;
-        }
+        // 必须在 self.first 之前拦截 LastPresentTime == 0（仅光标更新、桌面纹理未初始化全黑）。
         if info.LastPresentTime == 0 {
             return false;
+        }
+        if self.first {
+            return true;
         }
         if info.TotalMetadataBufferSize == 0 {
             return true;
@@ -428,6 +466,7 @@ impl Desktop {
                     let tex = resource.ok_or(E_FAIL)?.cast::<ID3D11Texture2D>()?;
                     self.gpu.read(&tex, rect, dst, true)?;
                     self.first = false;
+                    self.has_frame = true;
                 }
                 Ok(())
             })();
@@ -445,6 +484,7 @@ struct Feed {
     pool: Direct3D11CaptureFramePool,
     size: SizeInt32,
     region: RECT,
+    last_rect: Option<RECT>,
     pixels: Vec<Pixel>,
 }
 
@@ -474,12 +514,34 @@ impl Feed {
             pool,
             size,
             region: RECT::default(),
+            last_rect: None,
             pixels: Vec::new(),
         })
     }
 
     fn read(&mut self, gpu: &mut Gpu, spec: Spec, window: Window) -> Result<()> {
+        let cur_rect = if width(window.bounds) == self.size.Width
+            && height(window.bounds) == self.size.Height
+        {
+            window.bounds
+        } else {
+            window.frame
+        };
         let Ok(frame) = self.pool.TryGetNextFrame() else {
+            // 静止窗口被拖动平移且无新 WGC 帧时，同步平移缓存区域避免鬼影滞留旧坐标。
+            if let Some(prev) = self.last_rect
+                && prev != cur_rect
+            {
+                let dx = cur_rect.left - prev.left;
+                let dy = cur_rect.top - prev.top;
+                self.region = RECT {
+                    left: self.region.left + dx,
+                    top: self.region.top + dy,
+                    right: self.region.right + dx,
+                    bottom: self.region.bottom + dy,
+                };
+                self.last_rect = Some(cur_rect);
+            }
             return Ok(());
         };
         let result = (|| {
@@ -495,6 +557,7 @@ impl Feed {
             };
             let Some(area) = intersect(spec.area, rect) else {
                 self.pixels.clear();
+                self.last_rect = Some(rect);
                 return Ok(());
             };
             let tex = unsafe {
@@ -505,6 +568,7 @@ impl Feed {
             };
             gpu.read(&tex, local(area, rect), &mut self.pixels, false)?;
             self.region = local(area, spec.area);
+            self.last_rect = Some(rect);
             Ok(())
         })();
         let _ = frame.Close();
@@ -513,23 +577,28 @@ impl Feed {
 
     fn blend(&self, spec: Spec, dst: &mut [Pixel]) {
         let r = self.region;
-        if self.pixels.is_empty() || width(r) <= 0 {
+        if self.pixels.is_empty() || width(r) <= 0 || height(r) <= 0 {
             return;
         }
-        let x = r.left as usize / 2;
-        let y = r.top as usize / 2;
-        for (row, src) in self
-            .pixels
-            .chunks((width(r) as usize).div_ceil(2))
-            .enumerate()
-        {
-            let offset = (row + y) * spec.width() + x;
-            if offset + src.len() > dst.len() {
-                break;
+        let dst_w = spec.width() as isize;
+        let dst_h = spec.height() as isize;
+        let src_w = (width(r) as usize).div_ceil(2);
+        let x0 = r.left.div_euclid(2) as isize;
+        let y0 = r.top.div_euclid(2) as isize;
+        for (row, src) in self.pixels.chunks(src_w).enumerate() {
+            let dy = y0 + row as isize;
+            if dy < 0 || dy >= dst_h {
+                continue;
             }
-            for (p, q) in src.iter().zip(&mut dst[offset..]) {
+            let dst_row = dy as usize * dst_w as usize;
+            for (col, &p) in src.iter().enumerate() {
+                let dx = x0 + col as isize;
+                if dx < 0 || dx >= dst_w {
+                    continue;
+                }
+                let q = &mut dst[dst_row + dx as usize];
                 if p[3] == 255 {
-                    *q = *p
+                    *q = p
                 } else if p[3] > 0 {
                     for k in 0..3 {
                         q[k] = p[k].saturating_add(((255 - p[3]) as u16 * q[k] as u16 / 255) as u8)
@@ -759,9 +828,17 @@ mod tests {
         );
     }
     #[test]
-    fn detects_all_black_capture_without_rejecting_dark_wallpaper() {
-        assert!(is_all_black(&[]));
-        assert!(is_all_black(&[[0, 0, 0, 255]; 16]));
-        assert!(!is_all_black(&[[0, 0, 0, 255], [1, 0, 0, 255]]));
+    fn detects_mostly_black_capture_including_rounded_corner_leaks() {
+        assert!(is_mostly_black(&[], 0, 0));
+        assert!(is_mostly_black(&[[0, 0, 0, 255]; 100], 10, 10));
+        // 模拟面板四角非黑但中心被 WDA_EXCLUDEFROMCAPTURE 染黑的场景，必须拦截！
+        let mut center_black = vec![[0, 0, 0, 255]; 20 * 20];
+        center_black[0] = [255, 255, 255, 255];
+        center_black[19] = [255, 255, 255, 255];
+        center_black[19 * 20] = [255, 255, 255, 255];
+        center_black[19 * 20 + 19] = [255, 255, 255, 255];
+        assert!(is_mostly_black(&center_black, 20, 20));
+        // 暗色但非纯黑壁纸绝不误拦
+        assert!(!is_mostly_black(&[[1, 0, 0, 255]; 100], 10, 10));
     }
 }
